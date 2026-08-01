@@ -1,0 +1,575 @@
+defmodule PgQueue.Pgmq do
+  @moduledoc """
+  Thin client over the **pgmq Postgres extension**
+  ([pgmq.github.io/pgmq](https://pgmq.github.io/pgmq/)).
+
+  Every queue operation calls a `pgmq.*` SQL function — nothing here reimplements
+  the queue. The extension owns claiming (`FOR UPDATE SKIP LOCKED`), the
+  visibility timeout, the `read_ct` retry counter, `clock_timestamp()` arithmetic
+  and the archive:
+
+    * `create/1` / `drop/1` — provision a queue (`pgmq.create` / `pgmq.drop_queue`),
+      which creates the per-queue tables `pgmq.q_<name>` and `pgmq.a_<name>`;
+    * `send/3` / `send_batch/3` — `pgmq.send` / `pgmq.send_batch`;
+    * `read/3` — `pgmq.read` (claims up to `qty`, hides them for `vt` seconds,
+      bumps `read_ct`; best-effort FIFO);
+    * `read_grouped_head/3` / `create_fifo_index/1` — pgmq's strict-FIFO
+      grouped reads (`pgmq.read_grouped_head`, one in-flight message per
+      `x-pgmq-group`) and the supporting headers index;
+    * `delete/2` — `pgmq.delete`;
+    * `archive/4` — `pgmq.archive`, then stamps the Oban-style terminal `status`
+      and `meta` onto the archived message. pgmq's archive table has no such
+      columns, so the outcome is carried inside the message JSON (under reserved
+      keys) and read back by `archived/1`;
+    * `set_vt/3` / `snooze/3` — `pgmq.set_vt` (snooze also rolls back the `read_ct`
+      the claim added, since pgmq has no snooze primitive);
+    * `purge/1` / `metrics/1` — `pgmq.purge_queue` / `pgmq.metrics`;
+    * `enable_notify/2` / `notify/1` / `notify_channel/1` — pgmq's throttled
+      insert NOTIFY trigger (`pgmq.enable_notify_insert`) plus a manual nudge on
+      the same channel, listened to by `PgQueue.Notifier`.
+
+  Introspection helpers (`list/1`, `archived/1`, `queued_matching/3`,
+  `archived_matching/3`, `prune_archive/2`, …) read the extension's per-queue
+  tables directly, since pgmq exposes no function for them.
+
+  The repo comes from `config :pgqueue, PgQueue, repo:`. Queues are provisioned
+  once at boot by `PgQueue.Initializer` (which calls `create/1` for every
+  configured queue), so the `send/3` hot path never creates on demand; pgmq
+  itself must already be installed on the database (`PgQueue.Migration` installs
+  it from the vendored SQL — no `CREATE EXTENSION` involved).
+  """
+
+  @type queue :: atom() | String.t()
+  @type message :: %{
+          msg_id: integer(),
+          read_ct: integer(),
+          enqueued_at: DateTime.t(),
+          vt: DateTime.t(),
+          message: map(),
+          headers: map() | nil
+        }
+
+  # pgmq's reserved header assigning a message to a FIFO group (see
+  # https://pgmq.github.io/pgmq/latest/fifo-queues/). Messages without it fall
+  # into one shared default group on grouped reads.
+  @group_header "x-pgmq-group"
+
+  # Reserved message keys carrying the Oban-style terminal state that pgmq's
+  # archive table can't hold on its own. Stamped by `archive/4`, read by
+  # `archived/1`, and stripped back out so the job payload stays clean.
+  @status_key "__pgqueue_status"
+  @meta_key "__pgqueue_meta"
+
+  # ── Queue provisioning ──
+
+  @doc "Creates `queue` and its archive if absent (idempotent). Wraps `pgmq.create`."
+  @spec create(queue()) :: :ok
+  def create(queue) do
+    query!("SELECT pgmq.create($1)", [to_string(queue)])
+    :ok
+  end
+
+  @doc "Drops `queue` and its archive table. Wraps `pgmq.drop_queue`."
+  @spec drop(queue()) :: :ok
+  def drop(queue) do
+    query!("SELECT pgmq.drop_queue($1)", [to_string(queue)])
+    :ok
+  end
+
+  # ── Sending ──
+
+  @doc """
+  Enqueues `payload` (a map) on `queue`, returning the new `msg_id`. Wraps
+  `pgmq.send`. The queue must already exist — `PgQueue.Initializer` provisions
+  every configured queue at boot, so this stays a single round-trip on the hot
+  path.
+
+  ## Options
+    * `:delay` - seconds to keep the message invisible before it can be read
+      (default `0`).
+    * `:group` - FIFO group for grouped reads, stored as the `x-pgmq-group`
+      header (default none).
+  """
+  @spec send(queue(), map(), keyword()) :: {:ok, integer()}
+  def send(queue, payload, opts \\ []) do
+    name = to_string(queue)
+    delay = Keyword.get(opts, :delay, 0)
+    headers = send_headers(opts)
+
+    # The `$2::jsonb` cast makes Postgrex encode the parameter with its jsonb
+    # codec, so the payload must go over as a map — a pre-encoded JSON string
+    # would be stored as a jsonb *string* (double-encoded), not an object.
+    %{rows: [[msg_id]]} =
+      query!(
+        "SELECT pgmq.send($1, $2::jsonb, $3::jsonb, " <>
+          "clock_timestamp() + make_interval(secs => $4::integer))",
+        [name, payload, headers, to_int(delay)]
+      )
+
+    {:ok, msg_id}
+  end
+
+  defp send_headers(opts) do
+    case Keyword.get(opts, :group) do
+      nil -> nil
+      group -> %{@group_header => to_string(group)}
+    end
+  end
+
+  @doc """
+  Enqueues many `payloads` on `queue` in one call, returning the new `msg_id`s in
+  order. Wraps `pgmq.send_batch`. The queue must already exist (provisioned by
+  `PgQueue.Initializer` at boot).
+  """
+  @spec send_batch(queue(), [map()], keyword()) :: {:ok, [integer()]}
+  def send_batch(queue, payloads, opts \\ [])
+
+  def send_batch(_queue, [], _opts), do: {:ok, []}
+
+  def send_batch(queue, payloads, opts) when is_list(payloads) do
+    name = to_string(queue)
+    delay = Keyword.get(opts, :delay, 0)
+
+    %{rows: rows} =
+      query!(
+        "SELECT pgmq.send_batch($1, $2::jsonb[], $3::integer)",
+        [name, payloads, to_int(delay)]
+      )
+
+    {:ok, Enum.map(rows, fn [msg_id] -> msg_id end)}
+  end
+
+  # ── Claiming / acking ──
+
+  @doc """
+  Claims up to `qty` visible messages on `queue`, hiding each for `vt_seconds` and
+  incrementing its `read_ct`. Returns the claimed messages, oldest first by
+  `msg_id`. Wraps `pgmq.read`.
+
+  Per pgmq's docs this ordering is **best-effort FIFO only**: invisible
+  messages (delayed, snoozed, in a retry backoff, or claimed by another
+  consumer) are skipped, so a later message can be processed before an earlier
+  one. For strict per-group ordering use `read_grouped_head/3`.
+  """
+  @spec read(queue(), number(), pos_integer()) :: [message()]
+  def read(queue, vt_seconds, qty) do
+    sql =
+      "SELECT msg_id, read_ct, enqueued_at, vt, message, headers " <>
+        "FROM pgmq.read($1, $2::integer, $3::integer)"
+
+    case soft_query(sql, [to_string(queue), to_int(vt_seconds), qty]) do
+      {:ok, %{rows: rows}} -> Enum.map(rows, &row_to_message/1)
+      :absent -> []
+    end
+  end
+
+  @doc """
+  Claims at most **one message per FIFO group** — each group's head (lowest
+  `msg_id`), and only when that head is visible — hiding claimed messages for
+  `vt_seconds`. Wraps `pgmq.read_grouped_head`.
+
+  This is pgmq's strict-FIFO primitive: the head is computed over *all* of a
+  group's messages regardless of visibility, so while a group's head is
+  executing, snoozed, or waiting out a retry backoff, the entire group waits —
+  a later message can never overtake it. Messages sent without a `:group`
+  share one default group. See https://pgmq.github.io/pgmq/latest/fifo-queues/.
+  """
+  @spec read_grouped_head(queue(), number(), pos_integer()) :: [message()]
+  def read_grouped_head(queue, vt_seconds, qty) do
+    sql =
+      "SELECT msg_id, read_ct, enqueued_at, vt, message, headers " <>
+        "FROM pgmq.read_grouped_head($1, $2::integer, $3::integer)"
+
+    case soft_query(sql, [to_string(queue), to_int(vt_seconds), qty]) do
+      {:ok, %{rows: rows}} -> Enum.map(rows, &row_to_message/1)
+      :absent -> []
+    end
+  end
+
+  @doc """
+  Creates pgmq's GIN index on the queue's `headers` column (idempotent),
+  recommended before heavy grouped/FIFO reads. Wraps `pgmq.create_fifo_index`.
+  """
+  @spec create_fifo_index(queue()) :: :ok
+  def create_fifo_index(queue) do
+    name = to_string(queue)
+    :ok = create(name)
+    query!("SELECT pgmq.create_fifo_index($1)", [name])
+    :ok
+  end
+
+  @doc "Deletes (acknowledges) a message without archiving it. Wraps `pgmq.delete`."
+  @spec delete(queue(), integer()) :: :ok
+  def delete(queue, msg_id) do
+    query!("SELECT pgmq.delete($1, $2::bigint)", [to_string(queue), msg_id])
+    :ok
+  end
+
+  @doc """
+  Archives a message with a terminal `status` (`"completed"`, `"cancelled"` or
+  `"discarded"`) and a `meta` map. Wraps `pgmq.archive`, then stamps the status
+  and meta onto the archived message JSON (pgmq's archive table has no columns for
+  them), so `archived/1` can report the outcome.
+
+  The stamp only lands when the archived message has no status yet — first stamp
+  wins. So when a job is archived externally (e.g. `PgQueue.Workflow.cancel_all/2`
+  cancelling a workflow) while it is executing, the job's own late outcome cannot
+  overwrite the cancellation. Returns whether *this* call moved the message to
+  the archive (`false` when it was already gone).
+  """
+  @spec archive(queue(), integer(), String.t(), map()) :: boolean()
+  def archive(queue, msg_id, status, meta \\ %{}) do
+    name = to_string(queue)
+    %{rows: [[archived_now?]]} = query!("SELECT pgmq.archive($1, $2::bigint)", [name, msg_id])
+
+    stamp = %{@status_key => status, @meta_key => meta}
+
+    query!(
+      "UPDATE pgmq.#{archive_table(name)} SET message = message || $2::jsonb " <>
+        "WHERE msg_id = $1 AND NOT (message ? '#{@status_key}')",
+      [msg_id, stamp]
+    )
+
+    archived_now?
+  end
+
+  @doc "Reschedules a message to become visible `vt_seconds` from now. Wraps `pgmq.set_vt`."
+  @spec set_vt(queue(), integer(), number()) :: :ok
+  def set_vt(queue, msg_id, vt_seconds) do
+    query!("SELECT pgmq.set_vt($1, $2::bigint, $3::integer)", [
+      to_string(queue),
+      msg_id,
+      to_int(vt_seconds)
+    ])
+
+    :ok
+  end
+
+  @doc """
+  Reschedules a message `vt_seconds` into the future and rolls back the `read_ct`
+  bump the current claim added, so a snooze does not consume a retry attempt.
+
+  pgmq has no snooze primitive, so this is `pgmq.set_vt` plus a `read_ct`
+  decrement on the queue table.
+  """
+  @spec snooze(queue(), integer(), number()) :: :ok
+  def snooze(queue, msg_id, vt_seconds) do
+    name = to_string(queue)
+
+    query!("SELECT pgmq.set_vt($1, $2::bigint, $3::integer)", [name, msg_id, to_int(vt_seconds)])
+
+    query!(
+      "UPDATE pgmq.#{queue_table(name)} SET read_ct = GREATEST(read_ct - 1, 0) WHERE msg_id = $1",
+      [msg_id]
+    )
+
+    :ok
+  end
+
+  @doc """
+  Makes every not-yet-visible message on `queue` (scheduled, snoozed, or waiting
+  out a retry backoff) visible right now, without touching `read_ct`. Returns
+  the number of messages woken. Used by `PgQueue.drain_queue/2` (`:with_scheduled`)
+  to run gated/scheduled jobs synchronously in tests.
+  """
+  @spec make_all_visible(queue()) :: non_neg_integer()
+  def make_all_visible(queue) do
+    name = to_string(queue)
+
+    sql =
+      "UPDATE pgmq.#{queue_table(name)} SET vt = clock_timestamp() WHERE vt > clock_timestamp()"
+
+    case soft_query(sql, []) do
+      {:ok, %{num_rows: num_rows}} -> num_rows
+      :absent -> 0
+    end
+  end
+
+  # ── Insert notifications (LISTEN/NOTIFY) ──
+
+  @doc """
+  Enables pgmq's insert notifications on `queue` (creating it if needed): an
+  `AFTER INSERT` trigger fires `pg_notify` on `notify_channel/1`, throttled to
+  at most one notification per `throttle_ms`. Wraps `pgmq.enable_notify_insert`.
+  Idempotent (re-running replaces the trigger and throttle).
+  """
+  @spec enable_notify(queue(), non_neg_integer()) :: :ok
+  def enable_notify(queue, throttle_ms \\ 250) do
+    name = to_string(queue)
+    :ok = create(name)
+    query!("SELECT pgmq.enable_notify_insert($1, $2::integer)", [name, throttle_ms])
+    :ok
+  end
+
+  @doc """
+  The NOTIFY channel pgmq uses for inserts on `queue` — also poked by
+  `notify/1` for non-insert wake-ups (e.g. `PgQueue.Workflow` making a
+  suspended dependent visible), so listeners need exactly one channel per queue.
+  """
+  @spec notify_channel(queue()) :: String.t()
+  def notify_channel(queue), do: "pgmq.#{queue_table(to_string(queue))}.INSERT"
+
+  @doc """
+  Nudges any listener on `queue`'s notify channel to check the queue now.
+  Fires on transaction commit; a no-op cost when nothing is listening.
+  """
+  @spec notify(queue()) :: :ok
+  def notify(queue) do
+    query!("SELECT pg_notify($1, '')", [notify_channel(queue)])
+    :ok
+  end
+
+  @doc "Deletes every message on `queue`, returning the count removed. Wraps `pgmq.purge_queue`."
+  @spec purge(queue()) :: non_neg_integer()
+  def purge(queue) do
+    case soft_query("SELECT pgmq.purge_queue($1)", [to_string(queue)]) do
+      {:ok, %{rows: [[count]]}} -> count
+      :absent -> 0
+    end
+  end
+
+  @doc """
+  Depth and age metrics for `queue`: `queue_length`, the age (seconds) of the
+  oldest/newest message, and the all-time `total_messages`. Wraps `pgmq.metrics`.
+  """
+  @spec metrics(queue()) :: %{
+          queue_length: non_neg_integer(),
+          oldest_msg_age_sec: non_neg_integer(),
+          newest_msg_age_sec: non_neg_integer(),
+          total_messages: non_neg_integer()
+        }
+  def metrics(queue) do
+    sql =
+      "SELECT queue_length, oldest_msg_age_sec, newest_msg_age_sec, total_messages FROM pgmq.metrics($1)"
+
+    case soft_query(sql, [to_string(queue)]) do
+      {:ok, %{rows: [[length, oldest, newest, total]]}} ->
+        %{
+          queue_length: length,
+          oldest_msg_age_sec: oldest || 0,
+          newest_msg_age_sec: newest || 0,
+          total_messages: total
+        }
+
+      :absent ->
+        %{queue_length: 0, oldest_msg_age_sec: 0, newest_msg_age_sec: 0, total_messages: 0}
+    end
+  end
+
+  # ── Introspection (reads pgmq's per-queue tables; pgmq has no function for these) ──
+
+  @doc "Every message currently on `queue` (visible or not), oldest first by `msg_id`."
+  @spec list(queue()) :: [message()]
+  def list(queue) do
+    name = to_string(queue)
+
+    sql =
+      "SELECT msg_id, read_ct, enqueued_at, vt, message, headers " <>
+        "FROM pgmq.#{queue_table(name)} ORDER BY msg_id"
+
+    case soft_query(sql, []) do
+      {:ok, %{rows: rows}} -> Enum.map(rows, &row_to_message/1)
+      :absent -> []
+    end
+  end
+
+  @doc "Archived (terminal) messages on `queue`, most-recently-archived first."
+  @spec archived(queue()) :: [map()]
+  def archived(queue) do
+    name = to_string(queue)
+
+    sql =
+      "SELECT msg_id, read_ct, message, archived_at FROM pgmq.#{archive_table(name)} ORDER BY archived_at DESC, msg_id DESC"
+
+    case soft_query(sql, []) do
+      {:ok, %{rows: rows}} -> Enum.map(rows, &row_to_archived/1)
+      :absent -> []
+    end
+  end
+
+  @doc """
+  Queued messages on `queue` whose JSON contains `match` (jsonb `@>` containment,
+  so nested fragments like `%{"meta" => %{"workflow_id" => id}}` work), FIFO by
+  `msg_id`. Powers the `PgQueue.Workflow` sibling scan and the `PgQueue.Chain`
+  predecessor gate.
+
+  ## Options
+    * `:before` - only messages with `msg_id` lower than this
+  """
+  @spec queued_matching(queue(), map(), keyword()) :: [message()]
+  def queued_matching(queue, match, opts \\ []) when is_map(match) do
+    name = to_string(queue)
+    {before_sql, params} = before_filter(Keyword.get(opts, :before), [match])
+
+    sql =
+      "SELECT msg_id, read_ct, enqueued_at, vt, message, headers " <>
+        "FROM pgmq.#{queue_table(name)} " <>
+        "WHERE message @> $1::jsonb#{before_sql} ORDER BY msg_id"
+
+    case soft_query(sql, params) do
+      {:ok, %{rows: rows}} -> Enum.map(rows, &row_to_message/1)
+      :absent -> []
+    end
+  end
+
+  @doc """
+  Archived messages on `queue` whose JSON contains `match` (jsonb `@>`
+  containment), FIFO by `msg_id`, with the terminal status/meta popped out as in
+  `archived/1`.
+
+  ## Options
+    * `:before` - only messages with `msg_id` lower than this
+    * `:status` - only messages archived with one of these statuses
+  """
+  @spec archived_matching(queue(), map(), keyword()) :: [map()]
+  def archived_matching(queue, match, opts \\ []) when is_map(match) do
+    name = to_string(queue)
+    {before_sql, params} = before_filter(Keyword.get(opts, :before), [match])
+
+    {status_sql, params} =
+      case Keyword.get(opts, :status) do
+        nil ->
+          {"", params}
+
+        statuses ->
+          {" AND message ->> '#{@status_key}' = ANY($#{length(params) + 1})",
+           params ++ [List.wrap(statuses)]}
+      end
+
+    sql =
+      "SELECT msg_id, read_ct, message, archived_at FROM pgmq.#{archive_table(name)} " <>
+        "WHERE message @> $1::jsonb#{before_sql}#{status_sql} ORDER BY msg_id"
+
+    case soft_query(sql, params) do
+      {:ok, %{rows: rows}} -> Enum.map(rows, &row_to_archived/1)
+      :absent -> []
+    end
+  end
+
+  defp before_filter(nil, params), do: {"", params}
+
+  defp before_filter(msg_id, params) when is_integer(msg_id),
+    do: {" AND msg_id < $#{length(params) + 1}", params ++ [msg_id]}
+
+  @doc """
+  Moves an archived message back onto the queue as a fresh, immediately-visible
+  message carrying `message` as its payload, preserving the archived row's
+  `read_ct`, `enqueued_at` and `headers` (so retry accounting and FIFO grouping
+  survive the round-trip). Returns `{:ok, new_msg_id}`, or `:error` when
+  `msg_id` is not in the archive. Powers `PgQueue.Workflow.retry_failed/2`.
+  """
+  @spec requeue_archived(queue(), integer(), map()) :: {:ok, integer()} | :error
+  def requeue_archived(queue, msg_id, message) when is_map(message) do
+    name = to_string(queue)
+
+    sql =
+      "WITH moved AS (DELETE FROM pgmq.#{archive_table(name)} WHERE msg_id = $1 " <>
+        "RETURNING read_ct, enqueued_at, headers) " <>
+        "INSERT INTO pgmq.#{queue_table(name)} (read_ct, enqueued_at, vt, message, headers) " <>
+        "SELECT read_ct, enqueued_at, clock_timestamp(), $2::jsonb, headers FROM moved " <>
+        "RETURNING msg_id"
+
+    case query!(sql, [msg_id, message]) do
+      %{rows: [[new_msg_id]]} -> {:ok, new_msg_id}
+      %{rows: []} -> :error
+    end
+  end
+
+  @doc "Deletes archived rows on `queue` older than `max_age_seconds`. Returns the count removed."
+  @spec prune_archive(queue(), number()) :: non_neg_integer()
+  def prune_archive(queue, max_age_seconds) do
+    name = to_string(queue)
+
+    sql =
+      "DELETE FROM pgmq.#{archive_table(name)} WHERE archived_at < clock_timestamp() - (interval '1 second' * $1)"
+
+    case soft_query(sql, [max_age_seconds * 1.0]) do
+      {:ok, %{num_rows: num_rows}} -> num_rows
+      :absent -> 0
+    end
+  end
+
+  # ── Row decoding ──
+
+  defp row_to_message([msg_id, read_ct, enqueued_at, vt, message, headers]) do
+    %{
+      msg_id: msg_id,
+      read_ct: read_ct,
+      enqueued_at: enqueued_at,
+      vt: vt,
+      message: message,
+      headers: headers
+    }
+  end
+
+  defp row_to_archived([msg_id, read_ct, message, archived_at]) do
+    {status, meta, payload} = pop_status(message)
+
+    %{
+      msg_id: msg_id,
+      read_ct: read_ct,
+      status: status,
+      meta: meta,
+      message: payload,
+      archived_at: archived_at
+    }
+  end
+
+  defp pop_status(message) when is_map(message) do
+    status = Map.get(message, @status_key)
+    meta = Map.get(message, @meta_key, %{})
+    {status, meta, Map.drop(message, [@status_key, @meta_key])}
+  end
+
+  # ── Helpers ──
+
+  defp query!(sql, params), do: repo().query!(sql, params)
+
+  # Runs a read-only query, treating "the queue's table doesn't exist yet" (a
+  # queue not yet provisioned by `PgQueue.Initializer`) — or pgmq not being
+  # installed at all — as an empty result rather than an error.
+  defp soft_query(sql, params) do
+    case repo().query(sql, params) do
+      {:ok, result} -> {:ok, result}
+      {:error, %Postgrex.Error{postgres: %{code: :undefined_table}}} -> :absent
+      {:error, %Postgrex.Error{postgres: %{code: :undefined_function}}} -> :absent
+      {:error, error} -> raise error
+    end
+  end
+
+  # The configured repo, memoized in `:persistent_term`. It is set once at boot
+  # and never changes at runtime, so caching it turns the per-query lookup into
+  # a constant-time read instead of an Application-env + keyword traversal on
+  # every `query!/2`. The one-time write on first use is the only mutation.
+  defp repo do
+    with nil <- :persistent_term.get({__MODULE__, :repo}, nil) do
+      Keyword.fetch!(config(), :repo)
+      |> tap(&:persistent_term.put({__MODULE__, :repo}, &1))
+    end
+  end
+
+  defp config, do: Application.get_env(:pgqueue, PgQueue, [])
+
+  # pgmq names the per-queue tables `q_<name>` / `a_<name>` in the `pgmq` schema.
+  # The name is validated because it is interpolated into the identifier.
+  # Public (undocumented) so PgQueue.Workflow can compose targeted queries
+  # without re-owning identifier safety.
+  @doc false
+  def queue_table(queue), do: "q_" <> safe_name!(queue)
+
+  @doc false
+  def archive_table(queue), do: "a_" <> safe_name!(queue)
+
+  defp safe_name!(queue) do
+    name = to_string(queue)
+
+    if name != "" and String.match?(name, ~r/\A[a-z][a-z0-9_]*\z/) do
+      name
+    else
+      raise ArgumentError, "invalid pgmq queue name: #{inspect(name)}"
+    end
+  end
+
+  defp to_int(seconds) when is_integer(seconds), do: seconds
+  defp to_int(seconds) when is_float(seconds), do: trunc(seconds)
+end

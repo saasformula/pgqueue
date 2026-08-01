@@ -1,0 +1,456 @@
+defmodule PgQueue do
+  @moduledoc """
+  A lightweight background-job system backed by a pgmq-style Postgres queue
+  (`PgQueue.Pgmq`), in the spirit of Oban but self-contained and dependency-light.
+
+  It provides the behaviors most job systems need:
+
+    * **at-least-once delivery** — jobs are claimed with a visibility timeout, so
+      a job whose runner dies mid-flight becomes visible again and is retried;
+    * **retries with backoff** — a failing job is rescheduled until its
+      `max_attempts` (pgmq's `read_ct`) is reached, then archived as `discarded`;
+    * **cancellation** — a worker returning `{:cancel, reason}` archives the job
+      as `cancelled` and never retries it;
+    * **inline testing** — with `testing: :inline`, `insert/1` runs the job
+      synchronously at enqueue time, exactly like Oban's inline test mode.
+
+  ## Configuration
+
+      config :pgqueue, PgQueue,
+        repo: MyApp.Repo,
+        queues: [default: 10, mailers: 5, webhooks: [concurrency: 5, fifo: true]],
+        notify: true,
+        poll_interval: :timer.seconds(1),
+        job_timeout: 300,
+        prune_max_age: 60 * 60 * 24 * 7,
+        prune_interval: :timer.hours(1)
+
+  A queue is `name: concurrency`, or `name: [concurrency: n, fifo: true]` for
+  strict-FIFO claiming: its producer reads with `PgQueue.Pgmq.read_grouped_head/3`
+  — at most one in-flight message per `x-pgmq-group` — instead of plain reads.
+  `PgQueue.Chain` workers stamp that group automatically per partition, and
+  `PgQueue.Workflow` jobs get a unique group each (no accidental serialization);
+  bare `PgQueue.Worker` jobs on a fifo queue share pgmq's default group and so
+  serialize — dedicate fifo queues to chained workloads.
+
+  The host app adds `PgQueue.child_specs/0` to its supervision tree (after its
+  repo) to start the producers, pruner and task supervisor. `PgQueue.Migration`
+  creates the queue tables in the configured schema.
+  """
+
+  require Logger
+
+  alias PgQueue.Initializer
+  alias PgQueue.Job
+  alias PgQueue.Notifier
+  alias PgQueue.Pgmq
+  alias PgQueue.Producer
+  alias PgQueue.Pruner
+
+  # Process-dictionary key for the per-process testing-mode override set by
+  # `PgQueue.Testing.with_testing_mode/2`. Mirrors Oban.Testing; production
+  # never sets it.
+  @testing_mode_key :pg_queue_testing_mode
+
+  @default_poll_interval 1_000
+  @default_job_timeout 300
+  @default_prune_max_age 60 * 60 * 24 * 7
+  @default_prune_interval 60 * 60 * 1_000
+  @default_backoff_base 5
+  @max_backoff 300
+
+  # ── Enqueuing ──
+
+  @doc """
+  Enqueues a `PgQueue.Job` built by a worker's `new/1`.
+
+  Honors the current testing mode:
+
+    * `:inline` — runs the job synchronously now (raising on failure), like Oban;
+    * `:manual` — only inserts the job, so a test can assert it was enqueued;
+    * otherwise — inserts the job for a running producer to pick up.
+
+  ## Options
+    * `:schedule_in` - seconds to delay before the job becomes visible. Takes
+      precedence over a `schedule_in` carried by the job itself (from `new/2`).
+  """
+  @spec insert(Job.t(), keyword()) :: {:ok, Job.t()}
+  def insert(%Job{} = job, opts \\ []) do
+    # Normalize args/meta to string keys up front so a worker sees the same
+    # shape whether it runs inline (in-memory) or after a JSON/jsonb round-trip
+    # through the queue — matching how Oban stringifies args at build time.
+    job = %{job | args: json_normalize(job.args), meta: json_normalize(job.meta)}
+
+    case testing_mode() do
+      :inline -> insert_inline(job)
+      _mode -> insert_enqueue(job, opts)
+    end
+  end
+
+  # Round-trip through JSON so nested atom keys/values become the strings the
+  # enqueued-then-decoded path would produce.
+  defp json_normalize(map) when is_map(map), do: Jason.decode!(Jason.encode!(map))
+
+  defp insert_enqueue(%Job{} = job, opts) do
+    delay = Keyword.get(opts, :schedule_in) || job.schedule_in || 0
+    {:ok, msg_id} = Pgmq.send(job.queue, encode(job), delay: delay, group: chain_group(job))
+    {:ok, %{job | id: msg_id}}
+  end
+
+  # A chained worker's jobs carry their partition as the pgmq FIFO group, so a
+  # `fifo: true` queue claims them strictly in order (at most one in flight per
+  # partition) — the chain's execution gate then only has policy work left.
+  defp chain_group(%Job{worker: worker} = job) do
+    if Code.ensure_loaded?(worker) and function_exported?(worker, :__chain_group__, 1) do
+      worker.__chain_group__(job)
+    else
+      nil
+    end
+  end
+
+  # Inline mode mirrors Oban `testing: :inline`: run the job in-process at enqueue
+  # time and raise on a genuine failure so the test surfaces it.
+  defp insert_inline(%Job{} = job) do
+    job = %{job | attempt: 1}
+
+    case run_job(job) do
+      {:error, reason} ->
+        raise "PgQueue inline job #{inspect(job.worker)} failed: #{inspect(reason)}"
+
+      _ok_cancel_discard_or_snooze ->
+        {:ok, job}
+    end
+  end
+
+  # ── Execution ──
+
+  @doc """
+  Runs a claimed pgmq `message` end to end: rebuilds the job, runs its worker, and
+  applies the outcome (archive / retry / discard). Returns the outcome tag.
+  """
+  @spec execute(atom(), Pgmq.message()) :: atom()
+  def execute(queue, message) do
+    job = decode(queue, message)
+    apply_result(queue, job, run_job(job))
+  end
+
+  @doc """
+  Runs `worker.perform/1`, mapping its return value to an outcome and trapping
+  raises/exits/throws so a crashing job becomes a retryable `{:error, _}` rather
+  than taking the caller down.
+
+  The mapping mirrors `Oban.Queue.Executor` (checked against Oban's source):
+
+    * `:ok` / `{:ok, value}` → success (archived `completed`)
+    * `{:cancel, reason}` → cancelled, never retried
+    * `:discard` / `{:discard, reason}` → discarded
+    * `{:snooze, seconds}` → rescheduled without consuming an attempt
+    * `{:error, reason}` → retried, or discarded past `max_attempts`
+    * a raise / exit / throw → logged with its stacktrace (which Oban preserves
+      on the failed job) and reported as `{:error, _}`, so it retries
+    * any other value → logged as a warning and treated as success, exactly like
+      Oban, since re-running a deterministic non-error return can never succeed
+  """
+  @spec run_job(Job.t()) ::
+          {:ok, term()}
+          | {:cancel, term()}
+          | {:discard, term()}
+          | {:snooze, non_neg_integer()}
+          | {:error, term()}
+  def run_job(%Job{worker: worker} = job) do
+    resolve_perform(worker.perform(job), worker)
+  rescue
+    exception ->
+      {:error, crash(worker, :error, exception, __STACKTRACE__)}
+  catch
+    kind, reason ->
+      {:error, crash(worker, kind, reason, __STACKTRACE__)}
+  end
+
+  # Map a worker's return value to an outcome tuple. Multiple clauses (rather than
+  # one `case`) so the recognized shapes read as a spec — mirroring Oban's executor.
+  defp resolve_perform(:ok, _worker), do: {:ok, :ok}
+  defp resolve_perform({:ok, value}, _worker), do: {:ok, value}
+  defp resolve_perform(:discard, _worker), do: {:discard, :discarded}
+  defp resolve_perform({:cancel, reason}, _worker), do: {:cancel, reason}
+  defp resolve_perform({:discard, reason}, _worker), do: {:discard, reason}
+
+  defp resolve_perform({:snooze, seconds}, _worker)
+       when is_integer(seconds) and seconds >= 0,
+       do: {:snooze, seconds}
+
+  defp resolve_perform({:error, reason}, _worker), do: {:error, reason}
+
+  defp resolve_perform(other, worker) do
+    Logger.warning(
+      "PgQueue: #{inspect(worker)} returned an unexpected value, treating as success: " <>
+        inspect(other)
+    )
+
+    {:ok, other}
+  end
+
+  # Log the full crash — kind, reason and stacktrace, the way Oban preserves the
+  # stacktrace on the failed job — and reduce it to a concise, persistable reason
+  # for the retry/discard record.
+  defp crash(worker, kind, reason, stacktrace) do
+    Logger.error(
+      "PgQueue: #{inspect(worker)} crashed: " <> Exception.format(kind, reason, stacktrace)
+    )
+
+    case kind do
+      :error -> {:exception, Exception.normalize(:error, reason, stacktrace)}
+      _kind -> {kind, reason}
+    end
+  end
+
+  @doc """
+  Applies a `run_job/1` outcome to the queue: archives terminal jobs, reschedules
+  retries with backoff, and discards jobs that have exhausted `max_attempts`.
+  """
+  @spec apply_result(atom(), Job.t(), tuple()) :: atom()
+  def apply_result(queue, %Job{} = job, outcome) do
+    case outcome do
+      {:ok, _value} ->
+        Pgmq.archive(queue, job.id, "completed")
+        :completed
+
+      {:cancel, reason} ->
+        Pgmq.archive(queue, job.id, "cancelled", %{reason: describe(reason)})
+        :cancelled
+
+      {:discard, reason} ->
+        Pgmq.archive(queue, job.id, "discarded", %{reason: describe(reason)})
+        :discarded
+
+      {:snooze, seconds} ->
+        Pgmq.snooze(queue, job.id, seconds)
+        :snoozed
+
+      {:error, reason} ->
+        retry_or_discard(queue, job, reason)
+    end
+  end
+
+  defp retry_or_discard(queue, %Job{attempt: attempt, max_attempts: max} = job, reason)
+       when attempt >= max do
+    Logger.warning(
+      "PgQueue: #{inspect(job.worker)} exhausted #{max} attempts, discarding: " <>
+        inspect(reason)
+    )
+
+    Pgmq.archive(queue, job.id, "discarded", %{reason: describe(reason), attempts: attempt})
+    :discarded
+  end
+
+  defp retry_or_discard(queue, %Job{} = job, reason) do
+    backoff = backoff_seconds(job.attempt)
+
+    Logger.info(
+      "PgQueue: #{inspect(job.worker)} attempt #{job.attempt}/#{job.max_attempts} " <>
+        "failed, retrying in #{backoff}s: #{inspect(reason)}"
+    )
+
+    Pgmq.set_vt(queue, job.id, backoff)
+    :retried
+  end
+
+  # ── Draining (synchronous processing; used by tests and maintenance) ──
+
+  @doc """
+  Synchronously claims and runs every currently-visible job on `queue` until it is
+  drained, returning an outcome summary. Mirrors `Oban.drain_queue/2`. Jobs that
+  fail and are rescheduled for a later retry are left in place (their backoff has
+  not elapsed), so a single drain terminates.
+
+  With `with_scheduled: true` (Oban's option of the same name), scheduled,
+  snoozed and retry-backoff jobs are made visible again before every pass, and
+  passes repeat until the queue is empty — this is how tests drive
+  `PgQueue.Workflow`/`PgQueue.Chain` graphs to completion, since gated jobs
+  re-snooze until their dependencies finish. A job that never stops snoozing
+  (e.g. a held chain) would loop forever, so passes are bounded by `:max_passes`.
+
+  ## Options
+    * `:vt` - visibility timeout (seconds) applied while a job runs (default `60`)
+    * `:batch` - how many jobs to claim per round (default `50`)
+    * `:with_scheduled` - also run scheduled/snoozed jobs, repeatedly, until the
+      queue drains (default `false`)
+    * `:max_passes` - upper bound on `with_scheduled: true` passes (default `50`)
+  """
+  @spec drain_queue(atom(), keyword()) :: %{optional(atom()) => non_neg_integer()}
+  def drain_queue(queue, opts \\ []) do
+    vt = Keyword.get(opts, :vt, 60)
+    batch = Keyword.get(opts, :batch, 50)
+
+    if Keyword.get(opts, :with_scheduled, false) do
+      max_passes = Keyword.get(opts, :max_passes, 50)
+      drain_scheduled_loop(queue, vt, batch, new_summary(), max_passes)
+    else
+      drain_loop(queue, vt, batch, new_summary())
+    end
+  end
+
+  defp drain_loop(queue, vt, batch, summary) do
+    case Pgmq.read(queue, vt, batch) do
+      [] ->
+        summary
+
+      messages ->
+        summary =
+          Enum.reduce(messages, summary, fn message, acc ->
+            tally(acc, execute(queue, message))
+          end)
+
+        drain_loop(queue, vt, batch, summary)
+    end
+  end
+
+  defp drain_scheduled_loop(_queue, _vt, _batch, summary, 0), do: summary
+
+  defp drain_scheduled_loop(queue, vt, batch, summary, passes) do
+    Pgmq.make_all_visible(queue)
+    summary = drain_loop(queue, vt, batch, summary)
+
+    if Pgmq.list(queue) == [] do
+      summary
+    else
+      drain_scheduled_loop(queue, vt, batch, summary, passes - 1)
+    end
+  end
+
+  # ── Serialization ──
+
+  @doc false
+  @spec encode(Job.t()) :: map()
+  def encode(%Job{} = job) do
+    %{
+      "worker" => to_string(job.worker),
+      "args" => job.args,
+      "max_attempts" => job.max_attempts,
+      "meta" => job.meta || %{}
+    }
+  end
+
+  @doc false
+  @spec decode(atom(), Pgmq.message()) :: Job.t()
+  def decode(queue, %{
+        msg_id: msg_id,
+        read_ct: read_ct,
+        enqueued_at: enqueued_at,
+        message: message
+      }) do
+    %Job{
+      id: msg_id,
+      queue: queue,
+      worker: to_worker(message["worker"]),
+      args: message["args"] || %{},
+      max_attempts: message["max_attempts"] || 20,
+      attempt: read_ct,
+      enqueued_at: enqueued_at,
+      meta: message["meta"] || %{}
+    }
+  end
+
+  # Workers are compiled modules, so their atoms already exist —
+  # `to_existing_atom` avoids the unbounded-atom risk of `to_atom` on stored data.
+  defp to_worker(worker) when is_binary(worker), do: String.to_existing_atom(worker)
+
+  # ── Supervision / config ──
+
+  @doc """
+  Child specs for the queue subsystem — the task supervisor, plus (unless in
+  test mode) the producer registry, one producer per configured queue, the
+  archive pruner, and — with `notify: true` — the `PgQueue.Notifier` that turns
+  polling into LISTEN/NOTIFY push. Add these to the host app's supervision tree
+  after its repo.
+  """
+  @spec child_specs() :: [Supervisor.child_spec() | {module(), keyword()}]
+  def child_specs do
+    [{Task.Supervisor, name: PgQueue.TaskSupervisor} | queue_children()]
+  end
+
+  defp queue_children do
+    if testing_mode() in [:inline, :manual] do
+      []
+    else
+      poll_interval = Keyword.get(config(), :poll_interval, @default_poll_interval)
+      job_timeout = Keyword.get(config(), :job_timeout, @default_job_timeout)
+      queues = configured_queues()
+
+      producers =
+        for {queue, opts} <- queues do
+          {Producer,
+           queue: queue,
+           concurrency: opts[:concurrency],
+           fifo: opts[:fifo],
+           poll_interval: poll_interval,
+           job_timeout: job_timeout}
+        end
+
+      pruner =
+        {Pruner,
+         queues: Keyword.keys(queues),
+         max_age: Keyword.get(config(), :prune_max_age, @default_prune_max_age),
+         interval: Keyword.get(config(), :prune_interval, @default_prune_interval)}
+
+      notifier =
+        if Keyword.get(config(), :notify, false) do
+          [
+            {Notifier,
+             queues: Keyword.keys(queues),
+             throttle_ms: Keyword.get(config(), :notify_throttle_ms, 250)}
+          ]
+        else
+          []
+        end
+
+      # The initializer provisions every configured queue before the producers
+      # and notifier read them, so the enqueue path never creates on demand.
+      initializer = {Initializer, queues: Keyword.keys(queues)}
+
+      [initializer, {Registry, keys: :unique, name: PgQueue.Registry}, pruner | producers] ++
+        notifier
+    end
+  end
+
+  # A queue configures as `name: concurrency` or `name: [concurrency: n, fifo: bool]`.
+  defp configured_queues do
+    config()
+    |> Keyword.get(:queues, [])
+    |> Enum.map(fn
+      {queue, concurrency} when is_integer(concurrency) ->
+        {queue, [concurrency: concurrency, fifo: false]}
+
+      {queue, opts} when is_list(opts) ->
+        {queue,
+         [concurrency: Keyword.get(opts, :concurrency, 1), fifo: Keyword.get(opts, :fifo, false)]}
+    end)
+  end
+
+  @doc """
+  The current testing mode: a per-process override (set by
+  `PgQueue.Testing.with_testing_mode/2`) or the configured default. `nil` in
+  dev/prod, where producers do the work.
+  """
+  @spec testing_mode() :: :inline | :manual | nil
+  def testing_mode do
+    Process.get(@testing_mode_key) || Keyword.get(config(), :testing)
+  end
+
+  defp config, do: Application.get_env(:pgqueue, __MODULE__, [])
+
+  # ── Helpers ──
+
+  # Exponential backoff with jitter, capped — the shape of Oban's default backoff.
+  defp backoff_seconds(attempt) do
+    capped = min(trunc(@default_backoff_base * :math.pow(2, attempt - 1)), @max_backoff)
+    capped + :rand.uniform(@default_backoff_base)
+  end
+
+  defp new_summary, do: %{completed: 0, cancelled: 0, discarded: 0, retried: 0, snoozed: 0}
+
+  defp tally(summary, outcome), do: Map.update(summary, outcome, 1, &(&1 + 1))
+
+  defp describe(reason) when is_binary(reason), do: reason
+  defp describe(reason), do: inspect(reason)
+end

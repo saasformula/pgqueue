@@ -1,0 +1,37 @@
+# PgQueue App Guidelines
+
+Dependency-light background-job library (namespace `PgQueue.*`) backed by [pgmq](https://github.com/pgmq/pgmq), in the spirit of Oban but self-contained; first used to replace Oban in `helpdesk`. It is a **pure library** — no OTP `mod:`, no repo of its own; it talks to a repo supplied by the host. The repo is a runtime atom, so pgqueue has **no compile dependency** on its host. Depends only on `:ecto_sql` + `:jason`.
+
+## Adopting PgQueue in a Host App
+
+1. Add `{:pgqueue, in_umbrella: true}` to the host app's `deps`.
+2. Configure it against the host's repo — via app env, NOT repo `start_link` opts (see the `PgQueue.Notifier` gotcha below):
+
+       config :pgqueue, PgQueue,
+         repo: MyApp.Repo,
+         queues: [default: 10, mailers: 5, webhooks: [concurrency: 5, fifo: true]],
+         notify: true,
+         poll_interval: :timer.seconds(1),
+         job_timeout: 300,
+         prune_max_age: 60 * 60 * 24 * 7,
+         prune_interval: :timer.hours(1)
+
+   A queue is `name: concurrency`, or `name: [concurrency: n, fifo: true]` for strict-FIFO claiming — dedicate fifo queues to `PgQueue.Chain` workloads (bare workers on a fifo queue share pgmq's default group and so serialize). Other keys: `notify_throttle_ms` (insert-trigger throttle, default 250), `workflow_rescue_interval` (rescue-poll cadence for dependency-gated jobs, default 300s), `testing` (`:inline` / `:manual`).
+3. Add `PgQueue.child_specs/0` to the host's supervision tree **after its repo**.
+4. Install pgmq and provision queues in a migration: `PgQueue.Migration.up(queues: [...])` / `down(queues: [...])`. Listing queues there is optional — configured queues are otherwise created at boot by `PgQueue.Initializer`.
+
+## Module Responsibilities
+
+- **PgQueue** — engine: `insert/1` (inline / manual / enqueue), `run_job` + `apply_result` (archive / retry-with-backoff / discard), `drain_queue/2`, `child_specs/0` (task supervisor + per-queue producers + pruner; `[]` producers under inline testing)
+- **PgQueue.Pgmq** — thin client over the extension's `pgmq.*` functions (`create` / `send` / `send_batch` / `read` / `delete` / `archive` / `set_vt` / `purge_queue` / `metrics`); the extension owns claiming (`FOR UPDATE SKIP LOCKED`), the visibility timeout and `read_ct`. `archive/4` calls `pgmq.archive` then stamps the Oban-style terminal `status` + `meta` onto the archived message (pgmq's archive has no such columns); `snooze/3` = `pgmq.set_vt` + a `read_ct` rollback (pgmq has no snooze). Queues are created lazily on first `send`
+- **PgQueue.Worker / PgQueue.Job** — `Oban.Worker`-style behaviour (`use PgQueue.Worker, queue:, max_attempts:, meta:, schedule_in:` + `new/1,2`) and job struct; `perform/1` returns `:ok | {:cancel, r} | {:discard, r} | {:error, r} | {:snooze, s}`
+- **PgQueue.Workflow / PgQueue.Chain / PgQueue.Snooze** — a workflow ENGINE on pgmq (no Oban): Workflow = named-job dependency DAGs (`new/add/add_workflow/insert`, fan-out/fan-in, multi-queue, recorded outputs via `get_recorded`/`all_recorded`, cascade policies `on_cancelled:`/`on_discarded:`, ops `status`/`cancel_all`/`retry_failed`, `:unique_key` enforced by a unique index). Graph state lives in dedicated tables `pgqueue.workflows`/`pgqueue.workflow_jobs` (installed by `PgQueue.Migration`), NOT in messages — gate checks are PK lookups and archive pruning can't break a running workflow. Execution is EVENT-DRIVEN: dependents enqueue suspended; a settling job decrements dependents' `remaining_deps` in the same tx and wakes whoever hits 0 (failure cascades settle dependents `cancelled` engine-side); polling is only the self-healing backstop (`workflow_rescue_interval`, snooze is attempt-neutral via pgmq `read_ct` rollback). Chain = strict per-partition FIFO (`chain: [by: [args: :key]]`, `:hold` policies): jobs are stamped with pgmq's `x-pgmq-group` header per partition, and on a `fifo: true` queue the producer claims via `pgmq.read_grouped_head` (one in-flight message per group — pgmq's FIFO-queues machinery); the execution gate stays as the policy layer + ordering backstop on plain queues (gate reads the queue TABLE, so retry backoffs/vt-expiry can't reorder). Workers implement `process/1`
+- **PgQueue.Notifier** — opt-in LISTEN/NOTIFY (`config :pgqueue, PgQueue, notify: true`): listens on pgmq's per-queue insert-trigger channel (`Pgmq.enable_notify/2`, throttled) plus explicit wake notifies, and nudges the matching `PgQueue.Producer` (registered in `PgQueue.Registry`) — jobs and workflow wakes start in ms instead of a poll tick; polling stays as fallback. GOTCHA: it derives its LISTEN connection from `repo.config()` — config the repo via app env (start_link opts are invisible to `config/0`)
+- **PgQueue.Producer** — per-queue poller (interval polling + top-up dispatch on job completion), one monitored task per job under `PgQueue.TaskSupervisor`; **PgQueue.Pruner** trims the archive
+- **PgQueue.Migration** — `up(queues:)` installs pgmq by running the vendored `priv/sql/pgmq.sql` then `pgmq.create/1` per queue; `down(queues:)` drops the queues (leaves pgmq installed). pgmq is **vendored as a pure-SQL install** (100% pl/pgSQL — no compiled extension) that runs on **stock Postgres** (the `pgvector/pgvector` image) with **no `CREATE EXTENSION`**; `install_pgmq/1` applies it atomically and idempotently, splitting the multi-statement script itself (Ecto's Postgres adapter takes one statement per query — `query_many` is MySQL-only). `install_pgmq/1` also runs standalone — release `eval`, IEx, or `mix pgqueue.install` — for prod installs outside a migration. pgmq keeps its per-queue tables `pgmq.q_<name>` / `pgmq.a_<name>` in its own `pgmq` schema
+- **PgQueue.Testing** — `with_testing_mode/2`, `assert_enqueued/1` / `refute_enqueued/1` (queue defaults to `:default`), `all_enqueued/1`
+
+## Job Semantics & Testing
+
+- Retries mirror Oban `max_attempts` (pgmq's `read_ct` + backoff, then archived as `discarded`); `{:cancel, reason}` archives as `cancelled`; `{:snooze, s}` reschedules without consuming an attempt.
+- Tests: plain `PgQueue.drain_queue/1` completes whole single-queue workflow graphs (wakes fire in-drain); composition tests are pgqueue's own suite (`apps/pgqueue/test/`, via `PgQueue.TestRepo` + `PgQueue.QueueCase`).
