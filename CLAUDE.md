@@ -34,4 +34,5 @@ Dependency-light background-job library (namespace `PgQueue.*`) backed by [pgmq]
 ## Job Semantics & Testing
 
 - Retries mirror Oban `max_attempts` (pgmq's `read_ct` + backoff, then archived as `discarded`); `{:cancel, reason}` archives as `cancelled`; `{:snooze, s}` reschedules without consuming an attempt.
-- Tests: plain `PgQueue.drain_queue/1` completes whole single-queue workflow graphs (wakes fire in-drain); composition tests are pgqueue's own suite (`apps/pgqueue/test/`, via `PgQueue.TestRepo` + `PgQueue.QueueCase`).
+- Poison messages never crash a claimer: a worker name with no live atom (renamed/removed worker, or only a newer node has it mid-rolling-deploy) decodes with the string kept as `job.worker` and fails `{:error, {:unknown_worker, name}}` through the normal retry/discard path, while a message that cannot decode at all is archived `discarded` at claim time (`PgQueue.safe_decode/2` + `discard_undecodable/3`); the producer re-claims after discarding so a poison batch cannot idle free capacity until the next poll.
+- Tests: plain `PgQueue.drain_queue/1` completes whole single-queue workflow graphs (wakes fire in-drain); composition tests are pgqueue's own suite (`test/pg_queue/`, via `PgQueue.TestRepo` + `PgQueue.QueueCase` — `config/test.exs` points the standalone suite at a local `pgqueue_test` database).

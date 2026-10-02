@@ -105,17 +105,34 @@ defmodule PgQueue.Producer do
     capacity = state.concurrency - map_size(state.running)
 
     if capacity > 0 do
-      running =
+      {running, discarded} =
         state
         |> claim(capacity)
-        |> Enum.reduce(state.running, fn message, acc ->
-          job = PgQueue.decode(state.queue, message)
+        |> Enum.reduce({state.running, 0}, fn message, {acc, discarded} ->
+          case PgQueue.safe_decode(state.queue, message) do
+            {:ok, job} ->
+              task =
+                Task.Supervisor.async_nolink(PgQueue.TaskSupervisor, PgQueue, :run_job, [job])
 
-          task = Task.Supervisor.async_nolink(PgQueue.TaskSupervisor, PgQueue, :run_job, [job])
-          Map.put(acc, task.ref, job)
+              {Map.put(acc, task.ref, job), discarded}
+
+            # A malformed message would raise again on every future claim:
+            # crashing here would wipe `running` (orphaning every in-flight
+            # job's result) and re-claim the same message after each restart,
+            # forever. Archive it as discarded and keep the producer alive.
+            {:error, error} ->
+              PgQueue.discard_undecodable(state.queue, message, error)
+              {acc, discarded + 1}
+          end
         end)
 
-      %{state | running: running}
+      state = %{state | running: running}
+
+      # Discarded messages consumed claim slots without starting any task, so
+      # no completion top-up would follow them: claim again rather than leave
+      # free capacity idle until the next poll tick. Each pass archives what
+      # it discards (or leaves it invisible), so this terminates.
+      if discarded > 0, do: dispatch(state), else: state
     else
       state
     end
