@@ -20,6 +20,10 @@ Oban instance with `PgQueue`.
 - At-least-once delivery with per-queue concurrency limits.
 - Retries with exponential backoff (Oban-style `max_attempts`), plus
   `{:cancel, _}`, `{:discard, _}`, and attempt-neutral `{:snooze, _}`.
+- Poison-message safety: a job whose worker module no longer exists fails
+  through the normal retry/discard path (a newer node can still claim it
+  mid-rolling-deploy), and an undecodable message is archived `discarded` at
+  claim time — neither can crash a producer.
 - **Workflows** — dependency-DAG jobs (fan-out / fan-in, multi-queue,
   recorded outputs, cascade policies) via `PgQueue.Workflow`.
 - **Chains** — strict per-partition FIFO ordering via `PgQueue.Chain`.

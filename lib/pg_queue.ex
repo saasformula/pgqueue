@@ -127,11 +127,51 @@ defmodule PgQueue do
   @doc """
   Runs a claimed pgmq `message` end to end: rebuilds the job, runs its worker, and
   applies the outcome (archive / retry / discard). Returns the outcome tag.
+
+  A message that cannot even be rebuilt into a job (a malformed payload) is
+  archived as `discarded`: it could never run anywhere, and leaving it on the
+  queue would make every future claim trip over it again.
   """
   @spec execute(atom(), Pgmq.message()) :: atom()
   def execute(queue, message) do
-    job = decode(queue, message)
-    apply_result(queue, job, run_job(job))
+    case safe_decode(queue, message) do
+      {:ok, job} -> apply_result(queue, job, run_job(job))
+      {:error, error} -> discard_undecodable(queue, message, error)
+    end
+  end
+
+  @doc false
+  @spec safe_decode(atom(), Pgmq.message()) :: {:ok, Job.t()} | {:error, Exception.t()}
+  def safe_decode(queue, message) do
+    {:ok, decode(queue, message)}
+  rescue
+    error -> {:error, error}
+  end
+
+  # Archiving is itself rescued: failing to discard a poison message must not
+  # take the claimer down — the message just stays claimed until its visibility
+  # timeout and is discarded on a later claim.
+  @doc false
+  @spec discard_undecodable(atom(), Pgmq.message(), Exception.t()) :: :discarded
+  def discard_undecodable(queue, %{msg_id: msg_id}, error) do
+    Logger.error(
+      "PgQueue: discarding undecodable message #{msg_id} on #{queue}: " <>
+        Exception.message(error)
+    )
+
+    Pgmq.archive(queue, msg_id, "discarded", %{
+      reason: "undecodable: " <> Exception.message(error)
+    })
+
+    :discarded
+  rescue
+    archive_error ->
+      Logger.error(
+        "PgQueue: could not archive undecodable message #{msg_id} on #{queue}: " <>
+          inspect(archive_error)
+      )
+
+      :discarded
   end
 
   @doc """
@@ -150,6 +190,12 @@ defmodule PgQueue do
       on the failed job) and reported as `{:error, _}`, so it retries
     * any other value → logged as a warning and treated as success, exactly like
       Oban, since re-running a deterministic non-error return can never succeed
+
+  A job whose stored worker name did not resolve to a known module when it was
+  decoded (its `worker` is still a string) fails with
+  `{:error, {:unknown_worker, name}}`: it retries with backoff — during a
+  rolling deploy a newer node that has the module can claim it meanwhile — and
+  a worker that no longer exists anywhere discards after `max_attempts`.
   """
   @spec run_job(Job.t()) ::
           {:ok, term()}
@@ -157,6 +203,11 @@ defmodule PgQueue do
           | {:discard, term()}
           | {:snooze, non_neg_integer()}
           | {:error, term()}
+  def run_job(%Job{worker: worker}) when is_binary(worker) do
+    Logger.warning("PgQueue: unknown worker #{worker} (module not loaded on this node)")
+    {:error, {:unknown_worker, worker}}
+  end
+
   def run_job(%Job{worker: worker} = job) do
     resolve_perform(worker.perform(job), worker)
   rescue
@@ -352,8 +403,16 @@ defmodule PgQueue do
   end
 
   # Workers are compiled modules, so their atoms already exist —
-  # `to_existing_atom` avoids the unbounded-atom risk of `to_atom` on stored data.
-  defp to_worker(worker) when is_binary(worker), do: String.to_existing_atom(worker)
+  # `to_existing_atom` avoids the unbounded-atom risk of `to_atom` on stored
+  # data. A name with no live atom (the worker was renamed or removed, or only
+  # a newer node has it mid-rolling-deploy) stays a string: the job still
+  # decodes, and `run_job/1` fails it through the ordinary retry/discard path
+  # instead of the decode raising inside whatever process claimed the message.
+  defp to_worker(worker) when is_binary(worker) do
+    String.to_existing_atom(worker)
+  rescue
+    ArgumentError -> worker
+  end
 
   # ── Supervision / config ──
 
