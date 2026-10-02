@@ -175,6 +175,40 @@ defmodule PgQueue do
   end
 
   @doc """
+  Runs an already-claimed, decoded `job` and acknowledges its own outcome —
+  `run_job/1` then `apply_result/3` — in the calling process. This is what
+  `PgQueue.Producer` tasks run, so the ack does not depend on the producer
+  being alive when the job finishes: a job that completes while its producer
+  is restarting is archived normally instead of staying claimed until the
+  visibility timeout re-runs it.
+
+  The ack is rescued: once the worker has run, an ack failure (a database
+  blip at archive time) must not crash this process — the crash would reach
+  the producer as a `:DOWN` and be re-applied as `{:error, _}`, which on a
+  final attempt would archive a *successful* run as `discarded`. Logging and
+  leaving the message claimed keeps the record truthful, and the visibility
+  timeout re-delivers it exactly as it always re-delivered unacknowledged
+  jobs.
+  """
+  @spec execute_claimed(atom(), Job.t()) :: atom()
+  def execute_claimed(queue, %Job{} = job) do
+    apply_claimed_result(queue, job, run_job(job))
+  end
+
+  defp apply_claimed_result(queue, job, outcome) do
+    apply_result(queue, job, outcome)
+  rescue
+    error ->
+      Logger.error(
+        "PgQueue: applying the #{inspect(elem(outcome, 0))} outcome of msg_id=#{job.id} " <>
+          "on #{queue} failed, leaving it claimed for visibility-timeout redelivery: " <>
+          inspect(error)
+      )
+
+      :apply_failed
+  end
+
+  @doc """
   Runs `worker.perform/1`, mapping its return value to an outcome and trapping
   raises/exits/throws so a crashing job becomes a retryable `{:error, _}` rather
   than taking the caller down.

@@ -3,10 +3,14 @@ defmodule PgQueue.Producer do
   Polls a single pgmq queue and dispatches claimed jobs to their workers.
 
   Concurrency is bounded by `:concurrency`: the producer never has more than that
-  many jobs running at once. Each job runs in a monitored task under
-  `PgQueue.TaskSupervisor`, so a job crash can never take the producer down — the
-  outcome (success / cancel / retry / discard) is applied by
-  `PgQueue.apply_result/3` when the task reports back. A single periodic timer
+  many jobs running at once. Each job runs — and acknowledges its own outcome —
+  in a monitored task under `PgQueue.TaskSupervisor`
+  (`PgQueue.execute_claimed/2`), so a job crash can never take the producer
+  down, and a job that finishes while its producer is restarting is still
+  archived instead of staying claimed until the visibility timeout re-runs it.
+  The task's completion report is pure capacity bookkeeping; only a task that
+  dies *before* its ack (killed mid-run) is applied by the producer, as a
+  retryable `{:error, _}`, from the `:DOWN` fallback. A single periodic timer
   drives polling; finishing a job triggers an immediate top-up dispatch without
   stacking extra timers, and `PgQueue.Notifier` can nudge the producer
   out-of-band.
@@ -81,17 +85,22 @@ defmodule PgQueue.Producer do
   # another timer — the periodic :poll loop stays the only timer owner.
   def handle_info(:notify, state), do: {:noreply, dispatch(state)}
 
-  # A job task finished and reported its normalized outcome.
-  def handle_info({ref, result}, state) when is_map_key(state.running, ref) do
+  # A job task finished. It already applied its own outcome
+  # (`PgQueue.execute_claimed/2`) before replying, so the report is pure
+  # capacity bookkeeping: free the slot and top up — never apply again here.
+  def handle_info({ref, _outcome}, state) when is_map_key(state.running, ref) do
     Process.demonitor(ref, [:flush])
-    {job, running} = Map.pop(state.running, ref)
-    safe_apply_result(state.queue, job, result)
+    {_job, running} = Map.pop(state.running, ref)
     {:noreply, dispatch(%{state | running: running})}
   end
 
-  # A job task went down abnormally before reporting (e.g. it was killed).
-  # `run_job/1` traps ordinary failures, so this is rare — treat it as an error
-  # so the job still retries or discards.
+  # A job task went down abnormally — killed mid-run, since `run_job/1` traps
+  # ordinary failures and `execute_claimed/2` rescues ack failures. The task
+  # never applied an outcome, so apply a retryable error for it rather than
+  # leave the job to wait out its visibility timeout. In the sliver where the
+  # kill landed between the task's ack and its reply, this re-apply is a
+  # no-op: archive stamps are first-write-wins, and a vt reset on a message
+  # the ack already archived touches nothing.
   def handle_info({:DOWN, ref, :process, _pid, reason}, state)
       when is_map_key(state.running, ref) do
     {job, running} = Map.pop(state.running, ref)
@@ -113,7 +122,10 @@ defmodule PgQueue.Producer do
           case PgQueue.safe_decode(state.queue, message) do
             {:ok, job} ->
               task =
-                Task.Supervisor.async_nolink(PgQueue.TaskSupervisor, PgQueue, :run_job, [job])
+                Task.Supervisor.async_nolink(PgQueue.TaskSupervisor, PgQueue, :execute_claimed, [
+                  state.queue,
+                  job
+                ])
 
               {Map.put(acc, task.ref, job), discarded?}
 
