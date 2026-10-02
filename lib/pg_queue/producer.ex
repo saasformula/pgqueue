@@ -76,7 +76,8 @@ defmodule PgQueue.Producer do
     {:noreply, state}
   end
 
-  # An out-of-band nudge (PgQueue.Notifier): dispatch now, but do not schedule
+  # An out-of-band nudge (PgQueue.Notifier, or dispatch itself after
+  # discarding an undecodable message): dispatch now, but do not schedule
   # another timer — the periodic :poll loop stays the only timer owner.
   def handle_info(:notify, state), do: {:noreply, dispatch(state)}
 
@@ -100,23 +101,21 @@ defmodule PgQueue.Producer do
 
   def handle_info(_msg, state), do: {:noreply, state}
 
-  # Claims up to the free capacity and starts a task per claimed job. Nothing
-  # else re-enters dispatch between wake-ups: it runs only on the poll tick,
-  # on a notifier nudge, and on each finished task's report (the top-up).
+  # Claims up to the free capacity and starts a task per claimed job.
   defp dispatch(state) do
     capacity = state.concurrency - map_size(state.running)
 
     if capacity > 0 do
-      {running, discarded} =
+      {running, discarded?} =
         state
         |> claim(capacity)
-        |> Enum.reduce({state.running, 0}, fn message, {acc, discarded} ->
+        |> Enum.reduce({state.running, false}, fn message, {acc, discarded?} ->
           case PgQueue.safe_decode(state.queue, message) do
             {:ok, job} ->
               task =
                 Task.Supervisor.async_nolink(PgQueue.TaskSupervisor, PgQueue, :run_job, [job])
 
-              {Map.put(acc, task.ref, job), discarded}
+              {Map.put(acc, task.ref, job), discarded?}
 
             # A malformed message would raise again on every future claim:
             # crashing here would wipe `running` (orphaning every in-flight
@@ -124,20 +123,17 @@ defmodule PgQueue.Producer do
             # forever. Archive it as discarded and keep the producer alive.
             {:error, error} ->
               PgQueue.discard_undecodable(state.queue, message, error)
-              {acc, discarded + 1}
+              {acc, true}
           end
         end)
 
-      state = %{state | running: running}
+      # A discarded message starts no task, so unlike every other claimed
+      # message it will never send the completion report that tops the queue
+      # back up. Nudge ourselves — the same wake-up the notifier sends — so
+      # the jobs behind it are claimed now rather than on the next poll tick.
+      if discarded?, do: send(self(), :notify)
 
-      # A discarded message started no task, so no completion top-up will
-      # re-enter dispatch for the jobs queued behind it — with the notify
-      # nudge already consumed, they would sit until the next poll tick
-      # despite the free capacity. Dispatch again now instead. The recursion
-      # terminates: it only runs when this pass discarded something, and a
-      # discarded message cannot be claimed again (archived — or, if archiving
-      # failed, invisible until its visibility timeout).
-      if discarded > 0, do: dispatch(state), else: state
+      %{state | running: running}
     else
       state
     end
