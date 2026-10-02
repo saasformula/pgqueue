@@ -100,7 +100,9 @@ defmodule PgQueue.Producer do
 
   def handle_info(_msg, state), do: {:noreply, state}
 
-  # Claim up to the free capacity and start a task per claimed job.
+  # Claims up to the free capacity and starts a task per claimed job. Nothing
+  # else re-enters dispatch between wake-ups: it runs only on the poll tick,
+  # on a notifier nudge, and on each finished task's report (the top-up).
   defp dispatch(state) do
     capacity = state.concurrency - map_size(state.running)
 
@@ -128,10 +130,13 @@ defmodule PgQueue.Producer do
 
       state = %{state | running: running}
 
-      # Discarded messages consumed claim slots without starting any task, so
-      # no completion top-up would follow them: claim again rather than leave
-      # free capacity idle until the next poll tick. Each pass archives what
-      # it discards (or leaves it invisible), so this terminates.
+      # A discarded message started no task, so no completion top-up will
+      # re-enter dispatch for the jobs queued behind it — with the notify
+      # nudge already consumed, they would sit until the next poll tick
+      # despite the free capacity. Dispatch again now instead. The recursion
+      # terminates: it only runs when this pass discarded something, and a
+      # discarded message cannot be claimed again (archived — or, if archiving
+      # failed, invisible until its visibility timeout).
       if discarded > 0, do: dispatch(state), else: state
     else
       state
