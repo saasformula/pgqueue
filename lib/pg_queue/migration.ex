@@ -83,6 +83,10 @@ defmodule PgQueue.Migration do
   gate checks are indexed lookups and pruning the pgmq archive cannot lose
   workflow state. Called by `up/0` and usable standalone (release `eval`, IEx)
   like `install_pgmq/1`.
+
+  Re-running it also upgrades an existing install: columns added by later
+  pgqueue versions are applied with `ADD COLUMN IF NOT EXISTS`. After upgrading
+  pgqueue, call it from a new host migration.
   """
   @spec install_workflow_tables(module()) :: :ok
   def install_workflow_tables(repo) do
@@ -129,8 +133,19 @@ defmodule PgQueue.Migration do
       """
     ]
 
-    Enum.each(statements, &repo.query!(&1, [], timeout: 60_000))
+    Enum.each(statements ++ upgrades(), &repo.query!(&1, [], timeout: 60_000))
     :ok
+  end
+
+  # Columns added after the tables first shipped. Each statement is idempotent,
+  # so re-running `install_workflow_tables/1` (from a new host migration, or
+  # `up/1`) upgrades an existing install in place.
+  defp upgrades do
+    [
+      # Shared workflow state and its per-key reducers (PgQueue.Workflow.Reducer).
+      "ALTER TABLE pgqueue.workflows ADD COLUMN IF NOT EXISTS state jsonb NOT NULL DEFAULT '{}'::jsonb",
+      "ALTER TABLE pgqueue.workflows ADD COLUMN IF NOT EXISTS reducers jsonb NOT NULL DEFAULT '{}'::jsonb"
+    ]
   end
 
   @doc "Drops the workflow-engine tables and their `pgqueue` schema."

@@ -27,7 +27,9 @@ defmodule PgQueue.Workflow do
   The return value follows the same contract as `perform/1`
   (`:ok | {:ok, value} | {:error, term} | {:cancel, term} | {:snooze, seconds}`),
   and when it returns `{:ok, value}` the `value` is **recorded** so dependents
-  can read it with `get_recorded/3`.
+  can read it with `get_recorded/3`. A job may also return
+  `{:ok, value, directives}` to act on the workflow as it completes — see
+  "Shared state" below.
 
   ## Building and inserting
 
@@ -58,6 +60,39 @@ defmodule PgQueue.Workflow do
         all = PgQueue.Workflow.all_recorded(job, scope: :ancestors)
         ...
       end
+
+  ## Shared state
+
+  Recorded outputs are per job. A workflow can also carry one shared **state**
+  document that every job reads and writes — LangGraph's `StateGraph` state.
+  Seed it with `new/1` and give each key a reducer that decides how writes
+  combine (`PgQueue.Workflow.Reducer`: `:replace` by default, `:append`,
+  `:merge`, `:sum`, or a named `&Mod.fun/2`):
+
+      Workflow.new(
+        state: %{"pages" => [], "words" => 0},
+        reducers: [pages: :append, words: :sum]
+      )
+
+  A job writes by returning an `:update` directive:
+
+      def process(%PgQueue.Job{args: %{"url" => url}}) do
+        page = fetch(url)
+        {:ok, page.id, update: %{pages: [page.id], words: page.word_count}}
+      end
+
+  and reads with `get_state/1`. `update_state/2` writes from outside the
+  workflow (an operator, an API callback) with the same reducers, and
+  `overwrite/1` bypasses a reducer for one write (e.g. to reset a list).
+
+  An update is applied in the transaction that settles its job, under the
+  workflow's row lock: concurrent branches never lose each other's writes, and
+  an attempt that fails — or a job that settles any way other than completing —
+  writes nothing. There are no LangGraph-style super-steps, so parallel
+  branches see each other's writes in completion order: give keys that
+  parallel branches write a commutative reducer (`:append`, `:sum`, `:merge`);
+  `:replace` is last-writer-wins. State is stored as jsonb, so it is
+  JSON-normalized (string keys) like `context/1`.
 
   ## Operating on a running workflow
 
@@ -135,6 +170,8 @@ defmodule PgQueue.Workflow do
   alias PgQueue.Job
   alias PgQueue.Pgmq
   alias PgQueue.Snooze
+  alias PgQueue.Workflow.Overwrite
+  alias PgQueue.Workflow.Reducer
 
   @default_wait 5
   @default_rescue_interval 300
@@ -175,18 +212,38 @@ defmodule PgQueue.Workflow do
           nodes: [node_entry()],
           names: MapSet.t(String.t()),
           groups: %{optional(String.t()) => [String.t()]},
-          context: map()
+          context: map(),
+          state: map(),
+          reducers: %{optional(String.t()) => term()}
         }
 
   @typep node_entry :: %{name: String.t(), job: Job.t(), deps: [String.t()]}
 
-  defstruct id: nil, nodes: [], names: MapSet.new(), groups: %{}, context: %{}
+  @typedoc """
+  What a job asks of the workflow as it completes, returned as
+  `{:ok, value, directives}`:
+
+    * `:update` — a map of state writes, folded in with each key's reducer.
+  """
+  @type directives :: [update: map()]
+
+  @typedoc "What `c:process/1` returns: a `t:PgQueue.Worker.result/0`, or a value with directives."
+  @type result :: PgQueue.Worker.result() | {:ok, term(), directives()}
+
+  defstruct id: nil,
+            nodes: [],
+            names: MapSet.new(),
+            groups: %{},
+            context: %{},
+            state: %{},
+            reducers: %{}
 
   @doc """
   Called instead of `c:PgQueue.Worker.perform/1`. Return `{:ok, value}` to
-  record `value` for dependents.
+  record `value` for dependents, or `{:ok, value, directives}` to also act on
+  the workflow (see `t:directives/0`).
   """
-  @callback process(job :: Job.t()) :: PgQueue.Worker.result()
+  @callback process(job :: Job.t()) :: result()
 
   # --- Worker macro -------------------------------------------------------
 
@@ -223,12 +280,18 @@ defmodule PgQueue.Workflow do
     * `:id` — override the generated workflow id (any string).
     * `:context` — a static map handed to every job, readable with `context/1`.
       JSON-normalized on insert (string keys).
+    * `:state` — the initial shared state (see "Shared state"). JSON-normalized
+      on insert. Default `%{}`.
+    * `:reducers` — a map or keyword list of state key => reducer (see
+      `PgQueue.Workflow.Reducer`). Keys without one use `:replace`.
   """
   @spec new(keyword()) :: t()
   def new(opts \\ []) do
     %__MODULE__{
       id: Keyword.get(opts, :id) || Ecto.UUID.generate(),
-      context: Keyword.get(opts, :context, %{})
+      context: Keyword.get(opts, :context, %{}),
+      state: Keyword.get(opts, :state, %{}),
+      reducers: Reducer.persist(Keyword.get(opts, :reducers, %{}))
     }
   end
 
@@ -260,7 +323,9 @@ defmodule PgQueue.Workflow do
   (those with no internal deps) inherit `opts[:deps]`, and the group `name` can
   itself be used as a dependency — it expands to the sub-workflow's leaf jobs
   (those nothing else depends on). This lets a downstream job depend on "the
-  whole sub-workflow finishing".
+  whole sub-workflow finishing". The sub-workflow's context, initial state and
+  reducers merge into the parent's, the parent winning on conflicting keys:
+  there is one shared state per inserted workflow.
 
       inner =
         Workflow.new()
@@ -310,7 +375,9 @@ defmodule PgQueue.Workflow do
       | nodes: Enum.reverse(rewritten) ++ workflow.nodes,
         names: names,
         groups: workflow.groups |> Map.merge(sub_groups) |> Map.put(name, leaves),
-        context: Map.merge(sub.context, workflow.context)
+        context: Map.merge(sub.context, workflow.context),
+        state: Map.merge(json_normalize(sub.state), json_normalize(workflow.state)),
+        reducers: Map.merge(sub.reducers, workflow.reducers)
     }
   end
 
@@ -453,6 +520,69 @@ defmodule PgQueue.Workflow do
     end
   end
 
+  # --- Shared state ---------------------------------------------------------
+
+  @doc """
+  Read the workflow's shared state (JSON-normalized), or `nil` when the
+  workflow is unknown. From inside a job, pass the job.
+
+  The read is not a snapshot of a "step": a parallel branch that completes
+  while this job runs may have changed it by the time this job's own update
+  lands — which its reducer accounts for.
+  """
+  @spec get_state(target()) :: map() | nil
+  def get_state(target) do
+    case query!("SELECT state FROM pgqueue.workflows WHERE id = $1", [resolve_id(target)]) do
+      %{rows: [[state]]} -> state
+      %{rows: []} -> nil
+    end
+  end
+
+  @doc """
+  Write to the workflow's shared state from outside its jobs — e.g. feeding a
+  human decision or an operator's correction into a running workflow. The
+  update goes through each key's reducer exactly as a job's `:update`
+  directive does (wrap a value in `overwrite/1` to bypass it), under the same
+  row lock. Returns the new state.
+  """
+  @spec update_state(target(), map()) :: {:ok, map()} | {:error, :not_found}
+  def update_state(target, update) do
+    workflow_id = resolve_id(target)
+    update = Reducer.normalize_update(update)
+
+    {:ok, result} =
+      repo().transaction(fn ->
+        case lock_workflow(workflow_id) do
+          nil -> {:error, :not_found}
+          row -> {:ok, write_state(workflow_id, row, update)}
+        end
+      end)
+
+    result
+  end
+
+  @doc """
+  Mark a state-update value that bypasses its key's reducer and is stored as
+  is — LangGraph's `Overwrite`:
+
+      {:ok, nil, update: %{pages: Workflow.overwrite([])}}
+  """
+  @spec overwrite(term()) :: Overwrite.t()
+  def overwrite(value), do: %Overwrite{value: value}
+
+  # Folds `update` into the locked workflow row's state. Callers hold the row
+  # lock (`lock_workflow/1`) in the current transaction.
+  defp write_state(workflow_id, %{state: state, reducers: reducers}, update) do
+    new_state = Reducer.apply(state, update, reducers)
+
+    query!("UPDATE pgqueue.workflows SET state = $2::jsonb WHERE id = $1", [
+      workflow_id,
+      new_state
+    ])
+
+    new_state
+  end
+
   # --- Workflow-level operations -------------------------------------------
 
   @doc """
@@ -469,6 +599,8 @@ defmodule PgQueue.Workflow do
 
     {:ok, count} =
       repo().transaction(fn ->
+        lock_workflow(workflow_id)
+
         %{rows: rows} =
           query!(
             "UPDATE pgqueue.workflow_jobs SET state = 'cancelled', error = $2::jsonb, " <>
@@ -513,13 +645,17 @@ defmodule PgQueue.Workflow do
   @spec retry_failed(target(), keyword()) :: non_neg_integer()
   def retry_failed(target, opts \\ []) do
     workflow_id = resolve_id(target)
-    views = fetch_views(workflow_id)
-    by_name = Map.new(views, fn view -> {view.name, view} end)
-    failed = failed_views(views, opts[:names])
-    retried_names = MapSet.new(failed, & &1.name)
 
     {:ok, count} =
       repo().transaction(fn ->
+        # Read the graph under the lock, so no settle lands between deciding
+        # what to retry and retrying it.
+        lock_workflow(workflow_id)
+        views = fetch_views(workflow_id)
+        by_name = Map.new(views, fn view -> {view.name, view} end)
+        failed = failed_views(views, opts[:names])
+        retried_names = MapSet.new(failed, & &1.name)
+
         Enum.count(failed, &retry_one(workflow_id, &1, by_name, retried_names))
       end)
 
@@ -700,7 +836,12 @@ defmodule PgQueue.Workflow do
          name when is_binary(name) <- Map.get(job.meta, "name") do
       gate(module, job, workflow_id, name, opts)
     else
-      _not_a_workflow_job -> module.process(job)
+      # Directives have no workflow to act on; the queue sees a plain result.
+      _not_a_workflow_job ->
+        case module.process(job) do
+          {:ok, value, directives} when is_list(directives) -> {:ok, value}
+          outcome -> outcome
+        end
     end
   end
 
@@ -729,9 +870,11 @@ defmodule PgQueue.Workflow do
   end
 
   defp run(module, job, workflow_id, name) do
-    outcome =
+    # Directives are validated inside the crash handling, so a malformed one
+    # fails the attempt like any other bug in `process/1`.
+    {outcome, directives} =
       try do
-        module.process(job)
+        job |> module.process() |> split_directives()
       rescue
         error ->
           settle_crash_if_final(job, workflow_id, name, error)
@@ -742,20 +885,55 @@ defmodule PgQueue.Workflow do
           :erlang.raise(kind, reason, __STACKTRACE__)
       end
 
-    settle_outcome(job, workflow_id, name, outcome)
+    try do
+      settle_outcome(job, workflow_id, name, outcome, directives)
+    rescue
+      # Settling itself failed (a reducer raised, the database blipped) and
+      # rolled back: the job is still pending and the queue retries it. On the
+      # final attempt the queue discards the message instead — settle the
+      # graph to match, or dependents would wait on this job forever.
+      error ->
+        settle_crash_if_final(job, workflow_id, name, {:settle_failed, error})
+        reraise error, __STACKTRACE__
+    catch
+      kind, reason ->
+        settle_crash_if_final(job, workflow_id, name, {:settle_failed, {kind, reason}})
+        :erlang.raise(kind, reason, __STACKTRACE__)
+    end
+
     outcome
+  end
+
+  # `{:ok, value, directives}` is the workflow-only result shape: the
+  # directives are acted on while settling, and the queue sees `{:ok, value}`.
+  defp split_directives({:ok, value, directives}) when is_list(directives) do
+    {{:ok, value}, Enum.map(directives, &validate_directive/1)}
+  end
+
+  defp split_directives({:ok, _value, directives}) do
+    raise ArgumentError,
+          "workflow directives must be a keyword list, got: #{inspect(directives)}"
+  end
+
+  defp split_directives(outcome), do: {outcome, []}
+
+  defp validate_directive({:update, update}), do: {:update, Reducer.normalize_update(update)}
+
+  defp validate_directive(other) do
+    raise ArgumentError, "unknown workflow directive: #{inspect(other)}"
   end
 
   # Mirrors PgQueue.run_job/1's outcome mapping so the graph settles exactly
   # when the queue does: terminal outcomes settle here, retryable ones only on
   # the final attempt (the queue will discard the message right after).
-  defp settle_outcome(job, workflow_id, name, outcome) do
+  # Directives only ride on a completion.
+  defp settle_outcome(job, workflow_id, name, outcome, directives) do
     case outcome do
       :ok ->
-        settle_completed(workflow_id, name, nil)
+        settle_completed(workflow_id, name, nil, directives)
 
       {:ok, value} ->
-        settle_completed(workflow_id, name, value)
+        settle_completed(workflow_id, name, value, directives)
 
       {:cancel, reason} ->
         settle_failed(workflow_id, name, "cancelled", %{"reason" => describe(reason)})
@@ -777,7 +955,7 @@ defmodule PgQueue.Workflow do
       # PgQueue treats any other value as success (re-running a deterministic
       # non-error return could never change it).
       other ->
-        settle_completed(workflow_id, name, other)
+        settle_completed(workflow_id, name, other, [])
     end
 
     :ok
@@ -794,20 +972,28 @@ defmodule PgQueue.Workflow do
 
   # --- Engine bookkeeping --------------------------------------------------
 
-  defp settle_completed(workflow_id, name, value) do
+  defp settle_completed(workflow_id, name, value, directives) do
     recorded = if is_nil(value), do: nil, else: encode(value)
+    update = Keyword.get(directives, :update)
 
-    settle(workflow_id, name, "completed", fn ->
-      query!(
-        "UPDATE pgqueue.workflow_jobs SET state = 'completed', recorded = $3, " <>
-          "settled_at = now() WHERE workflow_id = $1 AND name = $2 AND state = 'pending'",
-        [workflow_id, name, recorded]
-      )
+    settle(workflow_id, name, "completed", fn workflow ->
+      result =
+        query!(
+          "UPDATE pgqueue.workflow_jobs SET state = 'completed', recorded = $3, " <>
+            "settled_at = now() WHERE workflow_id = $1 AND name = $2 AND state = 'pending'",
+          [workflow_id, name, recorded]
+        )
+
+      # Only the settle that wins writes state: a late duplicate of an
+      # already-settled job must not apply its update twice.
+      if result.num_rows == 1 and update, do: write_state(workflow_id, workflow, update)
+
+      result
     end)
   end
 
   defp settle_failed(workflow_id, name, status, error) do
-    settle(workflow_id, name, status, fn ->
+    settle(workflow_id, name, status, fn _workflow ->
       query!(
         "UPDATE pgqueue.workflow_jobs SET state = $3, error = $4::jsonb, " <>
           "settled_at = now() WHERE workflow_id = $1 AND name = $2 AND state = 'pending'",
@@ -816,19 +1002,41 @@ defmodule PgQueue.Workflow do
     end)
   end
 
-  # Settling and its consequences (dependent decrements, wakes, cascades) are
-  # one transaction. The state guard makes it first-settle-wins: a late outcome
-  # after a cancel_all changes nothing.
+  # Settling and its consequences (state write, dependent decrements, wakes,
+  # cascades) are one transaction, under the workflow's row lock. The state
+  # guard makes it first-settle-wins: a late outcome after a cancel_all changes
+  # nothing.
   defp settle(workflow_id, name, status, update_fun) do
     {:ok, _} =
       repo().transaction(fn ->
-        case update_fun.() do
+        workflow = lock_workflow(workflow_id)
+
+        case update_fun.(workflow) do
           %{num_rows: 1} -> propagate(workflow_id, name, status)
           %{num_rows: 0} -> :already_settled
         end
       end)
 
     :ok
+  end
+
+  # Every transaction that changes a workflow's graph or state takes this row
+  # lock first. One lock order for all of them: settles, cascades and
+  # operations on the same workflow serialize instead of deadlocking on each
+  # other's job rows (a cancel_all locking pending rows while a settle
+  # decrements them), and state writes are never lost. Returns the locked row,
+  # or nil when the workflow is unknown (pruned).
+  defp lock_workflow(workflow_id) do
+    %{rows: rows} =
+      query!(
+        "SELECT state, reducers FROM pgqueue.workflows WHERE id = $1 FOR NO KEY UPDATE",
+        [workflow_id]
+      )
+
+    case rows do
+      [[state, reducers]] -> %{state: state, reducers: reducers}
+      [] -> nil
+    end
   end
 
   # Tell every pending dependent that `name` settled with `status`: satisfied
@@ -1008,8 +1216,15 @@ defmodule PgQueue.Workflow do
 
   defp insert_workflow_row(workflow, unique_key) do
     query!(
-      "INSERT INTO pgqueue.workflows (id, unique_key, context) VALUES ($1, $2, $3::jsonb)",
-      [workflow.id, unique_key, json_normalize(workflow.context)]
+      "INSERT INTO pgqueue.workflows (id, unique_key, context, state, reducers) " <>
+        "VALUES ($1, $2, $3::jsonb, $4::jsonb, $5::jsonb)",
+      [
+        workflow.id,
+        unique_key,
+        json_normalize(workflow.context),
+        json_normalize(workflow.state),
+        workflow.reducers
+      ]
     )
   end
 

@@ -11,6 +11,9 @@ defmodule PgQueue.CompositionTest.Runner do
       exercise a job that later succeeds; anything else succeeds. (`"error"`
       with `max_attempts: 1` yields a `discarded` job.)
     * `"value"` — echoed into the recorded output so dependents can read it.
+    * `"update"` — returned as the `:update` directive (a shared-state write).
+    * `"read_state"` — when true, the shared state the job saw is recorded
+      under `"state"`.
 
   A successful job records a map that also captures the names of the ancestors
   whose output it could see, which is what the cascading-context assertions
@@ -20,7 +23,7 @@ defmodule PgQueue.CompositionTest.Runner do
   alias PgQueue.CompositionTest.Log
   alias PgQueue.Workflow
 
-  @spec run(PgQueue.Job.t()) :: PgQueue.Worker.result()
+  @spec run(PgQueue.Job.t()) :: Workflow.result()
   def run(%PgQueue.Job{args: args} = job) do
     Log.append(args["run_id"], args["label"])
 
@@ -37,7 +40,23 @@ defmodule PgQueue.CompositionTest.Runner do
       _success ->
         seen = Workflow.all_recorded(job, scope: :ancestors)
 
-        {:ok, %{"label" => args["label"], "value" => args["value"], "seen" => Map.keys(seen)}}
+        value =
+          %{"label" => args["label"], "value" => args["value"], "seen" => Map.keys(seen)}
+          |> maybe_put_state(job, args["read_state"])
+
+        case directives(args) do
+          [] -> {:ok, value}
+          directives -> {:ok, value, directives}
+        end
+    end
+  end
+
+  defp maybe_put_state(value, job, true), do: Map.put(value, "state", Workflow.get_state(job))
+  defp maybe_put_state(value, _job, _no), do: value
+
+  defp directives(args) do
+    for {key, directive} <- [{"update", :update}], Map.has_key?(args, key) do
+      {directive, args[key]}
     end
   end
 end

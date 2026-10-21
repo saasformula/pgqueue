@@ -25,7 +25,8 @@ Oban instance with `PgQueue`.
   mid-rolling-deploy), and an undecodable message is archived `discarded` at
   claim time — neither can crash a producer.
 - **Workflows** — dependency-DAG jobs (fan-out / fan-in, multi-queue,
-  recorded outputs, cascade policies) via `PgQueue.Workflow`.
+  recorded outputs, cascade policies) via `PgQueue.Workflow`, with a
+  LangGraph-style shared state document and per-key reducers.
 - **Chains** — strict per-partition FIFO ordering via `PgQueue.Chain`.
 - Opt-in **LISTEN/NOTIFY** wakes so jobs and workflow steps start in
   milliseconds instead of on the next poll tick; polling remains the
@@ -113,6 +114,12 @@ end
   archive pruning can't break a running workflow. Execution is event-driven:
   a settling job decrements its dependents' `remaining_deps` in the same
   transaction and wakes any that hit zero; polling is only the backstop.
+  - **Shared state** (LangGraph's `StateGraph` state): `new(state:, reducers:)`
+    seeds a JSON document with per-key reducers (`:replace`, `:append`,
+    `:merge`, `:sum`, or a named `&Mod.fun/2`). A job writes by returning
+    `{:ok, value, update: %{...}}` — applied atomically with its completion,
+    so a failed attempt writes nothing — and reads with `get_state/1`;
+    `update_state/2` writes from outside, `overwrite/1` bypasses a reducer.
 - **`PgQueue.Chain`** — strict per-partition FIFO
   (`chain: [by: [args: :key]]`, with `:hold` policies). Jobs are stamped with
   pgmq's `x-pgmq-group` header per partition; on a `fifo: true` queue the
