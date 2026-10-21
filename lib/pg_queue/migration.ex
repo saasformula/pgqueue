@@ -167,6 +167,24 @@ defmodule PgQueue.Migration do
       "ALTER TABLE pgqueue.workflow_jobs ADD COLUMN IF NOT EXISTS resumes jsonb NOT NULL DEFAULT '[]'::jsonb",
       "ALTER TABLE pgqueue.workflow_jobs ADD COLUMN IF NOT EXISTS breakpoints text[] NOT NULL DEFAULT '{}'",
       "ALTER TABLE pgqueue.workflow_jobs ADD COLUMN IF NOT EXISTS passed_before boolean NOT NULL DEFAULT false",
+      # Time travel: the workflow's current step, the step that settled each
+      # job, and the append-only checkpoint log (LangGraph's checkpoints).
+      "ALTER TABLE pgqueue.workflows ADD COLUMN IF NOT EXISTS step integer NOT NULL DEFAULT 0",
+      "ALTER TABLE pgqueue.workflow_jobs ADD COLUMN IF NOT EXISTS settled_step integer",
+      """
+      CREATE TABLE IF NOT EXISTS pgqueue.workflow_checkpoints (
+        workflow_id text NOT NULL REFERENCES pgqueue.workflows (id) ON DELETE CASCADE,
+        step integer NOT NULL,
+        source text NOT NULL,
+        name text,
+        writes jsonb,
+        state jsonb,
+        loops integer NOT NULL DEFAULT 0,
+        settled jsonb NOT NULL DEFAULT '{}'::jsonb,
+        inserted_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+        PRIMARY KEY (workflow_id, step)
+      )
+      """,
       # The `skipped` terminal state (a job no path reached). Swapped only once,
       # so re-running the installer does not re-validate the table each time.
       """

@@ -85,3 +85,20 @@ defmodule PgQueue.CompositionTest.LoopWorker do
     {:ok, run, directives}
   end
 end
+
+defmodule PgQueue.CompositionTest.AskWorker do
+  @moduledoc false
+  use PgQueue.Workflow, queue: :composition_test
+
+  alias PgQueue.CompositionTest.Log
+  alias PgQueue.Workflow
+
+  # Asks each question in args "ask", in order, through Workflow.interrupt/1
+  # and records the answers.
+  @impl PgQueue.Workflow
+  def process(%PgQueue.Job{args: args}) do
+    Log.append(args["run_id"], args["label"])
+    answers = Enum.map(args["ask"] || [], &Workflow.interrupt/1)
+    {:ok, answers, update: %{"answers" => answers}}
+  end
+end

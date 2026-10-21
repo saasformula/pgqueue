@@ -219,6 +219,25 @@ defmodule PgQueue.Workflow do
   answer is ignored). Interrupts and breakpoints re-arm on every loop
   iteration (see "Cycles"), and `cancel_all/1` clears them.
 
+  ## Time travel
+
+  Every transaction that settles jobs or changes the state appends a
+  **checkpoint** — LangGraph's checkpoints: its step number, what produced it
+  (a job settling, `update_state/2`, an interrupt, a resume, a cancel, a retry,
+  a replay), the state writes it applied, the jobs it settled (a failure and
+  the cascade it causes are one step) and the state after it. `history/2`
+  lists them newest first — LangGraph's `get_state_history` — and doubles as
+  an audit trail of the run.
+
+  `replay/3` travels back: `Workflow.replay(workflow, step)` restores the
+  state as of `step` and runs every job that settled after it again, as if
+  newly inserted, while jobs settled up to `step` keep their results
+  (LangGraph's replay). With `update:` it forks instead: the update is applied
+  on top of the restored state, so routers and jobs downstream decide afresh.
+  The history is append-only — the original timeline stays, and the replay is
+  a checkpoint of its own. Replayed jobs ask their interrupts again, loops get
+  their loop count back, and jobs a replayed sender had sent are sent again.
+
   ## Operating on a running workflow
 
       Workflow.status(workflow_id)
@@ -306,6 +325,19 @@ defmodule PgQueue.Workflow do
   @default_wait 5
   @default_rescue_interval 300
   @default_recursion_limit 25
+
+  # Every UPDATE settling a job stamps the step (checkpoint) of the
+  # transaction settling it: the workflow's step is bumped once, at the end of
+  # each checkpointing transaction (`checkpoint!/4`), under the workflow lock,
+  # so `step + 1` is this transaction's step. `$1` is the workflow id.
+  @settle_stamp "settled_at = now(), " <>
+                  "settled_step = (SELECT w.step + 1 FROM pgqueue.workflows w WHERE w.id = $1)"
+
+  # What can produce a checkpoint (history/2's `:source`).
+  @checkpoint_sources Map.new(
+                        ~w(input job update interrupt resume cancel retry replay)a,
+                        &{Atom.to_string(&1), &1}
+                      )
 
   # interrupt/1's view of the running job's resume answers, and the throw that
   # pauses it (see "Human-in-the-loop").
@@ -604,6 +636,7 @@ defmodule PgQueue.Workflow do
         else
           insert_workflow_row(workflow, unique_key)
           inserted = Enum.map(entries, &insert_entry(workflow.id, &1))
+          initial_checkpoint!(workflow.id)
 
           entries
           |> Enum.filter(fn entry -> entry.deps == [] and (entry.job.schedule_in || 0) == 0 end)
@@ -739,8 +772,13 @@ defmodule PgQueue.Workflow do
     {:ok, result} =
       repo().transaction(fn ->
         case lock_workflow(workflow_id) do
-          nil -> {:error, :not_found}
-          row -> {:ok, write_state(workflow_id, row, update)}
+          nil ->
+            {:error, :not_found}
+
+          row ->
+            state = write_state(workflow_id, row, update)
+            checkpoint!(workflow_id, "update", nil, update)
+            {:ok, state}
         end
       end)
 
@@ -822,6 +860,7 @@ defmodule PgQueue.Workflow do
               else: workflow
 
           Enum.each(paused, &continue(workflow_id, workflow, &1, answers[&1.name]))
+          checkpoint!(workflow_id, "resume", nil, update)
           :ok
         else
           nil -> {:error, :not_found}
@@ -947,7 +986,7 @@ defmodule PgQueue.Workflow do
         %{rows: rows} =
           query!(
             "UPDATE pgqueue.workflow_jobs SET state = 'cancelled', error = $2::jsonb, " <>
-              "settled_at = now() WHERE workflow_id = $1 AND state = 'pending' " <>
+              "#{@settle_stamp} WHERE workflow_id = $1 AND state = 'pending' " <>
               "RETURNING queue, msg_id",
             [workflow_id, %{"reason" => "workflow cancelled"}]
           )
@@ -964,6 +1003,7 @@ defmodule PgQueue.Workflow do
           [workflow_id]
         )
 
+        if rows != [], do: checkpoint!(workflow_id, "cancel", nil, nil)
         length(rows)
       end)
 
@@ -1018,7 +1058,9 @@ defmodule PgQueue.Workflow do
         failed = failed_views(views, opts[:names])
         retried_names = MapSet.new(failed, & &1.name)
 
-        Enum.count(failed, &retry_one(workflow_id, &1, by_name, retried_names))
+        count = Enum.count(failed, &retry_one(workflow_id, &1, by_name, retried_names))
+        if count > 0, do: checkpoint!(workflow_id, "retry", nil, nil)
+        count
       end)
 
     count
@@ -1035,8 +1077,8 @@ defmodule PgQueue.Workflow do
     with {:ok, new_msg_id} <- requeue(workflow_id, view) do
       query!(
         "UPDATE pgqueue.workflow_jobs SET state = 'pending', msg_id = $3, error = NULL, " <>
-          "recorded = NULL, routes = NULL, settled_at = NULL, remaining_deps = $4, " <>
-          "triggered = $5 WHERE workflow_id = $1 AND name = $2",
+          "recorded = NULL, routes = NULL, settled_at = NULL, settled_step = NULL, " <>
+          "remaining_deps = $4, triggered = $5 WHERE workflow_id = $1 AND name = $2",
         [workflow_id, view.name, new_msg_id, remaining, triggered]
       )
 
@@ -1061,6 +1103,10 @@ defmodule PgQueue.Workflow do
   defp dep_resolution(dep_view, view, retried_names) do
     cond do
       MapSet.member?(retried_names, dep_view.name) ->
+        :pending
+
+      # Completed, but an after-breakpoint still holds its release.
+      dep_view.state == "completed" and not is_nil(dep_view.interrupt) ->
         :pending
 
       dep_view.state == "completed" ->
@@ -1149,6 +1195,7 @@ defmodule PgQueue.Workflow do
           %{
             id: String.t(),
             state: :interrupted | :running | :completed | :failed | :cancelled,
+            step: non_neg_integer() | nil,
             counts: %{optional(atom()) => pos_integer()},
             nodes: %{optional(String.t()) => atom()}
           }
@@ -1164,9 +1211,131 @@ defmodule PgQueue.Workflow do
         %{
           id: workflow_id,
           state: rollup_state(views),
+          step: current_step(workflow_id),
           counts: Enum.frequencies_by(views, &state_atom/1),
           nodes: Map.new(views, fn view -> {view.name, state_atom(view)} end)
         }
+    end
+  end
+
+  @typedoc """
+  One step of a workflow's history (`history/2`): its `:step` number, what
+  produced it — `:input` (insertion), `:job` (a job settled, `:name`), `:update`
+  (`update_state/2`), `:interrupt`, `:resume`, `:cancel`, `:retry`, `:replay`
+  — the state `:writes` it applied, the jobs it `:settled` (name => state),
+  and the `:state` after it.
+  """
+  @type checkpoint :: %{
+          step: non_neg_integer(),
+          source: atom(),
+          name: String.t() | nil,
+          writes: map() | nil,
+          settled: %{optional(String.t()) => String.t()},
+          state: map() | nil,
+          inserted_at: DateTime.t()
+        }
+
+  @doc """
+  The workflow's checkpoints, newest first — LangGraph's `get_state_history`
+  (see "Time travel"). Pass `limit: n` for the latest `n`.
+  """
+  @spec history(target(), keyword()) :: [checkpoint()]
+  def history(target, opts \\ []) do
+    %{rows: rows} =
+      query!(
+        "SELECT step, source, name, writes, settled, state, inserted_at " <>
+          "FROM pgqueue.workflow_checkpoints WHERE workflow_id = $1 ORDER BY step",
+        [resolve_id(target)]
+      )
+
+    {checkpoints, _state} =
+      Enum.map_reduce(rows, nil, fn [step, source, name, writes, settled, state, at], last ->
+        state = state || last
+
+        {%{
+           step: step,
+           source: Map.fetch!(@checkpoint_sources, source),
+           name: name,
+           writes: writes,
+           settled: settled,
+           state: state,
+           inserted_at: at
+         }, state}
+      end)
+
+    checkpoints = Enum.reverse(checkpoints)
+    if limit = opts[:limit], do: Enum.take(checkpoints, limit), else: checkpoints
+  end
+
+  @doc """
+  Time travel: resume the workflow from an earlier checkpoint `step` — LangGraph's
+  replay, or a fork when given an `:update` (see "Time travel").
+
+  The state goes back to what it was at `step` (then the update, if any, is
+  applied through the reducers); every job that settled after `step` — and any
+  still pending — runs again as if new, while jobs settled up to `step` keep
+  their results. Returns `{:ok, jobs_to_run_again}`.
+
+  ## Options
+
+    * `:update` — a state update applied on top of the restored state.
+  """
+  @spec replay(target(), non_neg_integer(), keyword()) ::
+          {:ok, non_neg_integer()} | {:error, :not_found | :unknown_step}
+  def replay(target, step, opts \\ []) when is_integer(step) do
+    workflow_id = resolve_id(target)
+    update = opts[:update] && Reducer.normalize_update(opts[:update])
+
+    {:ok, result} =
+      repo().transaction(fn ->
+        with workflow when not is_nil(workflow) <- lock_workflow(workflow_id),
+             {:ok, snapshot} <- snapshot_at(workflow_id, step) do
+          state =
+            if update,
+              do: Reducer.apply(snapshot.state, update, workflow.reducers),
+              else: snapshot.state
+
+          query!("UPDATE pgqueue.workflows SET state = $2::jsonb, loops = $3 WHERE id = $1", [
+            workflow_id,
+            state,
+            snapshot.loops
+          ])
+
+          views = fetch_views(workflow_id)
+
+          rewound =
+            for view <- views,
+                view.state == "pending" or (view.settled_step || -1) > step,
+                into: MapSet.new(),
+                do: view.name
+
+          count = rewind(workflow_id, views, rewound, [], "the workflow was replayed")
+          checkpoint!(workflow_id, "replay", nil, update)
+          {:ok, count}
+        else
+          nil -> {:error, :not_found}
+          :error -> {:error, :unknown_step}
+        end
+      end)
+
+    result
+  end
+
+  # The state as of `step` (the latest snapshot at or before it) and the loop
+  # count then.
+  defp snapshot_at(workflow_id, step) do
+    %{rows: rows} =
+      query!(
+        "SELECT c.loops, (SELECT s.state FROM pgqueue.workflow_checkpoints s " <>
+          "WHERE s.workflow_id = $1 AND s.step <= $2 AND s.state IS NOT NULL " <>
+          "ORDER BY s.step DESC LIMIT 1) " <>
+          "FROM pgqueue.workflow_checkpoints c WHERE c.workflow_id = $1 AND c.step = $2",
+        [workflow_id, step]
+      )
+
+    case rows do
+      [[loops, state]] when is_map(state) -> {:ok, %{loops: loops, state: state}}
+      _unknown_or_before_history -> :error
     end
   end
 
@@ -1181,6 +1350,13 @@ defmodule PgQueue.Workflow do
            resolve_id(target)
          ]) do
       %{rows: [[loops, limit]]} -> max((limit || @default_recursion_limit) - loops, 0)
+      %{rows: []} -> nil
+    end
+  end
+
+  defp current_step(workflow_id) do
+    case query!("SELECT step FROM pgqueue.workflows WHERE id = $1", [workflow_id]) do
+      %{rows: [[step]]} -> step
       %{rows: []} -> nil
     end
   end
@@ -1497,9 +1673,9 @@ defmodule PgQueue.Workflow do
         # An after-breakpoint holds the release until resume/3.
         if after? do
           hold(workflow_id, name, %{"breakpoint" => "after"})
-          :done
+          {:done, update}
         else
-          {:propagate, "completed", routes}
+          {:propagate, "completed", routes, update}
         end
 
       {:back, loop_targets} ->
@@ -1509,7 +1685,7 @@ defmodule PgQueue.Workflow do
           loop_back(workflow_id, workflow, loop_targets)
         end
 
-        :done
+        {:done, update}
     end
   end
 
@@ -1522,11 +1698,14 @@ defmodule PgQueue.Workflow do
       repo().transaction(fn ->
         lock_workflow(workflow_id)
 
-        query!(
-          "UPDATE pgqueue.workflow_jobs SET interrupt = $4::jsonb " <>
-            "WHERE workflow_id = $1 AND name = $2 AND state = 'pending' AND msg_id = $3",
-          [workflow_id, name, msg_id, interrupt]
-        )
+        %{num_rows: paused} =
+          query!(
+            "UPDATE pgqueue.workflow_jobs SET interrupt = $4::jsonb " <>
+              "WHERE workflow_id = $1 AND name = $2 AND state = 'pending' AND msg_id = $3",
+            [workflow_id, name, msg_id, interrupt]
+          )
+
+        if paused == 1, do: checkpoint!(workflow_id, "interrupt", name, nil)
       end)
 
     :ok
@@ -1544,7 +1723,7 @@ defmodule PgQueue.Workflow do
     recorded = if is_nil(value), do: nil, else: encode(value)
 
     query!(
-      "UPDATE pgqueue.workflow_jobs SET state = 'completed', recorded = $3, settled_at = now() " <>
+      "UPDATE pgqueue.workflow_jobs SET state = 'completed', recorded = $3, #{@settle_stamp} " <>
         "WHERE workflow_id = $1 AND name = $2",
       [workflow_id, name, recorded]
     )
@@ -1604,31 +1783,8 @@ defmodule PgQueue.Workflow do
   # cascading like any failure.
   defp loop_back(workflow_id, workflow, targets) do
     views = fetch_views(workflow_id)
-    by_name = Map.new(views, fn view -> {view.name, view} end)
     rewound = targets |> downstream(dependents_index(views), MapSet.new()) |> MapSet.new()
-    {dropped, kept} = Enum.split_with(rewound, &MapSet.member?(rewound, by_name[&1].sent_by))
-    payloads = stored_payloads(workflow_id, kept)
-
-    Enum.each(rewound, fn name -> supersede(by_name[name], "the workflow looped back") end)
-
-    query!(
-      "DELETE FROM pgqueue.workflow_jobs WHERE workflow_id = $1 AND name = ANY($2)",
-      [workflow_id, dropped]
-    )
-
-    kept_set = MapSet.new(kept)
-    dropped_set = MapSet.new(dropped)
-
-    Enum.each(kept, fn name ->
-      reset_job(
-        workflow_id,
-        by_name[name],
-        by_name,
-        {kept_set, dropped_set},
-        name in targets,
-        payloads[name]
-      )
-    end)
+    rewind(workflow_id, views, rewound, targets, "the workflow looped back")
 
     limit = workflow.recursion_limit || @default_recursion_limit
 
@@ -1640,9 +1796,44 @@ defmodule PgQueue.Workflow do
     end
   end
 
-  # Puts a rewound job back in line as if newly inserted: pending, with a fresh
-  # message, waiting on the dependencies that are rewound with it. One that
-  # waits on nothing — a loop target — is visible immediately.
+  # Puts the jobs in `rewound` (a set closed under "downstream of") back in
+  # line as if newly inserted — used by loops and replays. Every one gets a
+  # fresh message (a still-queued old one is archived as superseded, and the
+  # message guards ignore an old run still in flight); jobs sent by a rewound
+  # sender are dropped, since re-running the sender sends them again. Then,
+  # with every counter recomputed, the jobs waiting on nothing either run (a
+  # loop target, or one a settled dependency releases) or are skipped. Returns
+  # how many jobs will run again.
+  defp rewind(workflow_id, views, rewound, targets, why) do
+    by_name = Map.new(views, fn view -> {view.name, view} end)
+    {dropped, kept} = Enum.split_with(rewound, &MapSet.member?(rewound, by_name[&1].sent_by))
+    payloads = stored_payloads(workflow_id, kept)
+
+    Enum.each(rewound, fn name -> supersede(by_name[name], why) end)
+
+    query!(
+      "DELETE FROM pgqueue.workflow_jobs WHERE workflow_id = $1 AND name = ANY($2)",
+      [workflow_id, dropped]
+    )
+
+    sets = {MapSet.new(kept), MapSet.new(dropped)}
+
+    kept
+    |> Enum.map(fn name ->
+      reset_job(workflow_id, by_name[name], by_name, sets, name in targets, payloads[name])
+    end)
+    |> Enum.filter(&(&1.remaining == 0))
+    |> Enum.each(fn
+      %{triggered: true, queue: queue} -> Pgmq.notify(queue)
+      job -> skip(workflow_id, job.name, job.queue, job.msg_id)
+    end)
+
+    length(kept)
+  end
+
+  # Resets one rewound job: pending, a fresh message, waiting on the
+  # dependencies rewound with it. Reached (`triggered`) when it is a loop
+  # target, a root, or a settled dependency releases it.
   defp reset_job(workflow_id, view, by_name, {kept, dropped}, target?, payload) do
     # Jobs sent by a rewound sender leave its dependents' deps; the re-run
     # sender appends its new sends again.
@@ -1656,7 +1847,7 @@ defmodule PgQueue.Workflow do
       end)
 
     remaining = Enum.count(resolutions, &(&1 == :pending))
-    triggered = target? or deps == [] or remaining == 0 or :release in resolutions
+    triggered = target? or deps == [] or :release in resolutions
     delay = if remaining > 0, do: rescue_interval(), else: 0
 
     {:ok, msg_id} =
@@ -1665,12 +1856,18 @@ defmodule PgQueue.Workflow do
     query!(
       "UPDATE pgqueue.workflow_jobs SET state = 'pending', msg_id = $3, deps = $4, " <>
         "remaining_deps = $5, triggered = $6, error = NULL, recorded = NULL, routes = NULL, " <>
-        "interrupt = NULL, resumes = '[]'::jsonb, passed_before = false, settled_at = NULL " <>
-        "WHERE workflow_id = $1 AND name = $2",
+        "interrupt = NULL, resumes = '[]'::jsonb, passed_before = false, settled_at = NULL, " <>
+        "settled_step = NULL WHERE workflow_id = $1 AND name = $2",
       [workflow_id, view.name, msg_id, deps, remaining, triggered]
     )
 
-    if remaining == 0, do: Pgmq.notify(view.queue)
+    %{
+      name: view.name,
+      queue: view.queue,
+      msg_id: msg_id,
+      remaining: remaining,
+      triggered: triggered
+    }
   end
 
   # Archives a still-queued message the engine is replacing, so no claimer runs
@@ -1718,11 +1915,11 @@ defmodule PgQueue.Workflow do
     settle(workflow_id, name, fn _workflow ->
       case query!(
              "UPDATE pgqueue.workflow_jobs SET state = $4, error = $5::jsonb, " <>
-               "settled_at = now() WHERE workflow_id = $1 AND name = $2 AND state = 'pending' " <>
+               "#{@settle_stamp} WHERE workflow_id = $1 AND name = $2 AND state = 'pending' " <>
                "AND msg_id = $3",
              [workflow_id, name, msg_id, status, error]
            ) do
-        %{num_rows: 1} -> {:propagate, status, nil}
+        %{num_rows: 1} -> {:propagate, status, nil, nil}
         %{num_rows: 0} -> :already_settled
       end
     end)
@@ -1738,13 +1935,57 @@ defmodule PgQueue.Workflow do
         workflow = lock_workflow(workflow_id)
 
         case settle_fun.(workflow) do
-          {:propagate, status, routes} -> propagate(workflow_id, name, status, routes)
-          :done -> :done
-          :already_settled -> :already_settled
+          {:propagate, status, routes, writes} ->
+            propagate(workflow_id, name, status, routes)
+            checkpoint!(workflow_id, "job", name, writes)
+
+          {:done, writes} ->
+            checkpoint!(workflow_id, "job", name, writes)
+
+          :already_settled ->
+            :already_settled
         end
       end)
 
     :ok
+  end
+
+  # Appends the checkpoint for the transaction about to commit — LangGraph's
+  # per-step checkpoint: bumps the workflow's step and records what produced
+  # it (`source`, the job `name`), the state `writes` it applied, the jobs it
+  # settled (stamped with this step by `@settle_stamp`), the loop count, and
+  # the state after it — stored only when written; history/2 carries it
+  # forward in between.
+  defp checkpoint!(workflow_id, source, name, writes) do
+    state? = not is_nil(writes) or source in ["input", "replay"]
+
+    query!(
+      """
+      WITH bumped AS (
+        UPDATE pgqueue.workflows SET step = step + 1 WHERE id = $1 RETURNING step, state, loops
+      )
+      INSERT INTO pgqueue.workflow_checkpoints
+        (workflow_id, step, source, name, writes, state, loops, settled)
+      SELECT $1, b.step, $2, $3, $4::jsonb, CASE WHEN $5 THEN b.state END, b.loops,
+        (SELECT coalesce(jsonb_object_agg(j.name, j.state), '{}'::jsonb)
+           FROM pgqueue.workflow_jobs j
+          WHERE j.workflow_id = $1 AND j.settled_step = b.step)
+      FROM bumped b
+      """,
+      [workflow_id, source, name, writes_json(writes), state?]
+    )
+
+    :ok
+  end
+
+  # An update as written: overwrite/1 markers unwrapped.
+  defp writes_json(nil), do: nil
+
+  defp writes_json(update) do
+    Map.new(update, fn
+      {key, %Overwrite{value: value}} -> {key, value}
+      pair -> pair
+    end)
   end
 
   # Every transaction that changes a workflow's graph or state takes this row
@@ -1932,7 +2173,7 @@ defmodule PgQueue.Workflow do
   # archive its suspended message, and pass the skip on.
   defp skip(workflow_id, name, queue, msg_id) do
     query!(
-      "UPDATE pgqueue.workflow_jobs SET state = 'skipped', settled_at = now() " <>
+      "UPDATE pgqueue.workflow_jobs SET state = 'skipped', #{@settle_stamp} " <>
         "WHERE workflow_id = $1 AND name = $2 AND state = 'pending'",
       [workflow_id, name]
     )
@@ -1958,7 +2199,7 @@ defmodule PgQueue.Workflow do
     %{rows: rows} =
       query!(
         "UPDATE pgqueue.workflow_jobs SET state = $3, error = $4::jsonb, interrupt = NULL, " <>
-          "settled_at = now() WHERE workflow_id = $1 AND name = $2 AND state = 'pending' " <>
+          "#{@settle_stamp} WHERE workflow_id = $1 AND name = $2 AND state = 'pending' " <>
           "RETURNING queue, msg_id",
         [workflow_id, name, status, error]
       )
@@ -2074,6 +2315,15 @@ defmodule PgQueue.Workflow do
     end
   end
 
+  # Step 0: the workflow as inserted, with its initial state.
+  defp initial_checkpoint!(workflow_id) do
+    query!(
+      "INSERT INTO pgqueue.workflow_checkpoints (workflow_id, step, source, state) " <>
+        "SELECT id, 0, 'input', state FROM pgqueue.workflows WHERE id = $1",
+      [workflow_id]
+    )
+  end
+
   defp insert_workflow_row(workflow, unique_key) do
     query!(
       "INSERT INTO pgqueue.workflows (id, unique_key, context, state, reducers, " <>
@@ -2132,7 +2382,8 @@ defmodule PgQueue.Workflow do
   # they cannot drift.
   @row_fields ~w(name state queue worker deps remaining_deps on_cancelled
                  on_discarded schedule_in msg_id error recorded routes sent_by
-                 interrupt resumes breakpoints passed_before inserted_at settled_at)a
+                 interrupt resumes breakpoints passed_before inserted_at settled_at
+                 settled_step)a
   @row_columns Enum.map_join(@row_fields, ", ", &Atom.to_string/1)
 
   defp fetch_row(workflow_id, name) do
