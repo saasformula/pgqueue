@@ -501,8 +501,16 @@ defmodule PgQueue do
       # and notifier read them, so the enqueue path never creates on demand.
       initializer = {Initializer, queues: Keyword.keys(queues)}
 
-      [initializer, {Registry, keys: :unique, name: PgQueue.Registry}, pruner | producers] ++
-        notifier
+      # Workflow event subscribers (PgQueue.Workflow.subscribe/1), fed by the
+      # notifier.
+      workflow_registry = {Registry, keys: :duplicate, name: PgQueue.WorkflowRegistry}
+
+      [
+        initializer,
+        {Registry, keys: :unique, name: PgQueue.Registry},
+        workflow_registry,
+        pruner | producers
+      ] ++ notifier
     end
   end
 

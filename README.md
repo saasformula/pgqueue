@@ -27,8 +27,8 @@ Oban instance with `PgQueue`.
 - **Workflows** — dependency-DAG jobs (fan-out / fan-in, multi-queue,
   recorded outputs, cascade policies) via `PgQueue.Workflow`, with a
   LangGraph-style shared state document, per-key reducers, conditional
-  routing, dynamic fan-out, cycles, human-in-the-loop interrupts and time
-  travel.
+  routing, dynamic fan-out, cycles, human-in-the-loop interrupts, time
+  travel and streaming.
 - **Chains** — strict per-partition FIFO ordering via `PgQueue.Chain`.
 - Opt-in **LISTEN/NOTIFY** wakes so jobs and workflow steps start in
   milliseconds instead of on the next poll tick; polling remains the
@@ -141,6 +141,9 @@ end
     `history/2` lists them with their writes, settled jobs and state (an
     audit trail) — and `replay/3` resumes from an earlier step, or forks with
     a state `update:`.
+  - **Streaming** (LangGraph's `stream()` / `invoke()`): an event per step
+    plus custom events jobs `emit/2`; `events/2`, a live `stream/2`,
+    `await/2`, and push `subscribe/1` over LISTEN/NOTIFY.
 - **`PgQueue.Chain`** — strict per-partition FIFO
   (`chain: [by: [args: :key]]`, with `:hold` policies). Jobs are stamped with
   pgmq's `x-pgmq-group` header per partition; on a `fifo: true` queue the

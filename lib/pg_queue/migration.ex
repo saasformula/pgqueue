@@ -185,6 +185,21 @@ defmodule PgQueue.Migration do
         PRIMARY KEY (workflow_id, step)
       )
       """,
+      # Streaming: the workflow's event log — one `step` event per checkpoint
+      # and the `custom` events jobs emit — read by events/2 and stream/2 and
+      # announced on commit over LISTEN/NOTIFY.
+      """
+      CREATE TABLE IF NOT EXISTS pgqueue.workflow_events (
+        id bigserial PRIMARY KEY,
+        workflow_id text NOT NULL REFERENCES pgqueue.workflows (id) ON DELETE CASCADE,
+        kind text NOT NULL,
+        step integer,
+        name text,
+        data jsonb,
+        inserted_at timestamptz NOT NULL DEFAULT clock_timestamp()
+      )
+      """,
+      "CREATE INDEX IF NOT EXISTS workflow_events_workflow_idx ON pgqueue.workflow_events (workflow_id, id)",
       # The `skipped` terminal state (a job no path reached). Swapped only once,
       # so re-running the installer does not re-validate the table each time.
       """

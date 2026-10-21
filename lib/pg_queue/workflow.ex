@@ -238,6 +238,25 @@ defmodule PgQueue.Workflow do
   a checkpoint of its own. Replayed jobs ask their interrupts again, loops get
   their loop count back, and jobs a replayed sender had sent are sent again.
 
+  ## Streaming
+
+  Every checkpoint is also an event in the workflow's event log, and a job can
+  publish its own with `emit/2` — LangGraph's stream modes: a `:step` event
+  carries what the step wrote and the state after it (`updates` and
+  `values`), a `:custom` event whatever a job emitted (the stream writer).
+  Read them with:
+
+    * `events/2` — pull, after a cursor (the event id);
+    * `stream/2` — a lazy stream that catches up, then follows the run live
+      and ends once the workflow stops running (it completed, failed, was
+      cancelled, or paused for a human) — LangGraph's `stream()`;
+    * `await/2` — block until the workflow stops running, then get its
+      `status/1` — LangGraph's `invoke()`;
+    * `subscribe/1` — receive `{:pgqueue_workflow_event, id, event}` messages
+      as events commit, e.g. in a LiveView. It needs `PgQueue.Notifier`
+      (`notify: true`), which also makes `stream/2` and `await/2` wake on
+      events instead of polling.
+
   ## Operating on a running workflow
 
       Workflow.status(workflow_id)
@@ -738,6 +757,278 @@ defmodule PgQueue.Workflow do
       _missing -> %{}
     end
   end
+
+  # --- Streaming -------------------------------------------------------------
+
+  @event_channel "pgqueue_workflow_events"
+
+  @typedoc """
+  One entry of a workflow's event stream (see "Streaming"), ordered by `:id`
+  (the cursor for `events/2`):
+
+    * `kind: :step` — a checkpoint was taken: the `t:checkpoint/0` fields
+      (`:step`, `:source`, `:name`, `:writes`, `:settled`, `:state`) —
+      LangGraph's `updates` and `values` stream modes in one;
+    * `kind: :custom` — `:data` a job published with `emit/2` (its `:name`) —
+      LangGraph's `custom` mode.
+  """
+  @type event :: %{
+          required(:id) => pos_integer(),
+          required(:kind) => :step | :custom,
+          required(:inserted_at) => DateTime.t(),
+          optional(atom()) => term()
+        }
+
+  @doc """
+  The channel `PgQueue.Notifier` listens on for workflow events. Payloads are
+  `"<event id>:<workflow id>"`.
+  """
+  @spec event_channel() :: String.t()
+  def event_channel, do: @event_channel
+
+  @doc """
+  Publish a custom event to the workflow's stream — LangGraph's stream writer
+  (`get_stream_writer()`): progress, partial results, anything a UI following
+  the workflow wants to show. Call it from a job with the job (the event names
+  it), or with any other target. `data` must be JSON; the event is written
+  right away, outside the job's eventual settle, so it shows even if the job
+  later fails.
+  """
+  @spec emit(target(), term()) :: :ok
+  def emit(target, data) do
+    name =
+      case target do
+        %Job{meta: %{"name" => name}} -> name
+        _workflow -> nil
+      end
+
+    record_event!(resolve_id(target), "custom", name, json(data))
+  end
+
+  @doc """
+  The workflow's events after the cursor `:after` (an event id, default `0`:
+  from the start), oldest first, at most `:limit` (default 1000). The pull side
+  of `stream/2` and `subscribe/1`.
+  """
+  @spec events(target(), keyword()) :: [event()]
+  def events(target, opts \\ []) do
+    %{rows: rows} =
+      query!(
+        """
+        SELECT e.id, e.kind, e.inserted_at, e.name, e.data,
+               c.step, c.source, c.name, c.writes, c.settled,
+               (SELECT s.state FROM pgqueue.workflow_checkpoints s
+                 WHERE s.workflow_id = e.workflow_id AND s.step <= e.step AND s.state IS NOT NULL
+                 ORDER BY s.step DESC LIMIT 1)
+          FROM pgqueue.workflow_events e
+          LEFT JOIN pgqueue.workflow_checkpoints c
+            ON c.workflow_id = e.workflow_id AND c.step = e.step
+         WHERE e.workflow_id = $1 AND e.id > $2
+         ORDER BY e.id
+         LIMIT $3
+        """,
+        [resolve_id(target), Keyword.get(opts, :after, 0), Keyword.get(opts, :limit, 1000)]
+      )
+
+    Enum.map(rows, &to_event/1)
+  end
+
+  defp to_event([id, "step", at, _name, _data, step, source, name, writes, settled, state]) do
+    %{
+      id: id,
+      kind: :step,
+      inserted_at: at,
+      step: step,
+      source: Map.fetch!(@checkpoint_sources, source),
+      name: name,
+      writes: writes,
+      settled: settled,
+      state: state
+    }
+  end
+
+  defp to_event([id, "custom", at, name, data | _checkpoint]) do
+    %{id: id, kind: :custom, inserted_at: at, name: name, data: data}
+  end
+
+  @doc """
+  A lazy stream of the workflow's events — LangGraph's `stream()`: it yields
+  what already happened (after the `:after` cursor) and then follows the
+  workflow live, ending once the workflow is no longer `:running` — it
+  completed, failed, was cancelled, or paused for a human (`:interrupted`).
+
+  New events are noticed by polling every `:poll` ms (default `100`) — or at
+  once when `PgQueue.Notifier` is running (`notify: true`). `:timeout` (ms,
+  default `:infinity`) ends the stream early.
+  """
+  @spec stream(target(), keyword()) :: Enumerable.t()
+  def stream(target, opts \\ []) do
+    workflow_id = resolve_id(target)
+    poll = Keyword.get(opts, :poll, 100)
+
+    Stream.resource(
+      fn ->
+        subscribed? = subscribe(workflow_id) == :ok
+
+        {Keyword.get(opts, :after, 0), deadline(Keyword.get(opts, :timeout, :infinity)),
+         subscribed?}
+      end,
+      fn
+        :halt ->
+          {:halt, :halt}
+
+        {cursor, deadline, subscribed?} = acc ->
+          # Running is observed before reading, so every event up to the
+          # moment the workflow stopped is read before the stream ends.
+          running? = running?(workflow_id)
+
+          case events(workflow_id, after: cursor) do
+            [] when not running? ->
+              {:halt, acc}
+
+            [] ->
+              if expired?(deadline) do
+                {:halt, acc}
+              else
+                await_event(workflow_id, wait_ms(deadline, poll))
+                {[], acc}
+              end
+
+            events ->
+              {events, {List.last(events).id, deadline, subscribed?}}
+          end
+      end,
+      fn
+        {_cursor, _deadline, true} -> unsubscribe(workflow_id)
+        _acc -> :ok
+      end
+    )
+  end
+
+  @doc """
+  Block until the workflow stops running — completes, fails, is cancelled or
+  pauses for a human — and return its `status/1`: LangGraph's `invoke()`.
+  `{:error, :timeout}` after `:timeout` ms (default `5000`; `:infinity`
+  allowed). Polls every `:poll` ms (default `100`), or wakes at once on
+  workflow events when `PgQueue.Notifier` is running.
+  """
+  @spec await(target(), keyword()) :: {:ok, map()} | {:error, :timeout | :not_found}
+  def await(target, opts \\ []) do
+    workflow_id = resolve_id(target)
+    deadline = deadline(Keyword.get(opts, :timeout, 5_000))
+    poll = Keyword.get(opts, :poll, 100)
+    subscribed? = subscribe(workflow_id) == :ok
+
+    try do
+      await_loop(workflow_id, deadline, poll)
+    after
+      if subscribed?, do: unsubscribe(workflow_id)
+    end
+  end
+
+  defp await_loop(workflow_id, deadline, poll) do
+    case status(workflow_id) do
+      nil ->
+        {:error, :not_found}
+
+      %{state: :running} ->
+        if expired?(deadline) do
+          {:error, :timeout}
+        else
+          await_event(workflow_id, wait_ms(deadline, poll))
+          await_loop(workflow_id, deadline, poll)
+        end
+
+      status ->
+        {:ok, status}
+    end
+  end
+
+  @doc """
+  Have the calling process receive the workflow's events as they are
+  committed, as `{:pgqueue_workflow_event, workflow_id, event}` messages —
+  for a LiveView or a channel following a run. Needs `PgQueue.Notifier`
+  (`notify: true`); returns `{:error, :not_running}` otherwise, where
+  `events/2` and `stream/2` still work by polling.
+  """
+  @spec subscribe(target()) :: :ok | {:error, :not_running}
+  def subscribe(target) do
+    if Process.whereis(PgQueue.WorkflowRegistry) do
+      {:ok, _owner} = Registry.register(PgQueue.WorkflowRegistry, resolve_id(target), nil)
+      :ok
+    else
+      {:error, :not_running}
+    end
+  end
+
+  @doc "Stop receiving the workflow's events (see `subscribe/1`)."
+  @spec unsubscribe(target()) :: :ok
+  def unsubscribe(target) do
+    if Process.whereis(PgQueue.WorkflowRegistry) do
+      Registry.unregister(PgQueue.WorkflowRegistry, resolve_id(target))
+    end
+
+    :ok
+  end
+
+  @doc false
+  # Called by PgQueue.Notifier for each workflow event notification: fetches
+  # the event once and hands it to every subscriber of its workflow.
+  @spec __dispatch_event__(String.t()) :: :ok
+  def __dispatch_event__(payload) do
+    with [id, workflow_id] <- String.split(payload, ":", parts: 2),
+         {id, ""} <- Integer.parse(id),
+         [_ | _] = subscribers <- Registry.lookup(PgQueue.WorkflowRegistry, workflow_id),
+         [%{id: ^id} = event] <- events(workflow_id, after: id - 1, limit: 1) do
+      Enum.each(subscribers, fn {pid, _value} ->
+        send(pid, {:pgqueue_workflow_event, workflow_id, event})
+      end)
+    end
+
+    :ok
+  end
+
+  # Appends to the event log and notifies listeners on commit.
+  defp record_event!(workflow_id, kind, name, data) do
+    query!(
+      """
+      WITH event AS (
+        INSERT INTO pgqueue.workflow_events (workflow_id, kind, step, name, data)
+        SELECT $1, $2, CASE WHEN $2 = 'step' THEN w.step END, $3, $4::jsonb
+          FROM pgqueue.workflows w WHERE w.id = $1
+        RETURNING id
+      )
+      SELECT pg_notify('#{@event_channel}', event.id || ':' || $1) FROM event
+      """,
+      [workflow_id, kind, name, data]
+    )
+
+    :ok
+  end
+
+  defp running?(workflow_id) do
+    match?(%{state: :running}, status(workflow_id))
+  end
+
+  # Sleeps up to `ms`, waking early on a pushed event for this workflow.
+  defp await_event(workflow_id, ms) do
+    receive do
+      {:pgqueue_workflow_event, ^workflow_id, _event} -> :ok
+    after
+      ms -> :ok
+    end
+  end
+
+  defp deadline(:infinity), do: :infinity
+  defp deadline(ms) when is_integer(ms), do: System.monotonic_time(:millisecond) + ms
+
+  defp expired?(:infinity), do: false
+  defp expired?(deadline), do: System.monotonic_time(:millisecond) >= deadline
+
+  defp wait_ms(:infinity, poll), do: poll
+
+  defp wait_ms(deadline, poll),
+    do: max(min(poll, deadline - System.monotonic_time(:millisecond)), 0)
 
   # --- Shared state ---------------------------------------------------------
 
@@ -1975,7 +2266,7 @@ defmodule PgQueue.Workflow do
       [workflow_id, source, name, writes_json(writes), state?]
     )
 
-    :ok
+    record_event!(workflow_id, "step", nil, nil)
   end
 
   # An update as written: overwrite/1 markers unwrapped.
@@ -2322,6 +2613,8 @@ defmodule PgQueue.Workflow do
         "SELECT id, 0, 'input', state FROM pgqueue.workflows WHERE id = $1",
       [workflow_id]
     )
+
+    record_event!(workflow_id, "step", nil, nil)
   end
 
   defp insert_workflow_row(workflow, unique_key) do

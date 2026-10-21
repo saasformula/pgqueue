@@ -13,9 +13,14 @@ defmodule PgQueue.Notifier do
   opens one dedicated `Postgrex.Notifications` connection built from the
   configured repo's connection options.
 
+  It also listens on `PgQueue.Workflow.event_channel/0` and pushes each
+  committed workflow event to that workflow's subscribers
+  (`PgQueue.Workflow.subscribe/1`).
+
   Notifications are best-effort by design: the connection auto-reconnects, and
   producers keep polling regardless, so a dropped notification only costs the
-  usual poll latency — never a lost job.
+  usual poll latency — never a lost job. Workflow events stay readable with
+  `PgQueue.Workflow.events/2` either way.
   """
 
   use GenServer
@@ -40,7 +45,8 @@ defmodule PgQueue.Notifier do
       queues: queues,
       throttle_ms: Keyword.get(opts, :throttle_ms, 250),
       sync_connect: Keyword.get(opts, :sync_connect, false),
-      channels: Map.new(queues, fn queue -> {Pgmq.notify_channel(queue), queue} end)
+      channels: Map.new(queues, fn queue -> {Pgmq.notify_channel(queue), queue} end),
+      workflow_channel: PgQueue.Workflow.event_channel()
     }
 
     {:ok, state, {:continue, :setup}}
@@ -62,7 +68,7 @@ defmodule PgQueue.Notifier do
       |> Keyword.merge(auto_reconnect: true, sync_connect: state.sync_connect)
       |> Postgrex.Notifications.start_link()
 
-    Enum.each(state.channels, fn {channel, _queue} ->
+    Enum.each([state.workflow_channel | Map.keys(state.channels)], fn channel ->
       case Postgrex.Notifications.listen(conn, channel) do
         {:ok, _ref} -> :ok
         {:eventually, _ref} -> :ok
@@ -73,6 +79,14 @@ defmodule PgQueue.Notifier do
   end
 
   @impl true
+  def handle_info(
+        {:notification, _pid, _ref, channel, payload},
+        %{workflow_channel: channel} = state
+      ) do
+    dispatch_workflow_event(payload)
+    {:noreply, state}
+  end
+
   def handle_info({:notification, _pid, _ref, channel, _payload}, state) do
     with queue when not is_nil(queue) <- Map.get(state.channels, channel),
          [{pid, _value} | _rest] <- Registry.lookup(PgQueue.Registry, {:producer, queue}) do
@@ -85,6 +99,16 @@ defmodule PgQueue.Notifier do
   end
 
   def handle_info(_msg, state), do: {:noreply, state}
+
+  # A subscriber-side failure (the event fetch hitting a database blip) must
+  # not take the queue wake-ups down with it; subscribers can catch up with
+  # PgQueue.Workflow.events/2.
+  defp dispatch_workflow_event(payload) do
+    PgQueue.Workflow.__dispatch_event__(payload)
+  rescue
+    error ->
+      Logger.warning("PgQueue.Notifier: could not dispatch workflow event: #{inspect(error)}")
+  end
 
   # The trigger DDL can race with another node booting at the same moment;
   # losing that race is harmless (the winner installed the same trigger), and
