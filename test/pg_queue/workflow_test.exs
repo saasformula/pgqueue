@@ -1,30 +1,3 @@
-defmodule PgQueue.CompositionTest.WorkflowWorker do
-  @moduledoc false
-  use PgQueue.Workflow, queue: :composition_test
-
-  @impl PgQueue.Workflow
-  def process(job), do: PgQueue.CompositionTest.Runner.run(job)
-end
-
-defmodule PgQueue.CompositionTest.IgnoreWorker do
-  @moduledoc false
-  use PgQueue.Workflow,
-    queue: :composition_test,
-    on_cancelled: :ignore,
-    on_discarded: :ignore
-
-  @impl PgQueue.Workflow
-  def process(job), do: PgQueue.CompositionTest.Runner.run(job)
-end
-
-defmodule PgQueue.CompositionTest.OtherQueueWorker do
-  @moduledoc false
-  use PgQueue.Workflow, queue: :composition_other
-
-  @impl PgQueue.Workflow
-  def process(job), do: PgQueue.CompositionTest.Runner.run(job)
-end
-
 defmodule PgQueue.WorkflowTest do
   @moduledoc """
   Covers the `PgQueue.Workflow` engine — graph state in `pgqueue.workflow_jobs`,
