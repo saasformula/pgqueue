@@ -130,6 +130,36 @@ defmodule PgQueue.Workflow do
   `audit` runs after whichever branch was taken. Skipped jobs count as
   successful when the workflow rolls up its status.
 
+  ## Dynamic fan-out (send)
+
+  The jobs added with `add/4` are known up front. A job can also fan out to
+  jobs decided at runtime — LangGraph's `Send`, the map step of map-reduce —
+  by returning a `:send` directive:
+
+      defmodule MyApp.Plan do
+        use PgQueue.Workflow
+
+        @impl PgQueue.Workflow
+        def process(%PgQueue.Job{args: %{"urls" => urls}}) do
+          {:ok, length(urls), send: Enum.map(urls, &MyApp.Fetch.new(%{url: &1}))}
+        end
+      end
+
+      Workflow.new(reducers: [pages: :append])
+      |> Workflow.add(:plan, MyApp.Plan.new(%{urls: urls}))
+      |> Workflow.add(:summarize, MyApp.Summarize.new(%{}), deps: [:plan])
+
+  Each sent job joins the graph as a dependent of the sender, named
+  `"sender/0"`, `"sender/1"`, … (or `"sender/name"` when sent as
+  `{name, job}`), and runs as soon as the sender completes. Every dependent the
+  sender released — all of them, or those it routed to — also waits for every
+  sent job, so `summarize` runs once the whole fan-out has settled, however
+  wide it turned out (LangGraph's deferred fan-in). Sent jobs are ordinary
+  workflow jobs: they record values, write state (an `:append` reducer
+  collects their results), route, and can send jobs of their own. They must be
+  built from `PgQueue.Workflow` workers, may target any queue, and are inserted
+  atomically with the sender's completion.
+
   ## Operating on a running workflow
 
       Workflow.status(workflow_id)
@@ -277,8 +307,14 @@ defmodule PgQueue.Workflow do
     * `:update` — a map of state writes, folded in with each key's reducer.
     * `:goto` — the dependent(s) that proceed; the others are skipped (see
       "Routing"). `[]` releases none.
+    * `:send` — jobs to add to the graph at runtime, as `[job | {name, job}]`
+      (see "Dynamic fan-out").
   """
-  @type directives :: [update: map(), goto: dep() | [dep()]]
+  @type directives :: [
+          update: map(),
+          goto: dep() | [dep()],
+          send: [Job.t() | {dep(), Job.t()}]
+        ]
 
   @typedoc "What `c:process/1` returns: a `t:PgQueue.Worker.result/0`, or a value with directives."
   @type result :: PgQueue.Worker.result() | {:ok, term(), directives()}
@@ -1005,6 +1041,11 @@ defmodule PgQueue.Workflow do
 
   defp validate_directive({:update, update}), do: {:update, Reducer.normalize_update(update)}
   defp validate_directive({:goto, targets}), do: {:goto, normalize_targets(targets)}
+  defp validate_directive({:send, jobs}) when is_list(jobs), do: {:send, normalize_sends(jobs)}
+
+  defp validate_directive({:send, other}) do
+    raise ArgumentError, "the :send directive takes a list of jobs, got: #{inspect(other)}"
+  end
 
   defp validate_directive(other) do
     raise ArgumentError, "unknown workflow directive: #{inspect(other)}"
@@ -1100,8 +1141,12 @@ defmodule PgQueue.Workflow do
         true -> nil
       end
 
-    if targets do
-      routes = resolve_routes(workflow_id, name, targets)
+    routes = if targets, do: resolve_routes(workflow_id, name, targets)
+    sent = send_jobs(workflow_id, name, Keyword.get(directives, :send, []), routes)
+
+    # Sent jobs are released whatever the routing chose.
+    if routes do
+      routes = routes ++ sent
 
       query!(
         "UPDATE pgqueue.workflow_jobs SET routes = $3 WHERE workflow_id = $1 AND name = $2",
@@ -1110,6 +1155,38 @@ defmodule PgQueue.Workflow do
 
       routes
     end
+  end
+
+  # LangGraph's Send: each sent job joins the graph as a dependent of the
+  # sender (suspended until the sender's completion releases it, in this same
+  # transaction), and every dependent the sender released — `routes`, nil for
+  # all — also waits for each sent job. Returns the new jobs' names.
+  defp send_jobs(_workflow_id, _sender, [], _routes), do: []
+
+  defp send_jobs(workflow_id, sender, sends, routes) do
+    entries =
+      Enum.map(sends, fn {child, job} ->
+        %{
+          name: sender <> "/" <> child,
+          job: stamp(job, workflow_id, sender <> "/" <> child),
+          deps: [sender],
+          policies: policies(job.worker),
+          router: nil
+        }
+      end)
+
+    Enum.each(entries, &insert_entry(workflow_id, &1))
+    names = Enum.map(entries, & &1.name)
+
+    query!(
+      "UPDATE pgqueue.workflow_jobs SET deps = deps || $3::text[], " <>
+        "remaining_deps = remaining_deps + $4 " <>
+        "WHERE workflow_id = $1 AND state = 'pending' AND deps @> ARRAY[$2]::text[] " <>
+        "AND NOT (name = ANY($3)) AND ($5::text[] IS NULL OR name = ANY($5))",
+      [workflow_id, sender, names, length(names), routes]
+    )
+
+    names
   end
 
   defp settle_failed(workflow_id, name, status, error) do
@@ -1355,24 +1432,21 @@ defmodule PgQueue.Workflow do
     validate_acyclic!(expanded)
 
     Enum.map(nodes, fn node ->
-      deps = Map.fetch!(expanded, node.name)
-      meta = %{"workflow_id" => workflow.id, "name" => node.name}
-      job = node.job
-
-      stamped = %{
-        job
-        | args: json_normalize(job.args),
-          meta: job.meta |> json_normalize() |> Map.merge(meta)
-      }
-
       %{
         name: node.name,
-        job: stamped,
-        deps: deps,
-        policies: policies(job.worker),
+        job: stamp(node.job, workflow.id, node.name),
+        deps: Map.fetch!(expanded, node.name),
+        policies: policies(node.job.worker),
         router: node.router
       }
     end)
+  end
+
+  # The job as enqueued: args/meta JSON-normalized, meta carrying the graph
+  # coordinates.
+  defp stamp(%Job{} = job, workflow_id, name) do
+    meta = %{"workflow_id" => workflow_id, "name" => name}
+    %{job | args: json_normalize(job.args), meta: job.meta |> json_normalize() |> Map.merge(meta)}
   end
 
   defp policies(worker) do
@@ -1644,6 +1718,53 @@ defmodule PgQueue.Workflow do
 
   defp target_name(target) do
     raise ArgumentError, "invalid routing target: #{inspect(target)}"
+  end
+
+  # A `:send` list as `{child_name, job}` pairs: plain jobs are named by their
+  # position. Only workflow workers can settle their place in the graph, and
+  # names must be unique and free of the "/" namespace separator.
+  defp normalize_sends(jobs) do
+    pairs =
+      jobs
+      |> Enum.with_index()
+      |> Enum.map(fn
+        {%Job{} = job, index} -> {Integer.to_string(index), workflow_job!(job)}
+        {{name, %Job{} = job}, _index} -> {sent_name!(name), workflow_job!(job)}
+        {other, _index} -> raise ArgumentError, "cannot send #{inspect(other)}: not a job"
+      end)
+
+    case pairs |> Enum.map(&elem(&1, 0)) |> duplicates() do
+      [] -> pairs
+      dupes -> raise ArgumentError, "sent job names must be unique, repeated: #{inspect(dupes)}"
+    end
+  end
+
+  defp sent_name!(name) do
+    name = target_name(name)
+
+    if name == "" or String.contains?(name, "/") do
+      raise ArgumentError, "invalid sent job name #{inspect(name)}"
+    end
+
+    name
+  end
+
+  defp workflow_job!(%Job{worker: worker} = job) do
+    if is_atom(worker) and Code.ensure_loaded?(worker) and
+         function_exported?(worker, :__workflow_opts__, 0) do
+      job
+    else
+      raise ArgumentError,
+            "cannot send a #{inspect(worker)} job: only PgQueue.Workflow workers " <>
+              "settle their place in the graph"
+    end
+  end
+
+  defp duplicates(list) do
+    list
+    |> Enum.frequencies()
+    |> Enum.filter(fn {_name, count} -> count > 1 end)
+    |> Enum.map(&elem(&1, 0))
   end
 
   defp to_name(name) when is_atom(name), do: Atom.to_string(name)

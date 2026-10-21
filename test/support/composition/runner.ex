@@ -13,6 +13,8 @@ defmodule PgQueue.CompositionTest.Runner do
     * `"value"` — echoed into the recorded output so dependents can read it.
     * `"update"` — returned as the `:update` directive (a shared-state write).
     * `"goto"` — returned as the `:goto` directive (the dependents to release).
+    * `"send"` — child args (a list, or a map of name => args) sent as
+      `WorkflowWorker` jobs in the same run (the `:send` directive).
     * `"read_state"` — when true, the shared state the job saw is recorded
       under `"state"`.
 
@@ -56,8 +58,23 @@ defmodule PgQueue.CompositionTest.Runner do
   defp maybe_put_state(value, _job, _no), do: value
 
   defp directives(args) do
-    for {key, directive} <- [{"update", :update}, {"goto", :goto}], Map.has_key?(args, key) do
-      {directive, args[key]}
+    for {key, directive} <- [{"update", :update}, {"goto", :goto}, {"send", :send}],
+        Map.has_key?(args, key) do
+      {directive, directive_value(directive, args[key], args)}
     end
+  end
+
+  defp directive_value(:send, children, args) when is_list(children),
+    do: Enum.map(children, &sent_job(&1, args))
+
+  defp directive_value(:send, children, args) when is_map(children),
+    do: Enum.map(children, fn {name, child} -> {name, sent_job(child, args)} end)
+
+  defp directive_value(_directive, value, _args), do: value
+
+  # A child's "max_attempts" key becomes the job option.
+  defp sent_job(child, args) do
+    opts = if child["max_attempts"], do: [max_attempts: child["max_attempts"]], else: []
+    PgQueue.CompositionTest.WorkflowWorker.new(Map.put(child, "run_id", args["run_id"]), opts)
   end
 end
