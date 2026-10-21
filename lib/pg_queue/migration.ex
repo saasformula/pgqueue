@@ -152,6 +152,14 @@ defmodule PgQueue.Migration do
       "ALTER TABLE pgqueue.workflow_jobs ADD COLUMN IF NOT EXISTS router jsonb",
       "ALTER TABLE pgqueue.workflow_jobs ADD COLUMN IF NOT EXISTS routes text[]",
       "ALTER TABLE pgqueue.workflow_jobs ADD COLUMN IF NOT EXISTS triggered boolean NOT NULL DEFAULT true",
+      # Cycles: each job's payload (the message is only its wake-up signal, so
+      # a loop or retry can re-run a job whatever became of its message), the
+      # sender of a sent job (dropped when its sender re-runs), and the
+      # workflow's loop count against its recursion limit (NULL: default).
+      "ALTER TABLE pgqueue.workflow_jobs ADD COLUMN IF NOT EXISTS payload jsonb",
+      "ALTER TABLE pgqueue.workflow_jobs ADD COLUMN IF NOT EXISTS sent_by text",
+      "ALTER TABLE pgqueue.workflows ADD COLUMN IF NOT EXISTS loops integer NOT NULL DEFAULT 0",
+      "ALTER TABLE pgqueue.workflows ADD COLUMN IF NOT EXISTS recursion_limit integer",
       # The `skipped` terminal state (a job no path reached). Swapped only once,
       # so re-running the installer does not re-validate the table each time.
       """

@@ -119,8 +119,9 @@ defmodule PgQueue.Workflow do
   dependent, a list of them, or `[]` for none. A sub-workflow's name selects
   its entry jobs, and names resolve relative to the routing job's own
   sub-workflow first, so a nested worker routes with its local names. An
-  explicit `:goto` overrides the router. Naming anything that is not one of the
-  job's dependents fails the attempt like a crash.
+  explicit `:goto` overrides the router. Naming the job itself or one of its
+  ancestors loops back (see "Cycles"); naming anything else that is not one of
+  its dependents fails the attempt like a crash.
 
   A dependent that is not chosen settles `skipped` without running, and the
   skip flows on: a job runs once all of its dependencies have settled **and at
@@ -159,6 +160,36 @@ defmodule PgQueue.Workflow do
   collects their results), route, and can send jobs of their own. They must be
   built from `PgQueue.Workflow` workers, may target any queue, and are inserted
   atomically with the sender's completion.
+
+  ## Cycles
+
+  The graph's `deps` must stay acyclic, but a job can route **back**: a
+  `:goto` (or router result) naming the job itself or one of its ancestors
+  loops the workflow — LangGraph's cyclic graphs. The classic agent loop:
+
+      Workflow.new(state: %{messages: [prompt]}, reducers: [messages: :append])
+      |> Workflow.add(:agent, Agent.new(%{}))
+      |> Workflow.add(:tools, Tools.new(%{}), deps: [:agent])
+
+  where `Agent` returns `goto: :tools` while the model asks for tools and
+  `goto: []` once it answers, and `Tools` returns `goto: :agent`.
+
+  Looping back re-runs the target and everything downstream of it as if for
+  the first time — fresh messages, cleared recorded values and routing
+  decisions, and the jobs a re-run sender had sent dropped (it sends again) —
+  while the shared state carries on accumulating, which is what a loop is for.
+  A run of the previous iteration still in flight (on a parallel branch) can
+  never settle into the new one: its message is superseded, and the engine
+  only acts on a job's current message.
+
+  `new(recursion_limit: n)` bounds how many times a workflow may loop back
+  (default `#{25}`) — LangGraph's `recursion_limit`, counted in loops rather
+  than super-steps since a workflow's jobs mostly run in parallel. The
+  loop-back that would exceed it fails its target as `discarded`, cascading
+  like any failure; `retry_failed(workflow, recursion_limit: m)` raises the
+  limit and resumes from there. `remaining_loops/1` lets a job wrap up before
+  the limit (LangGraph's `RemainingSteps`). A job cannot route forward and loop
+  back at once, nor send jobs while looping back.
 
   ## Operating on a running workflow
 
@@ -205,10 +236,11 @@ defmodule PgQueue.Workflow do
 
   Because the graph is not stored in pgmq messages, pruning the pgmq archive
   (`PgQueue.Pruner`) cannot break a running workflow or lose recorded outputs.
-  Settled workflows are pruned from the state tables on the same `prune_max_age`
-  schedule. One operational caveat remains: `retry_failed/2` rebuilds a job
-  from its archived message, so a failed workflow should be retried within the
-  prune window.
+  Each job's payload is stored with it too — its message is only a wake-up
+  signal — so loops and `retry_failed/2` rebuild a job whatever became of its
+  message, and the engine records which message is a job's current one: the
+  gate and settles act only for that message. Settled workflows are pruned from
+  the state tables on the same `prune_max_age` schedule.
 
   Recorded values are `:erlang.term_to_binary/1`-encoded — keep them small.
 
@@ -245,6 +277,7 @@ defmodule PgQueue.Workflow do
 
   @default_wait 5
   @default_rescue_interval 300
+  @default_recursion_limit 25
 
   @failed_states ~w(cancelled discarded)
 
@@ -279,6 +312,7 @@ defmodule PgQueue.Workflow do
           error: map() | nil,
           recorded: term(),
           routes: [String.t()] | nil,
+          sent_by: String.t() | nil,
           inserted_at: DateTime.t(),
           settled_at: DateTime.t() | nil
         }
@@ -290,7 +324,8 @@ defmodule PgQueue.Workflow do
           groups: %{optional(String.t()) => [String.t()]},
           context: map(),
           state: map(),
-          reducers: %{optional(String.t()) => term()}
+          reducers: %{optional(String.t()) => term()},
+          recursion_limit: pos_integer() | nil
         }
 
   @typep node_entry :: %{
@@ -325,7 +360,8 @@ defmodule PgQueue.Workflow do
             groups: %{},
             context: %{},
             state: %{},
-            reducers: %{}
+            reducers: %{},
+            recursion_limit: nil
 
   @doc """
   Called instead of `c:PgQueue.Worker.perform/1`. Return `{:ok, value}` to
@@ -373,6 +409,8 @@ defmodule PgQueue.Workflow do
       on insert. Default `%{}`.
     * `:reducers` — a map or keyword list of state key => reducer (see
       `PgQueue.Workflow.Reducer`). Keys without one use `:replace`.
+    * `:recursion_limit` — how many times jobs may loop back (see "Cycles").
+      Default `#{@default_recursion_limit}`.
   """
   @spec new(keyword()) :: t()
   def new(opts \\ []) do
@@ -380,7 +418,8 @@ defmodule PgQueue.Workflow do
       id: Keyword.get(opts, :id) || Ecto.UUID.generate(),
       context: Keyword.get(opts, :context, %{}),
       state: Keyword.get(opts, :state, %{}),
-      reducers: Reducer.persist(Keyword.get(opts, :reducers, %{}))
+      reducers: Reducer.persist(Keyword.get(opts, :reducers, %{})),
+      recursion_limit: Keyword.get(opts, :recursion_limit)
     }
   end
 
@@ -677,13 +716,12 @@ defmodule PgQueue.Workflow do
   # lock (`lock_workflow/1`) in the current transaction.
   defp write_state(workflow_id, %{state: state, reducers: reducers}, update) do
     new_state = Reducer.apply(state, update, reducers)
-
-    query!("UPDATE pgqueue.workflows SET state = $2::jsonb WHERE id = $1", [
-      workflow_id,
-      new_state
-    ])
-
+    store_state(workflow_id, new_state)
     new_state
+  end
+
+  defp store_state(workflow_id, state) do
+    query!("UPDATE pgqueue.workflows SET state = $2::jsonb WHERE id = $1", [workflow_id, state])
   end
 
   # --- Workflow-level operations -------------------------------------------
@@ -737,13 +775,16 @@ defmodule PgQueue.Workflow do
   failed transitive dependent is retried, and other failed branches are left
   untouched.
 
-  Returns the number of jobs retried. A job whose archived message was already
-  pruned cannot be rebuilt and is skipped.
+  Returns the number of jobs retried. A job is rebuilt from its archived
+  message when there is one (keeping its attempt count), else from the payload
+  stored with it.
 
   ## Options
 
     * `:names` — job name(s) (e.g. `:extract` or `"ingest/fetch"`) whose failed
       subtree should be retried. Default: all failed jobs.
+    * `:recursion_limit` — a new recursion limit for the workflow, e.g. to
+      resume a loop that hit it (see "Cycles").
   """
   @spec retry_failed(target(), keyword()) :: non_neg_integer()
   def retry_failed(target, opts \\ []) do
@@ -754,6 +795,14 @@ defmodule PgQueue.Workflow do
         # Read the graph under the lock, so no settle lands between deciding
         # what to retry and retrying it.
         lock_workflow(workflow_id)
+
+        if limit = opts[:recursion_limit] do
+          query!("UPDATE pgqueue.workflows SET recursion_limit = $2 WHERE id = $1", [
+            workflow_id,
+            limit
+          ])
+        end
+
         views = fetch_views(workflow_id)
         by_name = Map.new(views, fn view -> {view.name, view} end)
         failed = failed_views(views, opts[:names])
@@ -773,8 +822,7 @@ defmodule PgQueue.Workflow do
     # whether it runs again depends on them (and any that released it).
     triggered = remaining == 0 or :release in resolutions
 
-    with {:ok, payload} <- archived_payload(view),
-         {:ok, new_msg_id} <- Pgmq.requeue_archived(view.queue, view.msg_id, payload) do
+    with {:ok, new_msg_id} <- requeue(workflow_id, view) do
       query!(
         "UPDATE pgqueue.workflow_jobs SET state = 'pending', msg_id = $3, error = NULL, " <>
           "recorded = NULL, routes = NULL, settled_at = NULL, remaining_deps = $4, " <>
@@ -825,9 +873,28 @@ defmodule PgQueue.Workflow do
   defp routed_to?(%{routes: nil}, _name), do: true
   defp routed_to?(%{routes: routes}, name), do: name in routes
 
-  # The archived pgmq message is the only place the job's args live; rebuild
-  # the payload from it, bumping max_attempts past the spent attempts the way
-  # Oban's retry does.
+  # Prefer the archived message: requeuing it keeps the attempt count and FIFO
+  # headers. Once pruned, the payload stored with the job rebuilds it afresh.
+  defp requeue(workflow_id, view) do
+    with :error <- requeue_archived(view) do
+      case Map.get(stored_payloads(workflow_id, [view.name]), view.name) do
+        payload when is_map(payload) ->
+          send_message(workflow_id, view.name, view.queue, payload, 0)
+
+        _no_payload ->
+          :error
+      end
+    end
+  end
+
+  defp requeue_archived(view) do
+    with {:ok, payload} <- archived_payload(view) do
+      Pgmq.requeue_archived(view.queue, view.msg_id, payload)
+    end
+  end
+
+  # Rebuilds the job's payload from its archived message, bumping max_attempts
+  # past the spent attempts the way Oban's retry does.
   defp archived_payload(view) do
     match = %{"meta" => %{"name" => view.name}}
 
@@ -887,6 +954,21 @@ defmodule PgQueue.Workflow do
           counts: Enum.frequencies_by(views, &state_atom/1),
           nodes: Map.new(views, fn view -> {view.name, state_atom(view)} end)
         }
+    end
+  end
+
+  @doc """
+  How many more times the workflow may loop back before its recursion limit
+  (see "Cycles") — LangGraph's `RemainingSteps`, for a job that would rather
+  wrap up than fail. `nil` when the workflow is unknown.
+  """
+  @spec remaining_loops(target()) :: non_neg_integer() | nil
+  def remaining_loops(target) do
+    case query!("SELECT loops, recursion_limit FROM pgqueue.workflows WHERE id = $1", [
+           resolve_id(target)
+         ]) do
+      %{rows: [[loops, limit]]} -> max((limit || @default_recursion_limit) - loops, 0)
+      %{rows: []} -> nil
     end
   end
 
@@ -983,6 +1065,11 @@ defmodule PgQueue.Workflow do
       %{state: state} when state in @inert_states ->
         {:cancel, {:workflow_state, state}}
 
+      # A message the job has moved past: a loop gave it a fresh one (see
+      # "Cycles"). Only the current message may run the job.
+      %{msg_id: current} when current != job.id ->
+        {:cancel, {:superseded, current}}
+
       %{remaining_deps: 0} ->
         run(module, job, workflow_id, name)
 
@@ -1058,23 +1145,23 @@ defmodule PgQueue.Workflow do
   defp settle_outcome(job, workflow_id, name, outcome, directives) do
     case outcome do
       :ok ->
-        settle_completed(workflow_id, name, nil, directives)
+        settle_completed(workflow_id, name, job.id, nil, directives)
 
       {:ok, value} ->
-        settle_completed(workflow_id, name, value, directives)
+        settle_completed(workflow_id, name, job.id, value, directives)
 
       {:cancel, reason} ->
-        settle_failed(workflow_id, name, "cancelled", %{"reason" => describe(reason)})
+        settle_failed(workflow_id, name, job.id, "cancelled", %{"reason" => describe(reason)})
 
       :discard ->
-        settle_failed(workflow_id, name, "discarded", %{"reason" => "discarded"})
+        settle_failed(workflow_id, name, job.id, "discarded", %{"reason" => "discarded"})
 
       {:discard, reason} ->
-        settle_failed(workflow_id, name, "discarded", %{"reason" => describe(reason)})
+        settle_failed(workflow_id, name, job.id, "discarded", %{"reason" => describe(reason)})
 
       {:error, reason} ->
         if final_attempt?(job) do
-          settle_failed(workflow_id, name, "discarded", %{"reason" => describe(reason)})
+          settle_failed(workflow_id, name, job.id, "discarded", %{"reason" => describe(reason)})
         end
 
       {:snooze, _seconds} ->
@@ -1083,7 +1170,7 @@ defmodule PgQueue.Workflow do
       # PgQueue treats any other value as success (re-running a deterministic
       # non-error return could never change it).
       other ->
-        settle_completed(workflow_id, name, other, [])
+        settle_completed(workflow_id, name, job.id, other, [])
     end
 
     :ok
@@ -1091,7 +1178,7 @@ defmodule PgQueue.Workflow do
 
   defp settle_crash_if_final(job, workflow_id, name, error) do
     if final_attempt?(job) do
-      settle_failed(workflow_id, name, "discarded", %{"reason" => describe(error)})
+      settle_failed(workflow_id, name, job.id, "discarded", %{"reason" => describe(error)})
     end
   end
 
@@ -1100,39 +1187,35 @@ defmodule PgQueue.Workflow do
 
   # --- Engine bookkeeping --------------------------------------------------
 
-  defp settle_completed(workflow_id, name, value, directives) do
-    recorded = if is_nil(value), do: nil, else: encode(value)
-
-    settle(workflow_id, name, "completed", fn workflow ->
+  defp settle_completed(workflow_id, name, msg_id, value, directives) do
+    settle(workflow_id, name, fn workflow ->
       %{rows: rows} =
         query!(
-          "UPDATE pgqueue.workflow_jobs SET state = 'completed', recorded = $3, " <>
-            "settled_at = now() WHERE workflow_id = $1 AND name = $2 AND state = 'pending' " <>
-            "RETURNING router",
-          [workflow_id, name, recorded]
+          "SELECT router FROM pgqueue.workflow_jobs " <>
+            "WHERE workflow_id = $1 AND name = $2 AND state = 'pending' AND msg_id = $3",
+          [workflow_id, name, msg_id]
         )
 
       case rows do
-        # Only the settle that wins acts on the directives: a late duplicate of
-        # an already-settled job must not write or route twice.
-        [[router]] ->
-          {:settled, apply_directives(workflow_id, name, workflow, value, router, directives)}
-
-        [] ->
-          :already_settled
+        # Only the current message's first completion acts: a late duplicate,
+        # or a run a loop has superseded, must not write, route or send.
+        [[router]] -> complete(workflow_id, workflow, name, value, router, directives)
+        [] -> :already_settled
       end
     end)
   end
 
-  # The winning completion's directives: the state update first, so a router
-  # sees the state this job left behind, then the routing decision. Returns the
-  # dependents the job chose (nil: all of them).
-  defp apply_directives(workflow_id, name, workflow, value, router, directives) do
+  # The winning completion. Its state update and routing decision are planned
+  # first — a router sees the state this job leaves behind — then applied:
+  # forward (releasing the dependents it chose and the jobs it sends), or back
+  # to itself or an earlier job (a loop).
+  defp complete(workflow_id, workflow, name, value, router, directives) do
+    update = Keyword.get(directives, :update)
+
     state =
-      case Keyword.get(directives, :update) do
-        nil -> workflow.state
-        update -> write_state(workflow_id, workflow, update)
-      end
+      if update,
+        do: Reducer.apply(workflow.state, update, workflow.reducers),
+        else: workflow.state
 
     targets =
       cond do
@@ -1141,20 +1224,47 @@ defmodule PgQueue.Workflow do
         true -> nil
       end
 
-    routes = if targets, do: resolve_routes(workflow_id, name, targets)
-    sent = send_jobs(workflow_id, name, Keyword.get(directives, :send, []), routes)
+    plan = if targets, do: resolve_targets(workflow_id, name, targets), else: {:forward, nil}
+    sends = Keyword.get(directives, :send, [])
 
-    # Sent jobs are released whatever the routing chose.
-    if routes do
-      routes = routes ++ sent
-
-      query!(
-        "UPDATE pgqueue.workflow_jobs SET routes = $3 WHERE workflow_id = $1 AND name = $2",
-        [workflow_id, name, routes]
-      )
-
-      routes
+    if match?({:back, _}, plan) and sends != [] do
+      raise ArgumentError, "#{inspect(name)} cannot send jobs while looping back"
     end
+
+    mark_completed(workflow_id, name, value)
+    if update, do: store_state(workflow_id, state)
+
+    case plan do
+      {:forward, routes} ->
+        sent = send_jobs(workflow_id, name, sends, routes)
+
+        # Sent jobs are released whatever the routing chose.
+        routes = routes && store_routes(workflow_id, name, routes ++ sent)
+        {:propagate, "completed", routes}
+
+      {:back, loop_targets} ->
+        loop_back(workflow_id, workflow, loop_targets)
+        :done
+    end
+  end
+
+  defp mark_completed(workflow_id, name, value) do
+    recorded = if is_nil(value), do: nil, else: encode(value)
+
+    query!(
+      "UPDATE pgqueue.workflow_jobs SET state = 'completed', recorded = $3, settled_at = now() " <>
+        "WHERE workflow_id = $1 AND name = $2",
+      [workflow_id, name, recorded]
+    )
+  end
+
+  defp store_routes(workflow_id, name, routes) do
+    query!(
+      "UPDATE pgqueue.workflow_jobs SET routes = $3 WHERE workflow_id = $1 AND name = $2",
+      [workflow_id, name, routes]
+    )
+
+    routes
   end
 
   # LangGraph's Send: each sent job joins the graph as a dependent of the
@@ -1171,7 +1281,8 @@ defmodule PgQueue.Workflow do
           job: stamp(job, workflow_id, sender <> "/" <> child),
           deps: [sender],
           policies: policies(job.worker),
-          router: nil
+          router: nil,
+          sent_by: sender
         }
       end)
 
@@ -1189,30 +1300,152 @@ defmodule PgQueue.Workflow do
     names
   end
 
-  defp settle_failed(workflow_id, name, status, error) do
-    settle(workflow_id, name, status, fn _workflow ->
+  # A loop: `targets` (the routing job itself, or jobs upstream of it) and
+  # everything downstream of them run again as if for the first time — with
+  # the shared state as it stands now, which is what a loop accumulates. Every
+  # rewound job gets a fresh message from its stored payload (an old one still
+  # queued is archived as superseded), so a run of the previous iteration still
+  # in flight can never settle into this one: settles and the gate are guarded
+  # by message id. Jobs sent by a rewound job are dropped; its re-run sends
+  # them again. Past the workflow's recursion limit the targets fail instead,
+  # cascading like any failure.
+  defp loop_back(workflow_id, workflow, targets) do
+    views = fetch_views(workflow_id)
+    by_name = Map.new(views, fn view -> {view.name, view} end)
+    rewound = targets |> downstream(dependents_index(views), MapSet.new()) |> MapSet.new()
+    {dropped, kept} = Enum.split_with(rewound, &MapSet.member?(rewound, by_name[&1].sent_by))
+    payloads = stored_payloads(workflow_id, kept)
+
+    Enum.each(rewound, fn name -> supersede(by_name[name], "the workflow looped back") end)
+
+    query!(
+      "DELETE FROM pgqueue.workflow_jobs WHERE workflow_id = $1 AND name = ANY($2)",
+      [workflow_id, dropped]
+    )
+
+    kept_set = MapSet.new(kept)
+    dropped_set = MapSet.new(dropped)
+
+    Enum.each(kept, fn name ->
+      reset_job(
+        workflow_id,
+        by_name[name],
+        by_name,
+        {kept_set, dropped_set},
+        name in targets,
+        payloads[name]
+      )
+    end)
+
+    limit = workflow.recursion_limit || @default_recursion_limit
+
+    if workflow.loops >= limit do
+      error = %{"reason" => "recursion limit of #{limit} loops reached"}
+      Enum.each(targets, &fail_pending(workflow_id, &1, "discarded", error))
+    else
+      query!("UPDATE pgqueue.workflows SET loops = loops + 1 WHERE id = $1", [workflow_id])
+    end
+  end
+
+  # Puts a rewound job back in line as if newly inserted: pending, with a fresh
+  # message, waiting on the dependencies that are rewound with it. One that
+  # waits on nothing — a loop target — is visible immediately.
+  defp reset_job(workflow_id, view, by_name, {kept, dropped}, target?, payload) do
+    # Jobs sent by a rewound sender leave its dependents' deps; the re-run
+    # sender appends its new sends again.
+    deps = Enum.reject(view.deps, &MapSet.member?(dropped, &1))
+
+    resolutions =
+      Enum.map(deps, fn dep ->
+        if MapSet.member?(kept, dep),
+          do: :pending,
+          else: dep_resolution(Map.get(by_name, dep), view, MapSet.new())
+      end)
+
+    remaining = Enum.count(resolutions, &(&1 == :pending))
+    triggered = target? or deps == [] or remaining == 0 or :release in resolutions
+    delay = if remaining > 0, do: rescue_interval(), else: 0
+
+    {:ok, msg_id} =
+      send_message(workflow_id, view.name, view.queue, payload || rebuild!(view), delay)
+
+    query!(
+      "UPDATE pgqueue.workflow_jobs SET state = 'pending', msg_id = $3, deps = $4, " <>
+        "remaining_deps = $5, triggered = $6, error = NULL, recorded = NULL, routes = NULL, " <>
+        "settled_at = NULL WHERE workflow_id = $1 AND name = $2",
+      [workflow_id, view.name, msg_id, deps, remaining, triggered]
+    )
+
+    if remaining == 0, do: Pgmq.notify(view.queue)
+  end
+
+  # Archives a still-queued message the engine is replacing, so no claimer runs
+  # it; a settled job's message is already in the archive.
+  defp supersede(%{state: "pending", queue: queue, msg_id: msg_id}, why) do
+    Pgmq.archive(queue, msg_id, "cancelled", %{reason: "superseded: " <> why})
+  end
+
+  defp supersede(_settled, _why), do: false
+
+  defp stored_payloads(workflow_id, names) do
+    %{rows: rows} =
+      query!(
+        "SELECT name, payload FROM pgqueue.workflow_jobs WHERE workflow_id = $1 AND name = ANY($2)",
+        [workflow_id, names]
+      )
+
+    Map.new(rows, fn [name, payload] -> {name, payload} end)
+  end
+
+  # Jobs inserted before payloads were stored: their current message, still
+  # queued or archived, is the only copy.
+  defp rebuild!(view) do
+    match = %{"meta" => %{"name" => view.name}}
+    current? = &(&1.msg_id == view.msg_id)
+
+    found =
+      Enum.find(Pgmq.queued_matching(view.queue, match), current?) ||
+        Enum.find(Pgmq.archived_matching(view.queue, match), current?)
+
+    case found do
+      %{message: message} -> message
+      nil -> raise ArgumentError, "cannot re-run #{inspect(view.name)}: its job payload is gone"
+    end
+  end
+
+  defp send_message(workflow_id, name, queue, payload, delay) do
+    # A unique FIFO group per job: ordering comes from the graph, and on a
+    # `fifo: true` queue this keeps workflow jobs out of pgmq's shared default
+    # group (which would serialize them with each other).
+    Pgmq.send(queue, payload, delay: delay, group: "workflow:#{workflow_id}:#{name}")
+  end
+
+  defp settle_failed(workflow_id, name, msg_id, status, error) do
+    settle(workflow_id, name, fn _workflow ->
       case query!(
-             "UPDATE pgqueue.workflow_jobs SET state = $3, error = $4::jsonb, " <>
-               "settled_at = now() WHERE workflow_id = $1 AND name = $2 AND state = 'pending'",
-             [workflow_id, name, status, error]
+             "UPDATE pgqueue.workflow_jobs SET state = $4, error = $5::jsonb, " <>
+               "settled_at = now() WHERE workflow_id = $1 AND name = $2 AND state = 'pending' " <>
+               "AND msg_id = $3",
+             [workflow_id, name, msg_id, status, error]
            ) do
-        %{num_rows: 1} -> {:settled, nil}
+        %{num_rows: 1} -> {:propagate, status, nil}
         %{num_rows: 0} -> :already_settled
       end
     end)
   end
 
   # Settling and its consequences (state write, dependent decrements, wakes,
-  # skips, cascades) are one transaction, under the workflow's row lock. The
-  # state guard makes it first-settle-wins: a late outcome after a cancel_all
-  # changes nothing.
-  defp settle(workflow_id, name, status, settle_fun) do
+  # skips, cascades, loops) are one transaction, under the workflow's row lock.
+  # The state and message guards make it first-settle-wins: a late outcome
+  # after a cancel_all, or from a run a loop superseded, changes nothing.
+  defp settle(workflow_id, name, settle_fun) do
     {:ok, _} =
       repo().transaction(fn ->
         workflow = lock_workflow(workflow_id)
 
         case settle_fun.(workflow) do
-          {:settled, routes} -> propagate(workflow_id, name, status, routes)
+          {:propagate, status, routes} -> propagate(workflow_id, name, status, routes)
+          :done -> :done
           :already_settled -> :already_settled
         end
       end)
@@ -1229,21 +1462,62 @@ defmodule PgQueue.Workflow do
   defp lock_workflow(workflow_id) do
     %{rows: rows} =
       query!(
-        "SELECT state, reducers FROM pgqueue.workflows WHERE id = $1 FOR NO KEY UPDATE",
+        "SELECT state, reducers, loops, recursion_limit FROM pgqueue.workflows " <>
+          "WHERE id = $1 FOR NO KEY UPDATE",
         [workflow_id]
       )
 
     case rows do
-      [[state, reducers]] -> %{state: state, reducers: reducers}
-      [] -> nil
+      [[state, reducers, loops, recursion_limit]] ->
+        %{state: state, reducers: reducers, loops: loops, recursion_limit: recursion_limit}
+
+      [] ->
+        nil
     end
   end
 
-  # Maps routing targets to the dependents they select. A target names a
-  # dependent, or a sub-workflow whose entry jobs depend on this job, tried
-  # relative to the routing job's own sub-workflow first (innermost out) so a
-  # nested worker routes with its local names.
-  defp resolve_routes(workflow_id, name, targets) do
+  # Maps routing targets to the jobs they select: `{:forward, dependents}`, or
+  # `{:back, jobs}` for a loop. A target names one of the routing job's
+  # dependents (or a sub-workflow whose entry jobs depend on it), or else the
+  # job itself or one of its ancestors. Names are tried relative to the routing
+  # job's own sub-workflow first (innermost out), so a nested worker routes with
+  # its local names.
+  defp resolve_targets(workflow_id, name, targets) do
+    namespaces = namespaces(name)
+    dependents = dependent_names(workflow_id, name)
+    forward = Enum.map(targets, &select_jobs(dependents, namespaces, &1))
+
+    if Enum.all?(forward, &(&1 != [])) do
+      {:forward, forward |> List.flatten() |> Enum.uniq()}
+    else
+      upstream = upstream_names(workflow_id, name)
+
+      kinds =
+        Enum.zip_with(targets, forward, fn
+          _target, [_ | _] ->
+            :forward
+
+          target, [] ->
+            case select_jobs(upstream, namespaces, target) do
+              [] ->
+                raise ArgumentError,
+                      "#{inspect(name)} routed to #{inspect(target)}, which is not one of its " <>
+                        "dependents, nor the job itself or an earlier job"
+
+              selected ->
+                {:back, selected}
+            end
+        end)
+
+      if :forward in kinds do
+        raise ArgumentError, "#{inspect(name)} cannot route forward and loop back at once"
+      end
+
+      {:back, kinds |> Enum.flat_map(fn {:back, selected} -> selected end) |> Enum.uniq()}
+    end
+  end
+
+  defp dependent_names(workflow_id, name) do
     %{rows: rows} =
       query!(
         "SELECT name FROM pgqueue.workflow_jobs " <>
@@ -1251,28 +1525,34 @@ defmodule PgQueue.Workflow do
         [workflow_id, name]
       )
 
-    dependents = Enum.map(rows, fn [dependent] -> dependent end)
-
-    targets
-    |> Enum.flat_map(fn target ->
-      case select_dependents(dependents, namespaces(name), target) do
-        [] ->
-          raise ArgumentError,
-                "#{inspect(name)} routed to #{inspect(target)}, which is not one of its " <>
-                  "dependents #{inspect(Enum.sort(dependents))}"
-
-        selected ->
-          selected
-      end
-    end)
-    |> Enum.uniq()
+    Enum.map(rows, fn [dependent] -> dependent end)
   end
 
-  defp select_dependents(dependents, namespaces, target) do
+  # The job itself and everything it transitively depends on.
+  defp upstream_names(workflow_id, name) do
+    %{rows: rows} =
+      query!(
+        """
+        WITH RECURSIVE upstream(name) AS (
+          SELECT $2::text
+          UNION
+          SELECT dep FROM pgqueue.workflow_jobs j
+          JOIN upstream u ON j.workflow_id = $1 AND j.name = u.name
+          CROSS JOIN LATERAL unnest(j.deps) AS dep
+        )
+        SELECT name FROM upstream
+        """,
+        [workflow_id, name]
+      )
+
+    Enum.map(rows, fn [upstream] -> upstream end)
+  end
+
+  defp select_jobs(candidates, namespaces, target) do
     Enum.find_value(namespaces, [], fn namespace ->
       full = namespace <> target
 
-      case Enum.filter(dependents, &(&1 == full or String.starts_with?(&1, full <> "/"))) do
+      case Enum.filter(candidates, &(&1 == full or String.starts_with?(&1, full <> "/"))) do
         [] -> nil
         selected -> selected
       end
@@ -1368,23 +1648,31 @@ defmodule PgQueue.Workflow do
   end
 
   defp cascade_cancel(workflow_id, dependent, upstream, upstream_status) do
-    error = %{"upstream" => upstream, "upstream_state" => upstream_status}
+    error = %{
+      "upstream" => upstream,
+      "upstream_state" => upstream_status,
+      "reason" => describe({:upstream_failed, upstream, upstream_status})
+    }
 
+    fail_pending(workflow_id, dependent, "cancelled", error)
+  end
+
+  # Settles a pending job as failed from the engine side (its message never
+  # ran, or is superseded): archives its message to match and passes the
+  # failure on.
+  defp fail_pending(workflow_id, name, status, error) do
     %{rows: rows} =
       query!(
-        "UPDATE pgqueue.workflow_jobs SET state = 'cancelled', error = $3::jsonb, " <>
+        "UPDATE pgqueue.workflow_jobs SET state = $3, error = $4::jsonb, " <>
           "settled_at = now() WHERE workflow_id = $1 AND name = $2 AND state = 'pending' " <>
           "RETURNING queue, msg_id",
-        [workflow_id, dependent, error]
+        [workflow_id, name, status, error]
       )
 
     case rows do
       [[queue, msg_id]] ->
-        Pgmq.archive(queue, msg_id, "cancelled", %{
-          reason: describe({:upstream_failed, upstream, upstream_status})
-        })
-
-        propagate(workflow_id, dependent, "cancelled", nil)
+        Pgmq.archive(queue, msg_id, status, %{reason: error["reason"]})
+        propagate(workflow_id, name, status, nil)
 
       _already_settled ->
         :ok
@@ -1437,7 +1725,8 @@ defmodule PgQueue.Workflow do
         job: stamp(node.job, workflow.id, node.name),
         deps: Map.fetch!(expanded, node.name),
         policies: policies(node.job.worker),
-        router: node.router
+        router: node.router,
+        sent_by: nil
       }
     end)
   end
@@ -1492,37 +1781,34 @@ defmodule PgQueue.Workflow do
 
   defp insert_workflow_row(workflow, unique_key) do
     query!(
-      "INSERT INTO pgqueue.workflows (id, unique_key, context, state, reducers) " <>
-        "VALUES ($1, $2, $3::jsonb, $4::jsonb, $5::jsonb)",
+      "INSERT INTO pgqueue.workflows (id, unique_key, context, state, reducers, " <>
+        "recursion_limit) VALUES ($1, $2, $3::jsonb, $4::jsonb, $5::jsonb, $6)",
       [
         workflow.id,
         unique_key,
         json_normalize(workflow.context),
         json_normalize(workflow.state),
-        workflow.reducers
+        workflow.reducers,
+        workflow.recursion_limit
       ]
     )
   end
 
   defp insert_entry(workflow_id, entry) do
     job = entry.job
+    payload = PgQueue.encode(job)
     delay = if entry.deps == [], do: job.schedule_in || 0, else: rescue_interval()
+    {:ok, msg_id} = send_message(workflow_id, entry.name, job.queue, payload, delay)
 
-    # A unique FIFO group per job: ordering comes from the graph, and on a
-    # `fifo: true` queue this keeps workflow jobs out of pgmq's shared default
-    # group (which would serialize them with each other).
-    {:ok, msg_id} =
-      Pgmq.send(job.queue, PgQueue.encode(job),
-        delay: delay,
-        group: "workflow:#{workflow_id}:#{entry.name}"
-      )
-
-    # A root is reached by definition; a dependent only once a dependency
-    # releases it (see "Routing").
+    # The payload is stored with the job — the message is only its wake-up
+    # signal — so the engine can re-run the job (a loop, a retry) whatever
+    # became of the message. A root is reached by definition; a dependent only
+    # once a dependency releases it (see "Routing").
     query!(
       "INSERT INTO pgqueue.workflow_jobs (workflow_id, name, queue, worker, deps, " <>
-        "remaining_deps, on_cancelled, on_discarded, schedule_in, msg_id, router, triggered) " <>
-        "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb, $12)",
+        "remaining_deps, on_cancelled, on_discarded, schedule_in, msg_id, router, triggered, " <>
+        "payload, sent_by) " <>
+        "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb, $12, $13::jsonb, $14)",
       [
         workflow_id,
         entry.name,
@@ -1535,7 +1821,9 @@ defmodule PgQueue.Workflow do
         job.schedule_in,
         msg_id,
         entry.router,
-        entry.deps == []
+        entry.deps == [],
+        payload,
+        entry.sent_by
       ]
     )
 
@@ -1547,8 +1835,8 @@ defmodule PgQueue.Workflow do
   # The SELECT list and the view fields, positionally — kept in one place so
   # they cannot drift.
   @row_fields ~w(name state queue worker deps remaining_deps on_cancelled
-                 on_discarded schedule_in msg_id error recorded routes inserted_at
-                 settled_at)a
+                 on_discarded schedule_in msg_id error recorded routes sent_by
+                 inserted_at settled_at)a
   @row_columns Enum.map_join(@row_fields, ", ", &Atom.to_string/1)
 
   defp fetch_row(workflow_id, name) do
