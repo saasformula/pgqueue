@@ -12,6 +12,7 @@ defmodule PgQueue.CompositionTest.Runner do
       with `max_attempts: 1` yields a `discarded` job.)
     * `"value"` — echoed into the recorded output so dependents can read it.
     * `"update"` — returned as the `:update` directive (a shared-state write).
+    * `"goto"` — returned as the `:goto` directive (the dependents to release).
     * `"read_state"` — when true, the shared state the job saw is recorded
       under `"state"`.
 
@@ -55,7 +56,7 @@ defmodule PgQueue.CompositionTest.Runner do
   defp maybe_put_state(value, _job, _no), do: value
 
   defp directives(args) do
-    for {key, directive} <- [{"update", :update}], Map.has_key?(args, key) do
+    for {key, directive} <- [{"update", :update}, {"goto", :goto}], Map.has_key?(args, key) do
       {directive, args[key]}
     end
   end

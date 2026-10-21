@@ -144,7 +144,32 @@ defmodule PgQueue.Migration do
     [
       # Shared workflow state and its per-key reducers (PgQueue.Workflow.Reducer).
       "ALTER TABLE pgqueue.workflows ADD COLUMN IF NOT EXISTS state jsonb NOT NULL DEFAULT '{}'::jsonb",
-      "ALTER TABLE pgqueue.workflows ADD COLUMN IF NOT EXISTS reducers jsonb NOT NULL DEFAULT '{}'::jsonb"
+      "ALTER TABLE pgqueue.workflows ADD COLUMN IF NOT EXISTS reducers jsonb NOT NULL DEFAULT '{}'::jsonb",
+      # Routing: the router a job was added with, the dependents it chose when
+      # it completed (NULL: all), and whether any path has reached a pending
+      # job yet — true for rows from before routing, which every completed
+      # dependency reached.
+      "ALTER TABLE pgqueue.workflow_jobs ADD COLUMN IF NOT EXISTS router jsonb",
+      "ALTER TABLE pgqueue.workflow_jobs ADD COLUMN IF NOT EXISTS routes text[]",
+      "ALTER TABLE pgqueue.workflow_jobs ADD COLUMN IF NOT EXISTS triggered boolean NOT NULL DEFAULT true",
+      # The `skipped` terminal state (a job no path reached). Swapped only once,
+      # so re-running the installer does not re-validate the table each time.
+      """
+      DO $$
+      BEGIN
+        IF NOT EXISTS (
+          SELECT 1 FROM pg_constraint
+          WHERE conrelid = 'pgqueue.workflow_jobs'::regclass
+            AND conname = 'workflow_jobs_state'
+            AND pg_get_constraintdef(oid) LIKE '%skipped%'
+        ) THEN
+          ALTER TABLE pgqueue.workflow_jobs DROP CONSTRAINT IF EXISTS workflow_jobs_state;
+          ALTER TABLE pgqueue.workflow_jobs ADD CONSTRAINT workflow_jobs_state
+            CHECK (state IN ('pending', 'completed', 'skipped', 'cancelled', 'discarded'));
+        END IF;
+      END
+      $$
+      """
     ]
   end
 

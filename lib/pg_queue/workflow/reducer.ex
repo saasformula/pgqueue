@@ -26,6 +26,7 @@ defmodule PgQueue.Workflow.Reducer do
   the shape they are stored and read back in.
   """
 
+  alias PgQueue.Workflow.Callback
   alias PgQueue.Workflow.Overwrite
 
   @builtins ~w(replace append merge sum)a
@@ -47,26 +48,8 @@ defmodule PgQueue.Workflow.Reducer do
 
   defp persist_spec(_key, spec) when spec in @builtins, do: Atom.to_string(spec)
 
-  defp persist_spec(key, {module, function}) when is_atom(module) and is_atom(function) do
-    unless Code.ensure_loaded?(module) and function_exported?(module, function, 2) do
-      raise ArgumentError,
-            "reducer for #{inspect(key)}: #{inspect(module)}.#{function}/2 is not an exported function"
-    end
-
-    %{"module" => Atom.to_string(module), "function" => Atom.to_string(function)}
-  end
-
-  defp persist_spec(key, fun) when is_function(fun, 2) do
-    case Function.info(fun, :type) do
-      {:type, :external} ->
-        info = Function.info(fun)
-        persist_spec(key, {info[:module], info[:name]})
-
-      {:type, :local} ->
-        raise ArgumentError,
-              "reducer for #{inspect(key)} is an anonymous function, which cannot be " <>
-                "persisted with the workflow — use a named one (&Module.fun/2)"
-    end
+  defp persist_spec(key, spec) when is_function(spec) or is_tuple(spec) do
+    Callback.persist(spec, 2, "reducer for #{inspect(key)}")
   end
 
   defp persist_spec(key, spec) do
@@ -127,11 +110,8 @@ defmodule PgQueue.Workflow.Reducer do
     (current || 0) + update
   end
 
-  defp reduce(%{"module" => module, "function" => function}, _key, current, update) do
-    Kernel.apply(String.to_existing_atom(module), String.to_existing_atom(function), [
-      current,
-      update
-    ])
+  defp reduce(%{"module" => _, "function" => _} = custom, _key, current, update) do
+    Callback.call(custom, [current, update])
   end
 
   defp reduce(reducer, key, _current, update) do

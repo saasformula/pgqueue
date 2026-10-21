@@ -94,6 +94,42 @@ defmodule PgQueue.Workflow do
   `:replace` is last-writer-wins. State is stored as jsonb, so it is
   JSON-normalized (string keys) like `context/1`.
 
+  ## Routing (conditional edges)
+
+  By default a completed job releases all of its dependents. A job can instead
+  choose which of them proceed — LangGraph's conditional edges — by returning
+  a `:goto` directive:
+
+      def process(%PgQueue.Job{} = job) do
+        verdict = classify(job)
+        {:ok, verdict, goto: if(verdict == "spam", do: :quarantine, else: :reply)}
+      end
+
+  or with a router declared on the graph, which keeps the decision out of the
+  worker:
+
+      Workflow.new()
+      |> Workflow.add(:classify, Classify.new(%{}), route: &MyRoutes.after_classify/2)
+      |> Workflow.add(:quarantine, Quarantine.new(%{}), deps: [:classify])
+      |> Workflow.add(:reply, Reply.new(%{}), deps: [:classify])
+      |> Workflow.add(:audit, Audit.new(%{}), deps: [:quarantine, :reply])
+
+  A router is called as `router(value, state)` — the job's recorded value and
+  the shared state after its own update — and, like `:goto`, names a
+  dependent, a list of them, or `[]` for none. A sub-workflow's name selects
+  its entry jobs, and names resolve relative to the routing job's own
+  sub-workflow first, so a nested worker routes with its local names. An
+  explicit `:goto` overrides the router. Naming anything that is not one of the
+  job's dependents fails the attempt like a crash.
+
+  A dependent that is not chosen settles `skipped` without running, and the
+  skip flows on: a job runs once all of its dependencies have settled **and at
+  least one path reached it** — a dependency that completed and chose it (or
+  did not route at all), or a failure its `:on_cancelled`/`:on_discarded`
+  policy ignores. A job no path reached is skipped in turn. In the graph above,
+  `audit` runs after whichever branch was taken. Skipped jobs count as
+  successful when the workflow rolls up its status.
+
   ## Operating on a running workflow
 
       Workflow.status(workflow_id)
@@ -128,6 +164,9 @@ defmodule PgQueue.Workflow do
       `cancelled` right there (the cascade), unless the dependent's
       `:on_cancelled`/`:on_discarded` policy is `:ignore` — in which case the
       failure counts as satisfied;
+    * a job whose dependencies all settled without any path reaching it (see
+      "Routing") is settled `skipped` in the same transaction, its suspended
+      message archived, and the skip flows on to its own dependents;
     * polling remains only as self-healing: if a suspended job is ever claimed
       anyway (rescue visibility elapsed, `drain_queue` in tests), its gate
       re-checks the tables and re-suspends — or short-circuits: a re-delivered
@@ -170,6 +209,7 @@ defmodule PgQueue.Workflow do
   alias PgQueue.Job
   alias PgQueue.Pgmq
   alias PgQueue.Snooze
+  alias PgQueue.Workflow.Callback
   alias PgQueue.Workflow.Overwrite
   alias PgQueue.Workflow.Reducer
 
@@ -177,6 +217,10 @@ defmodule PgQueue.Workflow do
   @default_rescue_interval 300
 
   @failed_states ~w(cancelled discarded)
+
+  # Settled without completing: a re-delivered message for one of these only
+  # needs settling, never running.
+  @inert_states ["skipped" | @failed_states]
 
   @typedoc "A dependency reference — the `name` given to another `add/4` call."
   @type dep :: atom() | String.t()
@@ -190,8 +234,9 @@ defmodule PgQueue.Workflow do
   @typedoc """
   A member job as the engine sees it: `:state` is `"pending"` while the job has
   not settled (suspended, runnable, executing and awaiting-retry are
-  indistinguishable), or the terminal `"completed"` / `"cancelled"` /
-  `"discarded"`. `:recorded` holds the decoded recorded value (or `nil`).
+  indistinguishable), or the terminal `"completed"` / `"skipped"` /
+  `"cancelled"` / `"discarded"`. `:recorded` holds the decoded recorded value
+  (or `nil`); `:routes` the dependents a completed job chose (`nil`: all).
   """
   @type job_view :: %{
           name: String.t(),
@@ -203,6 +248,7 @@ defmodule PgQueue.Workflow do
           msg_id: integer() | nil,
           error: map() | nil,
           recorded: term(),
+          routes: [String.t()] | nil,
           inserted_at: DateTime.t(),
           settled_at: DateTime.t() | nil
         }
@@ -217,15 +263,22 @@ defmodule PgQueue.Workflow do
           reducers: %{optional(String.t()) => term()}
         }
 
-  @typep node_entry :: %{name: String.t(), job: Job.t(), deps: [String.t()]}
+  @typep node_entry :: %{
+           name: String.t(),
+           job: Job.t(),
+           deps: [String.t()],
+           router: map() | nil
+         }
 
   @typedoc """
   What a job asks of the workflow as it completes, returned as
   `{:ok, value, directives}`:
 
     * `:update` — a map of state writes, folded in with each key's reducer.
+    * `:goto` — the dependent(s) that proceed; the others are skipped (see
+      "Routing"). `[]` releases none.
   """
-  @type directives :: [update: map()]
+  @type directives :: [update: map(), goto: dep() | [dep()]]
 
   @typedoc "What `c:process/1` returns: a `t:PgQueue.Worker.result/0`, or a value with directives."
   @type result :: PgQueue.Worker.result() | {:ok, term(), directives()}
@@ -302,6 +355,12 @@ defmodule PgQueue.Workflow do
   `deps: [names]` (or `deps: name`) to make it wait for other jobs. A name may
   reference a node added with `add/4` or a sub-workflow group added with
   `add_workflow/4`.
+
+  ## Options
+
+    * `:deps` — the jobs (or sub-workflow groups) this one waits for.
+    * `:route` — a router choosing which dependents proceed once this job
+      completes, as `&Mod.fun/2` or `{Mod, :fun}` (see "Routing").
   """
   @spec add(t(), dep(), Job.t(), keyword()) :: t()
   def add(%__MODULE__{} = workflow, name, %Job{} = job, opts \\ []) do
@@ -311,10 +370,18 @@ defmodule PgQueue.Workflow do
       raise ArgumentError, "workflow already has a job named #{inspect(name)}"
     end
 
-    node = %{name: name, job: job, deps: normalize_deps(opts[:deps])}
+    node = %{
+      name: name,
+      job: job,
+      deps: normalize_deps(opts[:deps]),
+      router: persist_router(opts[:route], name)
+    }
 
     %{workflow | nodes: [node | workflow.nodes], names: MapSet.put(workflow.names, name)}
   end
+
+  defp persist_router(nil, _name), do: nil
+  defp persist_router(route, name), do: Callback.persist(route, 2, "router of #{inspect(name)}")
 
   @doc """
   Nest a whole sub-workflow under `name`.
@@ -663,18 +730,20 @@ defmodule PgQueue.Workflow do
   end
 
   defp retry_one(workflow_id, view, by_name, retried_names) do
-    remaining =
-      Enum.count(view.deps, fn dep ->
-        not dep_satisfied?(Map.get(by_name, dep), view, retried_names)
-      end)
+    resolutions = Enum.map(view.deps, &dep_resolution(Map.get(by_name, &1), view, retried_names))
+    remaining = Enum.count(resolutions, &(&1 == :pending))
+
+    # The job was reached once already; once its retried dependencies settle,
+    # whether it runs again depends on them (and any that released it).
+    triggered = remaining == 0 or :release in resolutions
 
     with {:ok, payload} <- archived_payload(view),
          {:ok, new_msg_id} <- Pgmq.requeue_archived(view.queue, view.msg_id, payload) do
       query!(
         "UPDATE pgqueue.workflow_jobs SET state = 'pending', msg_id = $3, error = NULL, " <>
-          "recorded = NULL, settled_at = NULL, remaining_deps = $4 " <>
-          "WHERE workflow_id = $1 AND name = $2",
-        [workflow_id, view.name, new_msg_id, remaining]
+          "recorded = NULL, routes = NULL, settled_at = NULL, remaining_deps = $4, " <>
+          "triggered = $5 WHERE workflow_id = $1 AND name = $2",
+        [workflow_id, view.name, new_msg_id, remaining, triggered]
       )
 
       if remaining > 0 do
@@ -689,20 +758,36 @@ defmodule PgQueue.Workflow do
     end
   end
 
-  # A dependency counts as satisfied for a retried job exactly as the live
-  # cascade would treat it — completed, or failed-but-ignored by policy. A dep
-  # that is itself being retried is pending again.
-  defp dep_satisfied?(nil, _view, _retried), do: false
+  # Where a dependency stands for a retried job, exactly as the live engine
+  # would see it: :pending (not settled — or being retried itself), :release
+  # (completed and chose this job, or failed in a way its policy ignores), or
+  # :pass (settled without choosing it).
+  defp dep_resolution(nil, _view, _retried), do: :pending
 
-  defp dep_satisfied?(dep_view, view, retried_names) do
+  defp dep_resolution(dep_view, view, retried_names) do
     cond do
-      MapSet.member?(retried_names, dep_view.name) -> false
-      dep_view.state == "completed" -> true
-      dep_view.state == "cancelled" -> view.on_cancelled == "ignore"
-      dep_view.state == "discarded" -> view.on_discarded == "ignore"
-      true -> false
+      MapSet.member?(retried_names, dep_view.name) ->
+        :pending
+
+      dep_view.state == "completed" ->
+        if routed_to?(dep_view, view.name), do: :release, else: :pass
+
+      dep_view.state == "skipped" ->
+        :pass
+
+      dep_view.state == "cancelled" and view.on_cancelled == "ignore" ->
+        :release
+
+      dep_view.state == "discarded" and view.on_discarded == "ignore" ->
+        :release
+
+      true ->
+        :pending
     end
   end
+
+  defp routed_to?(%{routes: nil}, _name), do: true
+  defp routed_to?(%{routes: routes}, name), do: name in routes
 
   # The archived pgmq message is the only place the job's args live; rebuild
   # the payload from it, bumping max_attempts past the spent attempts the way
@@ -737,10 +822,10 @@ defmodule PgQueue.Workflow do
 
   Node states are `:pending` (not settled — suspended, runnable, executing and
   awaiting-retry are indistinguishable) or the terminal `:completed` /
-  `:cancelled` / `:discarded`. The rolled-up `:state` is:
+  `:skipped` / `:cancelled` / `:discarded`. The rolled-up `:state` is:
 
     * `:running` — at least one job may still execute.
-    * `:completed` — every job completed.
+    * `:completed` — every job completed or was skipped (not routed to).
     * `:failed` — every job settled and at least one was `discarded`.
     * `:cancelled` — every job settled, none discarded, some `cancelled`.
   """
@@ -816,7 +901,7 @@ defmodule PgQueue.Workflow do
 
     cond do
       Enum.any?(states, &(&1 == "pending")) -> :running
-      Enum.all?(states, &(&1 == "completed")) -> :completed
+      Enum.all?(states, &(&1 in ["completed", "skipped"])) -> :completed
       "discarded" in states -> :failed
       true -> :cancelled
     end
@@ -824,6 +909,7 @@ defmodule PgQueue.Workflow do
 
   defp state_atom(%{state: "pending"}), do: :pending
   defp state_atom(%{state: "completed"}), do: :completed
+  defp state_atom(%{state: "skipped"}), do: :skipped
   defp state_atom(%{state: "cancelled"}), do: :cancelled
   defp state_atom(%{state: "discarded"}), do: :discarded
 
@@ -858,7 +944,7 @@ defmodule PgQueue.Workflow do
       %{state: "completed"} ->
         :ok
 
-      %{state: state} when state in @failed_states ->
+      %{state: state} when state in @inert_states ->
         {:cancel, {:workflow_state, state}}
 
       %{remaining_deps: 0} ->
@@ -918,6 +1004,7 @@ defmodule PgQueue.Workflow do
   defp split_directives(outcome), do: {outcome, []}
 
   defp validate_directive({:update, update}), do: {:update, Reducer.normalize_update(update)}
+  defp validate_directive({:goto, targets}), do: {:goto, normalize_targets(targets)}
 
   defp validate_directive(other) do
     raise ArgumentError, "unknown workflow directive: #{inspect(other)}"
@@ -974,46 +1061,82 @@ defmodule PgQueue.Workflow do
 
   defp settle_completed(workflow_id, name, value, directives) do
     recorded = if is_nil(value), do: nil, else: encode(value)
-    update = Keyword.get(directives, :update)
 
     settle(workflow_id, name, "completed", fn workflow ->
-      result =
+      %{rows: rows} =
         query!(
           "UPDATE pgqueue.workflow_jobs SET state = 'completed', recorded = $3, " <>
-            "settled_at = now() WHERE workflow_id = $1 AND name = $2 AND state = 'pending'",
+            "settled_at = now() WHERE workflow_id = $1 AND name = $2 AND state = 'pending' " <>
+            "RETURNING router",
           [workflow_id, name, recorded]
         )
 
-      # Only the settle that wins writes state: a late duplicate of an
-      # already-settled job must not apply its update twice.
-      if result.num_rows == 1 and update, do: write_state(workflow_id, workflow, update)
+      case rows do
+        # Only the settle that wins acts on the directives: a late duplicate of
+        # an already-settled job must not write or route twice.
+        [[router]] ->
+          {:settled, apply_directives(workflow_id, name, workflow, value, router, directives)}
 
-      result
+        [] ->
+          :already_settled
+      end
     end)
+  end
+
+  # The winning completion's directives: the state update first, so a router
+  # sees the state this job left behind, then the routing decision. Returns the
+  # dependents the job chose (nil: all of them).
+  defp apply_directives(workflow_id, name, workflow, value, router, directives) do
+    state =
+      case Keyword.get(directives, :update) do
+        nil -> workflow.state
+        update -> write_state(workflow_id, workflow, update)
+      end
+
+    targets =
+      cond do
+        Keyword.has_key?(directives, :goto) -> Keyword.fetch!(directives, :goto)
+        router -> router |> Callback.call([value, state]) |> normalize_targets()
+        true -> nil
+      end
+
+    if targets do
+      routes = resolve_routes(workflow_id, name, targets)
+
+      query!(
+        "UPDATE pgqueue.workflow_jobs SET routes = $3 WHERE workflow_id = $1 AND name = $2",
+        [workflow_id, name, routes]
+      )
+
+      routes
+    end
   end
 
   defp settle_failed(workflow_id, name, status, error) do
     settle(workflow_id, name, status, fn _workflow ->
-      query!(
-        "UPDATE pgqueue.workflow_jobs SET state = $3, error = $4::jsonb, " <>
-          "settled_at = now() WHERE workflow_id = $1 AND name = $2 AND state = 'pending'",
-        [workflow_id, name, status, error]
-      )
+      case query!(
+             "UPDATE pgqueue.workflow_jobs SET state = $3, error = $4::jsonb, " <>
+               "settled_at = now() WHERE workflow_id = $1 AND name = $2 AND state = 'pending'",
+             [workflow_id, name, status, error]
+           ) do
+        %{num_rows: 1} -> {:settled, nil}
+        %{num_rows: 0} -> :already_settled
+      end
     end)
   end
 
   # Settling and its consequences (state write, dependent decrements, wakes,
-  # cascades) are one transaction, under the workflow's row lock. The state
-  # guard makes it first-settle-wins: a late outcome after a cancel_all changes
-  # nothing.
-  defp settle(workflow_id, name, status, update_fun) do
+  # skips, cascades) are one transaction, under the workflow's row lock. The
+  # state guard makes it first-settle-wins: a late outcome after a cancel_all
+  # changes nothing.
+  defp settle(workflow_id, name, status, settle_fun) do
     {:ok, _} =
       repo().transaction(fn ->
         workflow = lock_workflow(workflow_id)
 
-        case update_fun.(workflow) do
-          %{num_rows: 1} -> propagate(workflow_id, name, status)
-          %{num_rows: 0} -> :already_settled
+        case settle_fun.(workflow) do
+          {:settled, routes} -> propagate(workflow_id, name, status, routes)
+          :already_settled -> :already_settled
         end
       end)
 
@@ -1039,10 +1162,60 @@ defmodule PgQueue.Workflow do
     end
   end
 
-  # Tell every pending dependent that `name` settled with `status`: satisfied
-  # dependencies decrement `remaining_deps` (waking at zero); a failure the
+  # Maps routing targets to the dependents they select. A target names a
+  # dependent, or a sub-workflow whose entry jobs depend on this job, tried
+  # relative to the routing job's own sub-workflow first (innermost out) so a
+  # nested worker routes with its local names.
+  defp resolve_routes(workflow_id, name, targets) do
+    %{rows: rows} =
+      query!(
+        "SELECT name FROM pgqueue.workflow_jobs " <>
+          "WHERE workflow_id = $1 AND deps @> ARRAY[$2]::text[]",
+        [workflow_id, name]
+      )
+
+    dependents = Enum.map(rows, fn [dependent] -> dependent end)
+
+    targets
+    |> Enum.flat_map(fn target ->
+      case select_dependents(dependents, namespaces(name), target) do
+        [] ->
+          raise ArgumentError,
+                "#{inspect(name)} routed to #{inspect(target)}, which is not one of its " <>
+                  "dependents #{inspect(Enum.sort(dependents))}"
+
+        selected ->
+          selected
+      end
+    end)
+    |> Enum.uniq()
+  end
+
+  defp select_dependents(dependents, namespaces, target) do
+    Enum.find_value(namespaces, [], fn namespace ->
+      full = namespace <> target
+
+      case Enum.filter(dependents, &(&1 == full or String.starts_with?(&1, full <> "/"))) do
+        [] -> nil
+        selected -> selected
+      end
+    end)
+  end
+
+  # "a/b/c" => ["a/b/", "a/", ""]: the job's enclosing sub-workflows, innermost
+  # first, then the top level.
+  defp namespaces(name) do
+    parts = String.split(name, "/")
+
+    for(count <- (length(parts) - 1)..1//-1, do: Enum.join(Enum.take(parts, count), "/") <> "/") ++
+      [""]
+  end
+
+  # Tell every pending dependent that `name` settled with `status`: a
+  # completion releases the dependents it routed to (`routes`, nil: all) and
+  # passes over the rest, a skip passes over every dependent, and a failure the
   # dependent's policy does not ignore settles it cancelled and recurses.
-  defp propagate(workflow_id, name, status) do
+  defp propagate(workflow_id, name, status, routes) do
     %{rows: rows} =
       query!(
         "SELECT name, on_cancelled, on_discarded FROM pgqueue.workflow_jobs " <>
@@ -1051,30 +1224,40 @@ defmodule PgQueue.Workflow do
       )
 
     Enum.each(rows, fn [dependent, on_cancelled, on_discarded] ->
-      if satisfies?(status, on_cancelled, on_discarded) do
-        satisfy_dependency(workflow_id, dependent)
-      else
-        cascade_cancel(workflow_id, dependent, name, status)
+      case edge(status, routes, dependent, on_cancelled, on_discarded) do
+        :cascade -> cascade_cancel(workflow_id, dependent, name, status)
+        release? -> satisfy_dependency(workflow_id, dependent, release?)
       end
     end)
   end
 
-  defp satisfies?("completed", _on_cancelled, _on_discarded), do: true
-  defp satisfies?("cancelled", on_cancelled, _on_discarded), do: on_cancelled == "ignore"
-  defp satisfies?("discarded", _on_cancelled, on_discarded), do: on_discarded == "ignore"
+  # What a settled dependency means for one dependent: it releases it (true),
+  # resolves without releasing it (false), or cascades its failure into it.
+  defp edge("completed", nil, _dependent, _on_cancelled, _on_discarded), do: true
+  defp edge("completed", routes, dependent, _on_cancelled, _on_discarded), do: dependent in routes
+  defp edge("skipped", _routes, _dependent, _on_cancelled, _on_discarded), do: false
+  defp edge("cancelled", _routes, _dependent, "ignore", _on_discarded), do: true
+  defp edge("discarded", _routes, _dependent, _on_cancelled, "ignore"), do: true
+  defp edge(_failed, _routes, _dependent, _on_cancelled, _on_discarded), do: :cascade
 
-  defp satisfy_dependency(workflow_id, dependent) do
+  # One dependency of `dependent` resolved. Once none remain it wakes — if any
+  # path reached it — or is skipped.
+  defp satisfy_dependency(workflow_id, dependent, release?) do
     %{rows: rows} =
       query!(
-        "UPDATE pgqueue.workflow_jobs SET remaining_deps = remaining_deps - 1 " <>
+        "UPDATE pgqueue.workflow_jobs SET remaining_deps = remaining_deps - 1, " <>
+          "triggered = triggered OR $3 " <>
           "WHERE workflow_id = $1 AND name = $2 AND state = 'pending' " <>
-          "RETURNING remaining_deps, queue, msg_id, schedule_in, inserted_at",
-        [workflow_id, dependent]
+          "RETURNING remaining_deps, triggered, queue, msg_id, schedule_in, inserted_at",
+        [workflow_id, dependent, release?]
       )
 
     case rows do
-      [[0, queue, msg_id, schedule_in, inserted_at]] ->
+      [[0, true, queue, msg_id, schedule_in, inserted_at]] ->
         wake(queue, msg_id, schedule_in, inserted_at)
+
+      [[0, false, queue, msg_id, _schedule_in, _inserted_at]] ->
+        skip(workflow_id, dependent, queue, msg_id)
 
       _still_waiting_or_settled ->
         :ok
@@ -1094,6 +1277,19 @@ defmodule PgQueue.Workflow do
     :ok
   end
 
+  # Every dependency settled and no path reached this job: settle it skipped,
+  # archive its suspended message, and pass the skip on.
+  defp skip(workflow_id, name, queue, msg_id) do
+    query!(
+      "UPDATE pgqueue.workflow_jobs SET state = 'skipped', settled_at = now() " <>
+        "WHERE workflow_id = $1 AND name = $2 AND state = 'pending'",
+      [workflow_id, name]
+    )
+
+    Pgmq.archive(queue, msg_id, "cancelled", %{reason: "skipped: no dependency routed to it"})
+    propagate(workflow_id, name, "skipped", nil)
+  end
+
   defp cascade_cancel(workflow_id, dependent, upstream, upstream_status) do
     error = %{"upstream" => upstream, "upstream_state" => upstream_status}
 
@@ -1111,7 +1307,7 @@ defmodule PgQueue.Workflow do
           reason: describe({:upstream_failed, upstream, upstream_status})
         })
 
-        propagate(workflow_id, dependent, "cancelled")
+        propagate(workflow_id, dependent, "cancelled", nil)
 
       _already_settled ->
         :ok
@@ -1169,7 +1365,13 @@ defmodule PgQueue.Workflow do
           meta: job.meta |> json_normalize() |> Map.merge(meta)
       }
 
-      %{name: node.name, job: stamped, deps: deps, policies: policies(job.worker)}
+      %{
+        name: node.name,
+        job: stamped,
+        deps: deps,
+        policies: policies(job.worker),
+        router: node.router
+      }
     end)
   end
 
@@ -1241,10 +1443,12 @@ defmodule PgQueue.Workflow do
         group: "workflow:#{workflow_id}:#{entry.name}"
       )
 
+    # A root is reached by definition; a dependent only once a dependency
+    # releases it (see "Routing").
     query!(
       "INSERT INTO pgqueue.workflow_jobs (workflow_id, name, queue, worker, deps, " <>
-        "remaining_deps, on_cancelled, on_discarded, schedule_in, msg_id) " <>
-        "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+        "remaining_deps, on_cancelled, on_discarded, schedule_in, msg_id, router, triggered) " <>
+        "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb, $12)",
       [
         workflow_id,
         entry.name,
@@ -1255,7 +1459,9 @@ defmodule PgQueue.Workflow do
         entry.policies.on_cancelled,
         entry.policies.on_discarded,
         job.schedule_in,
-        msg_id
+        msg_id,
+        entry.router,
+        entry.deps == []
       ]
     )
 
@@ -1267,7 +1473,8 @@ defmodule PgQueue.Workflow do
   # The SELECT list and the view fields, positionally — kept in one place so
   # they cannot drift.
   @row_fields ~w(name state queue worker deps remaining_deps on_cancelled
-                 on_discarded schedule_in msg_id error recorded inserted_at settled_at)a
+                 on_discarded schedule_in msg_id error recorded routes inserted_at
+                 settled_at)a
   @row_columns Enum.map_join(@row_fields, ", ", &Atom.to_string/1)
 
   defp fetch_row(workflow_id, name) do
@@ -1425,6 +1632,19 @@ defmodule PgQueue.Workflow do
   defp normalize_deps(nil), do: []
   defp normalize_deps(deps) when is_list(deps), do: Enum.map(deps, &to_name/1)
   defp normalize_deps(dep), do: [to_name(dep)]
+
+  # A routing decision (`:goto` or a router's return): a name, a list of
+  # names, or nil/[] for none.
+  defp normalize_targets(nil), do: []
+  defp normalize_targets(targets) when is_list(targets), do: Enum.map(targets, &target_name/1)
+  defp normalize_targets(target), do: [target_name(target)]
+
+  defp target_name(target) when is_binary(target), do: target
+  defp target_name(target) when is_atom(target) and not is_boolean(target), do: to_name(target)
+
+  defp target_name(target) do
+    raise ArgumentError, "invalid routing target: #{inspect(target)}"
+  end
 
   defp to_name(name) when is_atom(name), do: Atom.to_string(name)
   defp to_name(name) when is_binary(name), do: name

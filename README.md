@@ -26,7 +26,8 @@ Oban instance with `PgQueue`.
   claim time — neither can crash a producer.
 - **Workflows** — dependency-DAG jobs (fan-out / fan-in, multi-queue,
   recorded outputs, cascade policies) via `PgQueue.Workflow`, with a
-  LangGraph-style shared state document and per-key reducers.
+  LangGraph-style shared state document, per-key reducers and conditional
+  routing.
 - **Chains** — strict per-partition FIFO ordering via `PgQueue.Chain`.
 - Opt-in **LISTEN/NOTIFY** wakes so jobs and workflow steps start in
   milliseconds instead of on the next poll tick; polling remains the
@@ -120,6 +121,11 @@ end
     `{:ok, value, update: %{...}}` — applied atomically with its completion,
     so a failed attempt writes nothing — and reads with `get_state/1`;
     `update_state/2` writes from outside, `overwrite/1` bypasses a reducer.
+  - **Routing** (LangGraph's conditional edges): a job picks which dependents
+    proceed with `{:ok, value, goto: :name}`, or a router declared on the
+    graph (`add(..., route: &Mod.fun/2)`) decides from its value and the
+    state. Dependents no path reaches settle `skipped`; joins run if any path
+    reached them.
 - **`PgQueue.Chain`** — strict per-partition FIFO
   (`chain: [by: [args: :key]]`, with `:hold` policies). Jobs are stamped with
   pgmq's `x-pgmq-group` header per partition; on a `fifo: true` queue the
