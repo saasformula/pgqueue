@@ -257,6 +257,19 @@ defmodule PgQueue.Workflow do
       (`notify: true`), which also makes `stream/2` and `await/2` wake on
       events instead of polling.
 
+  ## Caching
+
+  A worker can cache its results — LangGraph's `CachePolicy` —
+  with `use PgQueue.Workflow, cache: [ttl: seconds]` (or `cache: true`, never
+  expiring); `add(..., cache: false | true | [ttl: n])` overrides it per job.
+  Before running, the job's input is hashed — its args and the workflow's
+  shared state, or whatever its `c:cache_key/1` returns — and a live entry for
+  that worker and key completes the job without running `process/1`,
+  replaying the cached value, state writes and routing; the step is
+  checkpointed with source `:cache`. Entries are shared by every workflow and
+  pruned once expired; `clear_cache/1` drops them. Failures, results that send
+  jobs, and runs that consumed `resume/3` answers are never cached.
+
   ## Operating on a running workflow
 
       Workflow.status(workflow_id)
@@ -354,7 +367,7 @@ defmodule PgQueue.Workflow do
 
   # What can produce a checkpoint (history/2's `:source`).
   @checkpoint_sources Map.new(
-                        ~w(input job update interrupt resume cancel retry replay)a,
+                        ~w(input job cache update interrupt resume cancel retry replay)a,
                         &{Atom.to_string(&1), &1}
                       )
 
@@ -417,6 +430,7 @@ defmodule PgQueue.Workflow do
            job: Job.t(),
            deps: [String.t()],
            router: map() | nil,
+           cache: :inherit | {:set, map() | nil},
            breakpoints: [String.t()]
          }
 
@@ -455,11 +469,20 @@ defmodule PgQueue.Workflow do
   """
   @callback process(job :: Job.t()) :: result()
 
+  @doc """
+  The input a cached job's result depends on (see "Caching"): two runs with
+  equal keys share one cached result. Optional — the default is the job's
+  args together with the workflow's shared state.
+  """
+  @callback cache_key(job :: Job.t()) :: term()
+
+  @optional_callbacks cache_key: 1
+
   # --- Worker macro -------------------------------------------------------
 
   @doc false
   defmacro __using__(opts) do
-    {flow_opts, worker_opts} = Keyword.split(opts, [:wait, :on_cancelled, :on_discarded])
+    {flow_opts, worker_opts} = Keyword.split(opts, [:wait, :on_cancelled, :on_discarded, :cache])
 
     quote location: :keep do
       use PgQueue.Worker, unquote(worker_opts)
@@ -525,6 +548,8 @@ defmodule PgQueue.Workflow do
       (a static breakpoint, see "Human-in-the-loop").
     * `:interrupt_after` — pause once the job completes, before its
       dependents are released, until `resume/3`.
+    * `:cache` — this job's cache policy, overriding its worker's: `false`,
+      `true` or `[ttl: seconds]` (see "Caching").
   """
   @spec add(t(), dep(), Job.t(), keyword()) :: t()
   def add(%__MODULE__{} = workflow, name, %Job{} = job, opts \\ []) do
@@ -539,6 +564,8 @@ defmodule PgQueue.Workflow do
       job: job,
       deps: normalize_deps(opts[:deps]),
       router: persist_router(opts[:route], name),
+      cache:
+        if(Keyword.has_key?(opts, :cache), do: {:set, cache_policy(opts[:cache])}, else: :inherit),
       breakpoints:
         for(
           {opt, point} <- [interrupt_before: "before", interrupt_after: "after"],
@@ -1765,7 +1792,7 @@ defmodule PgQueue.Workflow do
           pause(workflow_id, name, job.id, %{"breakpoint" => "before"})
           {:snooze, rescue_interval()}
         else
-          run(module, job, workflow_id, name, row.resumes)
+          run(module, job, workflow_id, name, row)
         end
 
       row ->
@@ -1773,15 +1800,23 @@ defmodule PgQueue.Workflow do
     end
   end
 
-  defp run(module, job, workflow_id, name, resumes) do
-    # interrupt/1 answers from `resumes`, in call order.
-    Process.put(@interrupt_key, {resumes, 0})
+  defp run(module, job, workflow_id, name, row) do
+    # interrupt/1 answers from the job's resumes, in call order.
+    Process.put(@interrupt_key, {row.resumes, 0})
 
-    # Directives are validated inside the crash handling, so a malformed one
-    # fails the attempt like any other bug in `process/1`.
-    {outcome, directives} =
+    # Directives — and the cache key, user code too — are computed inside the
+    # crash handling, so a malformed one fails the attempt like any other bug
+    # in `process/1`.
+    {outcome, directives, cache} =
       try do
-        job |> module.process() |> split_directives()
+        case cached(module, job, row) do
+          {:hit, value, directives} ->
+            {{:ok, value}, directives, :hit}
+
+          put_or_nil ->
+            {outcome, directives} = job |> module.process() |> split_directives()
+            {outcome, directives, put_or_nil}
+        end
       rescue
         error ->
           settle_crash_if_final(job, workflow_id, name, error)
@@ -1789,7 +1824,7 @@ defmodule PgQueue.Workflow do
       catch
         # interrupt/1 asked something no resume has answered yet: pause.
         :throw, {@interrupt_tag, index, value} ->
-          {{:interrupt, index, value}, []}
+          {{:interrupt, index, value}, [], nil}
 
         kind, reason ->
           settle_crash_if_final(job, workflow_id, name, {kind, reason})
@@ -1799,7 +1834,7 @@ defmodule PgQueue.Workflow do
       end
 
     try do
-      settle_outcome(job, workflow_id, name, outcome, directives)
+      settle_outcome(job, workflow_id, name, outcome, {directives, cache})
     rescue
       # Settling itself failed (a reducer raised, the database blipped) and
       # rolled back: the job is still pending and the queue retries it. On the
@@ -1843,13 +1878,13 @@ defmodule PgQueue.Workflow do
   # Settles the graph for `outcome` and returns what the queue should see. A
   # pause leaves the job pending with its message snoozed (attempt-neutral)
   # until resume/3 wakes it.
-  defp settle_outcome(job, workflow_id, name, {:interrupt, index, value}, _directives) do
+  defp settle_outcome(job, workflow_id, name, {:interrupt, index, value}, _completion) do
     pause(workflow_id, name, job.id, %{"index" => index, "value" => value})
     {:snooze, rescue_interval()}
   end
 
-  defp settle_outcome(job, workflow_id, name, outcome, directives) do
-    settle_result(job, workflow_id, name, outcome, directives)
+  defp settle_outcome(job, workflow_id, name, outcome, completion) do
+    settle_result(job, workflow_id, name, outcome, completion)
     outcome
   end
 
@@ -1857,13 +1892,13 @@ defmodule PgQueue.Workflow do
   # when the queue does: terminal outcomes settle here, retryable ones only on
   # the final attempt (the queue will discard the message right after).
   # Directives only ride on a completion.
-  defp settle_result(job, workflow_id, name, outcome, directives) do
+  defp settle_result(job, workflow_id, name, outcome, {directives, cache} = completion) do
     case outcome do
       :ok ->
-        settle_completed(workflow_id, name, job.id, nil, directives)
+        settle_completed(workflow_id, name, job.id, nil, completion)
 
       {:ok, value} ->
-        settle_completed(workflow_id, name, job.id, value, directives)
+        settle_completed(workflow_id, name, job.id, value, completion)
 
       {:cancel, reason} ->
         settle_failed(workflow_id, name, job.id, "cancelled", %{"reason" => describe(reason)})
@@ -1885,7 +1920,7 @@ defmodule PgQueue.Workflow do
       # PgQueue treats any other value as success (re-running a deterministic
       # non-error return could never change it).
       other ->
-        settle_completed(workflow_id, name, job.id, other, [])
+        settle_completed(workflow_id, name, job.id, other, {directives, cache})
     end
 
     :ok
@@ -1900,9 +1935,87 @@ defmodule PgQueue.Workflow do
   defp final_attempt?(%Job{attempt: attempt, max_attempts: max}),
     do: is_integer(attempt) and attempt >= max
 
+  # --- Caching ---------------------------------------------------------------
+
+  # Before running a job with a cache policy: `{:hit, value, directives}` for a
+  # live cached result, else `{:put, worker, key, ttl}` to cache this run's. A resumed
+  # job always runs — its answers are an input no key captures — and a job
+  # without a policy is `nil`.
+  defp cached(_module, _job, %{cache: nil}), do: nil
+  defp cached(_module, _job, %{resumes: [_ | _]}), do: nil
+
+  defp cached(module, %Job{} = job, %{cache: policy}) do
+    key = cache_key(module, job)
+
+    %{rows: rows} =
+      query!(
+        "SELECT result FROM pgqueue.workflow_cache WHERE worker = $1 AND key = $2 " <>
+          "AND (expires_at IS NULL OR expires_at > now())",
+        [to_string(module), key]
+      )
+
+    case rows do
+      [[result]] ->
+        {value, directives} = decode(result)
+        {:hit, value, directives}
+
+      [] ->
+        {:put, to_string(module), key, policy["ttl"]}
+    end
+  end
+
+  defp cache_key(module, job) do
+    input =
+      if function_exported?(module, :cache_key, 1),
+        do: module.cache_key(job),
+        else: {job.args, get_state(job)}
+
+    :sha256
+    |> :crypto.hash(:erlang.term_to_binary(input, [:deterministic]))
+    |> Base.encode16(case: :lower)
+  end
+
+  # Stores a completion's result for later runs with the same key — not one
+  # that sent jobs, which a cache hit could not send again.
+  # A NULL ttl never expires.
+  defp remember(value, directives, {:put, worker, key, ttl}) do
+    unless Keyword.has_key?(directives, :send) do
+      query!(
+        "INSERT INTO pgqueue.workflow_cache (worker, key, result, expires_at) " <>
+          "VALUES ($1, $2, $3, now() + make_interval(secs => $4::integer)) " <>
+          "ON CONFLICT (worker, key) DO UPDATE SET result = EXCLUDED.result, " <>
+          "inserted_at = now(), expires_at = EXCLUDED.expires_at",
+        [worker, key, encode({value, directives}), ttl]
+      )
+    end
+
+    :ok
+  end
+
+  defp remember(_value, _directives, _hit_or_uncached), do: :ok
+
+  @doc """
+  Drop cached job results (see "Caching"): every entry, or `worker`'s only.
+  Returns how many were dropped.
+  """
+  @spec clear_cache(module() | :all) :: non_neg_integer()
+  def clear_cache(worker \\ :all)
+
+  def clear_cache(:all) do
+    %{num_rows: count} = query!("DELETE FROM pgqueue.workflow_cache", [])
+    count
+  end
+
+  def clear_cache(worker) when is_atom(worker) do
+    %{num_rows: count} =
+      query!("DELETE FROM pgqueue.workflow_cache WHERE worker = $1", [to_string(worker)])
+
+    count
+  end
+
   # --- Engine bookkeeping --------------------------------------------------
 
-  defp settle_completed(workflow_id, name, msg_id, value, directives) do
+  defp settle_completed(workflow_id, name, msg_id, value, {directives, cache}) do
     settle(workflow_id, name, fn workflow ->
       %{rows: rows} =
         query!(
@@ -1915,7 +2028,9 @@ defmodule PgQueue.Workflow do
         # Only the current message's first completion acts: a late duplicate,
         # or a run a loop has superseded, must not write, route or send.
         [[router, breakpoints]] ->
-          complete(workflow_id, workflow, name, value, {router, breakpoints}, directives)
+          step = complete(workflow_id, workflow, name, value, {router, breakpoints}, directives)
+          remember(value, directives, cache)
+          if cache == :hit, do: put_elem(step, tuple_size(step) - 1, "cache"), else: step
 
         [] ->
           :already_settled
@@ -1964,9 +2079,9 @@ defmodule PgQueue.Workflow do
         # An after-breakpoint holds the release until resume/3.
         if after? do
           hold(workflow_id, name, %{"breakpoint" => "after"})
-          {:done, update}
+          {:done, update, "job"}
         else
-          {:propagate, "completed", routes, update}
+          {:propagate, "completed", routes, update, "job"}
         end
 
       {:back, loop_targets} ->
@@ -1976,7 +2091,7 @@ defmodule PgQueue.Workflow do
           loop_back(workflow_id, workflow, loop_targets)
         end
 
-        {:done, update}
+        {:done, update, "job"}
     end
   end
 
@@ -2045,6 +2160,7 @@ defmodule PgQueue.Workflow do
           policies: policies(job.worker),
           router: nil,
           breakpoints: [],
+          cache: policies(job.worker).cache,
           sent_by: sender
         }
       end)
@@ -2210,7 +2326,7 @@ defmodule PgQueue.Workflow do
                "AND msg_id = $3",
              [workflow_id, name, msg_id, status, error]
            ) do
-        %{num_rows: 1} -> {:propagate, status, nil, nil}
+        %{num_rows: 1} -> {:propagate, status, nil, nil, "job"}
         %{num_rows: 0} -> :already_settled
       end
     end)
@@ -2226,12 +2342,12 @@ defmodule PgQueue.Workflow do
         workflow = lock_workflow(workflow_id)
 
         case settle_fun.(workflow) do
-          {:propagate, status, routes, writes} ->
+          {:propagate, status, routes, writes, source} ->
             propagate(workflow_id, name, status, routes)
-            checkpoint!(workflow_id, "job", name, writes)
+            checkpoint!(workflow_id, source, name, writes)
 
-          {:done, writes} ->
-            checkpoint!(workflow_id, "job", name, writes)
+          {:done, writes, source} ->
+            checkpoint!(workflow_id, source, name, writes)
 
           :already_settled ->
             :already_settled
@@ -2546,13 +2662,20 @@ defmodule PgQueue.Workflow do
     validate_acyclic!(expanded)
 
     Enum.map(nodes, fn node ->
+      policies = policies(node.job.worker)
+
       %{
         name: node.name,
         job: stamp(node.job, workflow.id, node.name),
         deps: Map.fetch!(expanded, node.name),
-        policies: policies(node.job.worker),
+        policies: policies,
         router: node.router,
         breakpoints: node.breakpoints,
+        cache:
+          case node.cache do
+            :inherit -> policies.cache
+            {:set, policy} -> policy
+          end,
         sent_by: nil
       }
     end)
@@ -2575,8 +2698,26 @@ defmodule PgQueue.Workflow do
 
     %{
       on_cancelled: policy_value(opts, :on_cancelled),
-      on_discarded: policy_value(opts, :on_discarded)
+      on_discarded: policy_value(opts, :on_discarded),
+      cache: cache_policy(Keyword.get(opts, :cache))
     }
+  end
+
+  # A cache policy as stored with a job: %{"ttl" => seconds | nil} (nil: never
+  # expires), or nil for none. Given as `true`, `[ttl: seconds]` or `false`.
+  defp cache_policy(nil), do: nil
+  defp cache_policy(false), do: nil
+  defp cache_policy(true), do: %{"ttl" => nil}
+
+  defp cache_policy(opts) when is_list(opts) do
+    case Keyword.get(opts, :ttl) do
+      ttl when is_nil(ttl) or (is_integer(ttl) and ttl > 0) -> %{"ttl" => ttl}
+      other -> raise ArgumentError, "cache ttl must be a positive integer, got: #{inspect(other)}"
+    end
+  end
+
+  defp cache_policy(other) do
+    raise ArgumentError, "invalid cache option: #{inspect(other)}"
   end
 
   defp policy_value(opts, key) do
@@ -2645,8 +2786,9 @@ defmodule PgQueue.Workflow do
     query!(
       "INSERT INTO pgqueue.workflow_jobs (workflow_id, name, queue, worker, deps, " <>
         "remaining_deps, on_cancelled, on_discarded, schedule_in, msg_id, router, triggered, " <>
-        "payload, sent_by, breakpoints) " <>
-        "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb, $12, $13::jsonb, $14, $15)",
+        "payload, sent_by, breakpoints, cache) " <>
+        "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb, $12, $13::jsonb, $14, $15, " <>
+        "$16::jsonb)",
       [
         workflow_id,
         entry.name,
@@ -2662,7 +2804,8 @@ defmodule PgQueue.Workflow do
         entry.deps == [],
         payload,
         entry.sent_by,
-        entry.breakpoints
+        entry.breakpoints,
+        entry.cache
       ]
     )
 
@@ -2675,7 +2818,7 @@ defmodule PgQueue.Workflow do
   # they cannot drift.
   @row_fields ~w(name state queue worker deps remaining_deps on_cancelled
                  on_discarded schedule_in msg_id error recorded routes sent_by
-                 interrupt resumes breakpoints passed_before inserted_at settled_at
+                 interrupt resumes breakpoints passed_before cache inserted_at settled_at
                  settled_step)a
   @row_columns Enum.map_join(@row_fields, ", ", &Atom.to_string/1)
 

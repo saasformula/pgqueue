@@ -3,9 +3,9 @@ defmodule PgQueue.Pruner do
   Periodically deletes archived jobs older than `:max_age` seconds, mirroring
   `Oban.Plugins.Pruner`, plus fully-settled `PgQueue.Workflow` graphs of the
   same age. Live (in-flight) jobs and workflows with any pending job are
-  untouched — the pruner only trims each queue's `pgmq.a_<name>` archive and
-  the settled rows in `pgqueue.workflows`, so terminal history does not grow
-  without bound.
+  untouched — the pruner only trims each queue's `pgmq.a_<name>` archive, the
+  settled rows in `pgqueue.workflows`, and expired workflow cache entries, so
+  terminal history does not grow without bound.
 
   (Oban's `Lifeline` plugin has no explicit counterpart: a job whose runner dies
   mid-flight is rescued automatically once its pgmq visibility timeout elapses.)
@@ -41,6 +41,7 @@ defmodule PgQueue.Pruner do
       end)
 
     pruned_workflows = prune_workflows(state.max_age)
+    prune_cache()
 
     if pruned > 0 or pruned_workflows > 0 do
       Logger.debug(
@@ -80,6 +81,16 @@ defmodule PgQueue.Pruner do
       {:error, error} ->
         Logger.warning("PgQueue.Pruner: workflow prune failed: #{inspect(error)}")
         0
+    end
+  end
+
+  # Expired workflow cache entries (PgQueue.Workflow "Caching") are dead
+  # weight: a lookup already ignores them.
+  defp prune_cache do
+    case repo().query("DELETE FROM pgqueue.workflow_cache WHERE expires_at < now()", []) do
+      {:ok, %{num_rows: num_rows}} -> num_rows
+      {:error, %Postgrex.Error{postgres: %{code: :undefined_table}}} -> 0
+      {:error, error} -> Logger.warning("PgQueue.Pruner: cache prune failed: #{inspect(error)}")
     end
   end
 

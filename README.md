@@ -144,6 +144,8 @@ end
   - **Streaming** (LangGraph's `stream()` / `invoke()`): an event per step
     plus custom events jobs `emit/2`; `events/2`, a live `stream/2`,
     `await/2`, and push `subscribe/1` over LISTEN/NOTIFY.
+  - **Caching** (LangGraph's `CachePolicy`): `use PgQueue.Workflow, cache:
+    [ttl: n]` reuses an earlier run's result for the same input.
 - **`PgQueue.Chain`** — strict per-partition FIFO
   (`chain: [by: [args: :key]]`, with `:hold` policies). Jobs are stamped with
   pgmq's `x-pgmq-group` header per partition; on a `fifo: true` queue the

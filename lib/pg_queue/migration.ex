@@ -200,6 +200,19 @@ defmodule PgQueue.Migration do
       )
       """,
       "CREATE INDEX IF NOT EXISTS workflow_events_workflow_idx ON pgqueue.workflow_events (workflow_id, id)",
+      # Caching: each job's cache policy, and the cached results shared by
+      # every workflow, keyed by worker and input hash.
+      "ALTER TABLE pgqueue.workflow_jobs ADD COLUMN IF NOT EXISTS cache jsonb",
+      """
+      CREATE TABLE IF NOT EXISTS pgqueue.workflow_cache (
+        worker text NOT NULL,
+        key text NOT NULL,
+        result text NOT NULL,
+        inserted_at timestamptz NOT NULL DEFAULT now(),
+        expires_at timestamptz,
+        PRIMARY KEY (worker, key)
+      )
+      """,
       # The `skipped` terminal state (a job no path reached). Swapped only once,
       # so re-running the installer does not re-validate the table each time.
       """
