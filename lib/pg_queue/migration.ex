@@ -160,6 +160,13 @@ defmodule PgQueue.Migration do
       "ALTER TABLE pgqueue.workflow_jobs ADD COLUMN IF NOT EXISTS sent_by text",
       "ALTER TABLE pgqueue.workflows ADD COLUMN IF NOT EXISTS loops integer NOT NULL DEFAULT 0",
       "ALTER TABLE pgqueue.workflows ADD COLUMN IF NOT EXISTS recursion_limit integer",
+      # Human-in-the-loop: why a job is paused (an interrupt/1 call or a
+      # breakpoint), the answers resume/3 gave it, its static breakpoints, and
+      # whether its before-breakpoint was passed in the current run.
+      "ALTER TABLE pgqueue.workflow_jobs ADD COLUMN IF NOT EXISTS interrupt jsonb",
+      "ALTER TABLE pgqueue.workflow_jobs ADD COLUMN IF NOT EXISTS resumes jsonb NOT NULL DEFAULT '[]'::jsonb",
+      "ALTER TABLE pgqueue.workflow_jobs ADD COLUMN IF NOT EXISTS breakpoints text[] NOT NULL DEFAULT '{}'",
+      "ALTER TABLE pgqueue.workflow_jobs ADD COLUMN IF NOT EXISTS passed_before boolean NOT NULL DEFAULT false",
       # The `skipped` terminal state (a job no path reached). Swapped only once,
       # so re-running the installer does not re-validate the table each time.
       """

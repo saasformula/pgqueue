@@ -191,6 +191,34 @@ defmodule PgQueue.Workflow do
   the limit (LangGraph's `RemainingSteps`). A job cannot route forward and loop
   back at once, nor send jobs while looping back.
 
+  ## Human-in-the-loop
+
+  A job can stop and wait for a person — LangGraph's `interrupt()`:
+
+      def process(%PgQueue.Job{} = job) do
+        draft = Workflow.get_recorded(job, :draft)
+        verdict = Workflow.interrupt(%{question: "Publish this?", draft: draft})
+
+        if verdict["approve"],
+          do: {:ok, :approved, goto: :publish},
+          else: {:ok, :rejected, goto: :revise}
+      end
+
+  The job pauses at `interrupt/1`: it stays pending, its message waits without
+  spending attempts, the workflow reports `:interrupted`, and `interrupts/1`
+  lists what each paused job asked. `resume/3` answers —
+  `Workflow.resume(workflow, %{review: %{"approve" => true}})`, optionally with
+  a state `update:` — and the job runs again from the start, `interrupt/1` now
+  returning the answer. A job may interrupt several times; answers are matched
+  in call order. Code before an interrupt runs again on resume, so keep it
+  idempotent. Questions and answers are JSON.
+
+  Static breakpoints pause without any code: `add(..., interrupt_before: true)`
+  holds a job before it runs, and `interrupt_after: true` holds its completion
+  before its dependents are released; `resume/3` lets either continue (the
+  answer is ignored). Interrupts and breakpoints re-arm on every loop
+  iteration (see "Cycles"), and `cancel_all/1` clears them.
+
   ## Operating on a running workflow
 
       Workflow.status(workflow_id)
@@ -279,6 +307,11 @@ defmodule PgQueue.Workflow do
   @default_rescue_interval 300
   @default_recursion_limit 25
 
+  # interrupt/1's view of the running job's resume answers, and the throw that
+  # pauses it (see "Human-in-the-loop").
+  @interrupt_key {__MODULE__, :interrupt}
+  @interrupt_tag {__MODULE__, :interrupt}
+
   @failed_states ~w(cancelled discarded)
 
   # Settled without completing: a re-delivered message for one of these only
@@ -332,7 +365,8 @@ defmodule PgQueue.Workflow do
            name: String.t(),
            job: Job.t(),
            deps: [String.t()],
-           router: map() | nil
+           router: map() | nil,
+           breakpoints: [String.t()]
          }
 
   @typedoc """
@@ -436,6 +470,10 @@ defmodule PgQueue.Workflow do
     * `:deps` — the jobs (or sub-workflow groups) this one waits for.
     * `:route` — a router choosing which dependents proceed once this job
       completes, as `&Mod.fun/2` or `{Mod, :fun}` (see "Routing").
+    * `:interrupt_before` — pause before the job runs, until `resume/3`
+      (a static breakpoint, see "Human-in-the-loop").
+    * `:interrupt_after` — pause once the job completes, before its
+      dependents are released, until `resume/3`.
   """
   @spec add(t(), dep(), Job.t(), keyword()) :: t()
   def add(%__MODULE__{} = workflow, name, %Job{} = job, opts \\ []) do
@@ -449,7 +487,13 @@ defmodule PgQueue.Workflow do
       name: name,
       job: job,
       deps: normalize_deps(opts[:deps]),
-      router: persist_router(opts[:route], name)
+      router: persist_router(opts[:route], name),
+      breakpoints:
+        for(
+          {opt, point} <- [interrupt_before: "before", interrupt_after: "after"],
+          opts[opt],
+          do: point
+        )
     }
 
     %{workflow | nodes: [node | workflow.nodes], names: MapSet.put(workflow.names, name)}
@@ -712,6 +756,164 @@ defmodule PgQueue.Workflow do
   @spec overwrite(term()) :: Overwrite.t()
   def overwrite(value), do: %Overwrite{value: value}
 
+  # --- Human-in-the-loop ----------------------------------------------------
+
+  @doc """
+  Pause the running job until a human (or any outside system) answers —
+  LangGraph's `interrupt()`. Call it from `c:process/1`; `value` (JSON) is
+  what `interrupts/1` shows the person answering.
+
+  The first time, the job pauses here: it stays pending, its message waits
+  without spending attempts, and the workflow reports `:interrupted`. Once
+  `resume/3` answers it, the job runs again **from the start** and this call
+  returns the answer instead. Several calls in one job are answered in call
+  order, one resume each, so keep their order deterministic — and since code
+  before an interrupt runs again on resume, keep it idempotent (or move it to
+  an earlier job).
+  """
+  @spec interrupt(term()) :: term()
+  def interrupt(value) do
+    case Process.get(@interrupt_key) do
+      {answers, index} ->
+        Process.put(@interrupt_key, {answers, index + 1})
+
+        case Enum.fetch(answers, index) do
+          {:ok, answer} -> answer
+          :error -> throw({@interrupt_tag, index, json(value)})
+        end
+
+      nil ->
+        raise ArgumentError, "Workflow.interrupt/1 can only be called while a workflow job runs"
+    end
+  end
+
+  @doc """
+  Answer paused jobs and let them continue — LangGraph's
+  `Command(resume: ...)`. `answers` maps each paused job's name to its answer
+  (JSON-normalized; ignored for a breakpoint), so parallel interrupts can be
+  resumed together:
+
+      Workflow.resume(workflow, %{approve: %{"ok" => true}})
+
+  A job paused in `interrupt/1` runs again and receives the answer; one held
+  by a breakpoint continues (`interrupt_before:` runs it, `interrupt_after:`
+  releases its dependents). All-or-nothing: if any named job is not paused,
+  nothing is resumed.
+
+  ## Options
+
+    * `:update` — a state update applied in the same transaction, through the
+      reducers (LangGraph's `Command(resume:, update:)`).
+  """
+  @spec resume(target(), map() | keyword(), keyword()) ::
+          :ok | {:error, :not_found | {:not_interrupted, [String.t()]}}
+  def resume(target, answers, opts \\ []) when is_map(answers) or is_list(answers) do
+    workflow_id = resolve_id(target)
+    answers = Map.new(answers, fn {name, answer} -> {to_name(name), json(answer)} end)
+    update = opts[:update] && Reducer.normalize_update(opts[:update])
+
+    {:ok, result} =
+      repo().transaction(fn ->
+        with workflow when not is_nil(workflow) <- lock_workflow(workflow_id),
+             {:ok, paused} <- paused_jobs(workflow_id, Map.keys(answers)) do
+          workflow =
+            if update,
+              do: %{workflow | state: write_state(workflow_id, workflow, update)},
+              else: workflow
+
+          Enum.each(paused, &continue(workflow_id, workflow, &1, answers[&1.name]))
+          :ok
+        else
+          nil -> {:error, :not_found}
+          {:error, _reason} = error -> error
+        end
+      end)
+
+    result
+  end
+
+  @doc """
+  The jobs waiting on `resume/3`, with what they are waiting for: `:interrupt`
+  (a call to `interrupt/1`; `:value` is what it asked) or a `:before` /
+  `:after` breakpoint.
+  """
+  @spec interrupts(target()) :: [
+          %{name: String.t(), kind: :interrupt | :before | :after, value: term()}
+        ]
+  def interrupts(target) do
+    %{rows: rows} =
+      query!(
+        "SELECT name, interrupt FROM pgqueue.workflow_jobs " <>
+          "WHERE workflow_id = $1 AND interrupt IS NOT NULL ORDER BY inserted_at, name",
+        [resolve_id(target)]
+      )
+
+    Enum.map(rows, fn
+      [name, %{"breakpoint" => kind}] -> %{name: name, kind: String.to_atom(kind), value: nil}
+      [name, %{"value" => value}] -> %{name: name, kind: :interrupt, value: value}
+    end)
+  end
+
+  defp paused_jobs(workflow_id, names) do
+    %{rows: rows} =
+      query!(
+        "SELECT name, interrupt, queue, msg_id, routes FROM pgqueue.workflow_jobs " <>
+          "WHERE workflow_id = $1 AND name = ANY($2) AND interrupt IS NOT NULL",
+        [workflow_id, names]
+      )
+
+    paused =
+      Enum.map(rows, fn [name, interrupt, queue, msg_id, routes] ->
+        %{name: name, interrupt: interrupt, queue: queue, msg_id: msg_id, routes: routes}
+      end)
+
+    case names -- Enum.map(paused, & &1.name) do
+      [] -> {:ok, paused}
+      not_paused -> {:error, {:not_interrupted, Enum.sort(not_paused)}}
+    end
+  end
+
+  # One paused job continues: an interrupt/1 pause records its answer and runs
+  # again, a before-breakpoint runs, an after-breakpoint releases what its
+  # completion held back.
+  defp continue(workflow_id, workflow, %{name: name} = paused, answer) do
+    case paused.interrupt do
+      %{"breakpoint" => "after"} = held ->
+        query!(
+          "UPDATE pgqueue.workflow_jobs SET interrupt = NULL WHERE workflow_id = $1 AND name = $2",
+          [workflow_id, name]
+        )
+
+        case held do
+          %{"loop" => targets} -> loop_back(workflow_id, workflow, targets)
+          _release -> propagate(workflow_id, name, "completed", paused.routes)
+        end
+
+      %{"breakpoint" => "before"} ->
+        query!(
+          "UPDATE pgqueue.workflow_jobs SET interrupt = NULL, passed_before = true " <>
+            "WHERE workflow_id = $1 AND name = $2",
+          [workflow_id, name]
+        )
+
+        wake_now(paused.queue, paused.msg_id)
+
+      %{"index" => _} ->
+        query!(
+          "UPDATE pgqueue.workflow_jobs SET interrupt = NULL, " <>
+            "resumes = resumes || jsonb_build_array($3::jsonb) WHERE workflow_id = $1 AND name = $2",
+          [workflow_id, name, answer]
+        )
+
+        wake_now(paused.queue, paused.msg_id)
+    end
+  end
+
+  defp wake_now(queue, msg_id) do
+    :ok = Pgmq.set_vt(queue, msg_id, 0)
+    Pgmq.notify(queue)
+  end
+
   # Folds `update` into the locked workflow row's state. Callers hold the row
   # lock (`lock_workflow/1`) in the current transaction.
   defp write_state(workflow_id, %{state: state, reducers: reducers}, update) do
@@ -753,6 +955,14 @@ defmodule PgQueue.Workflow do
         Enum.each(rows, fn [queue, msg_id] ->
           Pgmq.archive(queue, msg_id, "cancelled", %{reason: "workflow cancelled"})
         end)
+
+        # Nothing waits on a resume any more (an after-breakpoint holds a
+        # completed job, which the cancel above left as it was).
+        query!(
+          "UPDATE pgqueue.workflow_jobs SET interrupt = NULL " <>
+            "WHERE workflow_id = $1 AND interrupt IS NOT NULL",
+          [workflow_id]
+        )
 
         length(rows)
       end)
@@ -924,9 +1134,12 @@ defmodule PgQueue.Workflow do
       #   }
 
   Node states are `:pending` (not settled — suspended, runnable, executing and
-  awaiting-retry are indistinguishable) or the terminal `:completed` /
-  `:skipped` / `:cancelled` / `:discarded`. The rolled-up `:state` is:
+  awaiting-retry are indistinguishable), `:interrupted` (paused until
+  `resume/3`), or the terminal `:completed` / `:skipped` / `:cancelled` /
+  `:discarded`. The rolled-up `:state` is:
 
+    * `:interrupted` — at least one job waits on `resume/3` (see
+      "Human-in-the-loop"); other branches may still be running.
     * `:running` — at least one job may still execute.
     * `:completed` — every job completed or was skipped (not routed to).
     * `:failed` — every job settled and at least one was `discarded`.
@@ -935,7 +1148,7 @@ defmodule PgQueue.Workflow do
   @spec status(target()) ::
           %{
             id: String.t(),
-            state: :running | :completed | :failed | :cancelled,
+            state: :interrupted | :running | :completed | :failed | :cancelled,
             counts: %{optional(atom()) => pos_integer()},
             nodes: %{optional(String.t()) => atom()}
           }
@@ -1018,6 +1231,7 @@ defmodule PgQueue.Workflow do
     states = Enum.map(views, & &1.state)
 
     cond do
+      Enum.any?(views, &interrupted?/1) -> :interrupted
       Enum.any?(states, &(&1 == "pending")) -> :running
       Enum.all?(states, &(&1 in ["completed", "skipped"])) -> :completed
       "discarded" in states -> :failed
@@ -1025,6 +1239,9 @@ defmodule PgQueue.Workflow do
     end
   end
 
+  defp interrupted?(view), do: not is_nil(view.interrupt)
+
+  defp state_atom(%{interrupt: interrupt}) when not is_nil(interrupt), do: :interrupted
   defp state_atom(%{state: "pending"}), do: :pending
   defp state_atom(%{state: "completed"}), do: :completed
   defp state_atom(%{state: "skipped"}), do: :skipped
@@ -1070,15 +1287,29 @@ defmodule PgQueue.Workflow do
       %{msg_id: current} when current != job.id ->
         {:cancel, {:superseded, current}}
 
-      %{remaining_deps: 0} ->
-        run(module, job, workflow_id, name)
+      # Paused until resume/3 (see "Human-in-the-loop"): the rescue poll
+      # claimed it anyway. Keep it waiting, without running it or spending an
+      # attempt.
+      %{interrupt: interrupt} when not is_nil(interrupt) ->
+        {:snooze, rescue_interval()}
+
+      %{remaining_deps: 0} = row ->
+        if "before" in row.breakpoints and not row.passed_before do
+          pause(workflow_id, name, job.id, %{"breakpoint" => "before"})
+          {:snooze, rescue_interval()}
+        else
+          run(module, job, workflow_id, name, row.resumes)
+        end
 
       row ->
         {:snooze, backstop_snooze(workflow_id, row, opts)}
     end
   end
 
-  defp run(module, job, workflow_id, name) do
+  defp run(module, job, workflow_id, name, resumes) do
+    # interrupt/1 answers from `resumes`, in call order.
+    Process.put(@interrupt_key, {resumes, 0})
+
     # Directives are validated inside the crash handling, so a malformed one
     # fails the attempt like any other bug in `process/1`.
     {outcome, directives} =
@@ -1089,9 +1320,15 @@ defmodule PgQueue.Workflow do
           settle_crash_if_final(job, workflow_id, name, error)
           reraise error, __STACKTRACE__
       catch
+        # interrupt/1 asked something no resume has answered yet: pause.
+        :throw, {@interrupt_tag, index, value} ->
+          {{:interrupt, index, value}, []}
+
         kind, reason ->
           settle_crash_if_final(job, workflow_id, name, {kind, reason})
           :erlang.raise(kind, reason, __STACKTRACE__)
+      after
+        Process.delete(@interrupt_key)
       end
 
     try do
@@ -1109,8 +1346,6 @@ defmodule PgQueue.Workflow do
         settle_crash_if_final(job, workflow_id, name, {:settle_failed, {kind, reason}})
         :erlang.raise(kind, reason, __STACKTRACE__)
     end
-
-    outcome
   end
 
   # `{:ok, value, directives}` is the workflow-only result shape: the
@@ -1138,11 +1373,24 @@ defmodule PgQueue.Workflow do
     raise ArgumentError, "unknown workflow directive: #{inspect(other)}"
   end
 
+  # Settles the graph for `outcome` and returns what the queue should see. A
+  # pause leaves the job pending with its message snoozed (attempt-neutral)
+  # until resume/3 wakes it.
+  defp settle_outcome(job, workflow_id, name, {:interrupt, index, value}, _directives) do
+    pause(workflow_id, name, job.id, %{"index" => index, "value" => value})
+    {:snooze, rescue_interval()}
+  end
+
+  defp settle_outcome(job, workflow_id, name, outcome, directives) do
+    settle_result(job, workflow_id, name, outcome, directives)
+    outcome
+  end
+
   # Mirrors PgQueue.run_job/1's outcome mapping so the graph settles exactly
   # when the queue does: terminal outcomes settle here, retryable ones only on
   # the final attempt (the queue will discard the message right after).
   # Directives only ride on a completion.
-  defp settle_outcome(job, workflow_id, name, outcome, directives) do
+  defp settle_result(job, workflow_id, name, outcome, directives) do
     case outcome do
       :ok ->
         settle_completed(workflow_id, name, job.id, nil, directives)
@@ -1191,7 +1439,7 @@ defmodule PgQueue.Workflow do
     settle(workflow_id, name, fn workflow ->
       %{rows: rows} =
         query!(
-          "SELECT router FROM pgqueue.workflow_jobs " <>
+          "SELECT router, breakpoints FROM pgqueue.workflow_jobs " <>
             "WHERE workflow_id = $1 AND name = $2 AND state = 'pending' AND msg_id = $3",
           [workflow_id, name, msg_id]
         )
@@ -1199,8 +1447,11 @@ defmodule PgQueue.Workflow do
       case rows do
         # Only the current message's first completion acts: a late duplicate,
         # or a run a loop has superseded, must not write, route or send.
-        [[router]] -> complete(workflow_id, workflow, name, value, router, directives)
-        [] -> :already_settled
+        [[router, breakpoints]] ->
+          complete(workflow_id, workflow, name, value, {router, breakpoints}, directives)
+
+        [] ->
+          :already_settled
       end
     end)
   end
@@ -1209,7 +1460,7 @@ defmodule PgQueue.Workflow do
   # first — a router sees the state this job leaves behind — then applied:
   # forward (releasing the dependents it chose and the jobs it sends), or back
   # to itself or an earlier job (a loop).
-  defp complete(workflow_id, workflow, name, value, router, directives) do
+  defp complete(workflow_id, workflow, name, value, {router, breakpoints}, directives) do
     update = Keyword.get(directives, :update)
 
     state =
@@ -1234,18 +1485,59 @@ defmodule PgQueue.Workflow do
     mark_completed(workflow_id, name, value)
     if update, do: store_state(workflow_id, state)
 
+    after? = "after" in breakpoints
+
     case plan do
       {:forward, routes} ->
         sent = send_jobs(workflow_id, name, sends, routes)
 
         # Sent jobs are released whatever the routing chose.
         routes = routes && store_routes(workflow_id, name, routes ++ sent)
-        {:propagate, "completed", routes}
+
+        # An after-breakpoint holds the release until resume/3.
+        if after? do
+          hold(workflow_id, name, %{"breakpoint" => "after"})
+          :done
+        else
+          {:propagate, "completed", routes}
+        end
 
       {:back, loop_targets} ->
-        loop_back(workflow_id, workflow, loop_targets)
+        if after? do
+          hold(workflow_id, name, %{"breakpoint" => "after", "loop" => loop_targets})
+        else
+          loop_back(workflow_id, workflow, loop_targets)
+        end
+
         :done
     end
+  end
+
+  # Records why a job paused, under the workflow lock; its message stays
+  # queued, snoozed by the caller, until resume/3 wakes it. Guarded like a
+  # settle: a run a loop superseded, or a job cancelled meanwhile, records
+  # nothing.
+  defp pause(workflow_id, name, msg_id, interrupt) do
+    {:ok, _} =
+      repo().transaction(fn ->
+        lock_workflow(workflow_id)
+
+        query!(
+          "UPDATE pgqueue.workflow_jobs SET interrupt = $4::jsonb " <>
+            "WHERE workflow_id = $1 AND name = $2 AND state = 'pending' AND msg_id = $3",
+          [workflow_id, name, msg_id, interrupt]
+        )
+      end)
+
+    :ok
+  end
+
+  # A completed job holding its release (an after-breakpoint).
+  defp hold(workflow_id, name, interrupt) do
+    query!(
+      "UPDATE pgqueue.workflow_jobs SET interrupt = $3::jsonb WHERE workflow_id = $1 AND name = $2",
+      [workflow_id, name, interrupt]
+    )
   end
 
   defp mark_completed(workflow_id, name, value) do
@@ -1282,6 +1574,7 @@ defmodule PgQueue.Workflow do
           deps: [sender],
           policies: policies(job.worker),
           router: nil,
+          breakpoints: [],
           sent_by: sender
         }
       end)
@@ -1372,7 +1665,8 @@ defmodule PgQueue.Workflow do
     query!(
       "UPDATE pgqueue.workflow_jobs SET state = 'pending', msg_id = $3, deps = $4, " <>
         "remaining_deps = $5, triggered = $6, error = NULL, recorded = NULL, routes = NULL, " <>
-        "settled_at = NULL WHERE workflow_id = $1 AND name = $2",
+        "interrupt = NULL, resumes = '[]'::jsonb, passed_before = false, settled_at = NULL " <>
+        "WHERE workflow_id = $1 AND name = $2",
       [workflow_id, view.name, msg_id, deps, remaining, triggered]
     )
 
@@ -1663,7 +1957,7 @@ defmodule PgQueue.Workflow do
   defp fail_pending(workflow_id, name, status, error) do
     %{rows: rows} =
       query!(
-        "UPDATE pgqueue.workflow_jobs SET state = $3, error = $4::jsonb, " <>
+        "UPDATE pgqueue.workflow_jobs SET state = $3, error = $4::jsonb, interrupt = NULL, " <>
           "settled_at = now() WHERE workflow_id = $1 AND name = $2 AND state = 'pending' " <>
           "RETURNING queue, msg_id",
         [workflow_id, name, status, error]
@@ -1726,6 +2020,7 @@ defmodule PgQueue.Workflow do
         deps: Map.fetch!(expanded, node.name),
         policies: policies(node.job.worker),
         router: node.router,
+        breakpoints: node.breakpoints,
         sent_by: nil
       }
     end)
@@ -1807,8 +2102,8 @@ defmodule PgQueue.Workflow do
     query!(
       "INSERT INTO pgqueue.workflow_jobs (workflow_id, name, queue, worker, deps, " <>
         "remaining_deps, on_cancelled, on_discarded, schedule_in, msg_id, router, triggered, " <>
-        "payload, sent_by) " <>
-        "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb, $12, $13::jsonb, $14)",
+        "payload, sent_by, breakpoints) " <>
+        "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb, $12, $13::jsonb, $14, $15)",
       [
         workflow_id,
         entry.name,
@@ -1823,7 +2118,8 @@ defmodule PgQueue.Workflow do
         entry.router,
         entry.deps == [],
         payload,
-        entry.sent_by
+        entry.sent_by,
+        entry.breakpoints
       ]
     )
 
@@ -1836,7 +2132,7 @@ defmodule PgQueue.Workflow do
   # they cannot drift.
   @row_fields ~w(name state queue worker deps remaining_deps on_cancelled
                  on_discarded schedule_in msg_id error recorded routes sent_by
-                 inserted_at settled_at)a
+                 interrupt resumes breakpoints passed_before inserted_at settled_at)a
   @row_columns Enum.map_join(@row_fields, ", ", &Atom.to_string/1)
 
   defp fetch_row(workflow_id, name) do
@@ -1990,6 +2286,9 @@ defmodule PgQueue.Workflow do
   end
 
   defp json_normalize(map) when is_map(map), do: Jason.decode!(Jason.encode!(map))
+
+  # Any JSON value, normalized as storing it in jsonb would (string keys).
+  defp json(value), do: value |> Jason.encode!() |> Jason.decode!()
 
   defp normalize_deps(nil), do: []
   defp normalize_deps(deps) when is_list(deps), do: Enum.map(deps, &to_name/1)
