@@ -270,6 +270,27 @@ defmodule PgQueue.Workflow do
   pruned once expired; `clear_cache/1` drops them. Failures, results that send
   jobs, and runs that consumed `resume/3` answers are never cached.
 
+  ## Error handling
+
+  Retries are a worker's business — `max_attempts`, plus `backoff:` and
+  `timeout:` (LangGraph's `RetryPolicy` and node timeouts, see
+  `PgQueue.Worker`). Once a job's failure is final — its last attempt failed,
+  crashed or timed out, or it discarded itself — its worker's optional
+  `c:handle_error/2` gets a say, LangGraph's node error handler. Returning a
+  completion settles the job `completed` instead, the error recorded with it,
+  and its directives act as usual — typically routing to compensation
+  (a saga):
+
+      def process(job), do: with({:ok, id} <- charge(job), do: {:ok, id, goto: :ship})
+
+      def handle_error(_job, reason),
+        do: {:ok, nil, goto: :refund, update: %{failure: inspect(reason)}}
+
+  Anything else lets the failure stand, cascading as usual. And should a final
+  attempt never settle its graph itself — its run timed out or its task was
+  killed — the queue settles it when it discards the message, so dependents
+  never wait on a job that cannot run again.
+
   ## Operating on a running workflow
 
       Workflow.status(workflow_id)
@@ -346,6 +367,8 @@ defmodule PgQueue.Workflow do
       suspended before the polling backstop would claim it anyway. Default
       `#{300}`.
   """
+
+  require Logger
 
   alias PgQueue.Job
   alias PgQueue.Pgmq
@@ -476,7 +499,17 @@ defmodule PgQueue.Workflow do
   """
   @callback cache_key(job :: Job.t()) :: term()
 
-  @optional_callbacks cache_key: 1
+  @doc """
+  Handle the job's final failure — LangGraph's node error handler (see
+  "Error handling"). Called once retries are exhausted (or the job discarded
+  itself), with the reason. Return `{:ok, value}` or `{:ok, value, directives}`
+  to settle the job as completed instead — the failure handled, recorded with
+  it — typically routing to a compensating job; anything else lets the failure
+  stand. Optional.
+  """
+  @callback handle_error(job :: Job.t(), reason :: term()) :: result() | term()
+
+  @optional_callbacks cache_key: 1, handle_error: 2
 
   # --- Worker macro -------------------------------------------------------
 
@@ -1819,7 +1852,7 @@ defmodule PgQueue.Workflow do
         end
       rescue
         error ->
-          settle_crash_if_final(job, workflow_id, name, error)
+          settle_crash_if_final(module, job, workflow_id, name, error)
           reraise error, __STACKTRACE__
       catch
         # interrupt/1 asked something no resume has answered yet: pause.
@@ -1827,25 +1860,25 @@ defmodule PgQueue.Workflow do
           {{:interrupt, index, value}, [], nil}
 
         kind, reason ->
-          settle_crash_if_final(job, workflow_id, name, {kind, reason})
+          settle_crash_if_final(module, job, workflow_id, name, {kind, reason})
           :erlang.raise(kind, reason, __STACKTRACE__)
       after
         Process.delete(@interrupt_key)
       end
 
     try do
-      settle_outcome(job, workflow_id, name, outcome, {directives, cache})
+      settle_outcome(module, job, workflow_id, name, outcome, {directives, cache, nil})
     rescue
       # Settling itself failed (a reducer raised, the database blipped) and
       # rolled back: the job is still pending and the queue retries it. On the
       # final attempt the queue discards the message instead — settle the
       # graph to match, or dependents would wait on this job forever.
       error ->
-        settle_crash_if_final(job, workflow_id, name, {:settle_failed, error})
+        settle_crash_if_final(module, job, workflow_id, name, {:settle_failed, error})
         reraise error, __STACKTRACE__
     catch
       kind, reason ->
-        settle_crash_if_final(job, workflow_id, name, {:settle_failed, {kind, reason}})
+        settle_crash_if_final(module, job, workflow_id, name, {:settle_failed, {kind, reason}})
         :erlang.raise(kind, reason, __STACKTRACE__)
     end
   end
@@ -1878,13 +1911,13 @@ defmodule PgQueue.Workflow do
   # Settles the graph for `outcome` and returns what the queue should see. A
   # pause leaves the job pending with its message snoozed (attempt-neutral)
   # until resume/3 wakes it.
-  defp settle_outcome(job, workflow_id, name, {:interrupt, index, value}, _completion) do
+  defp settle_outcome(_module, job, workflow_id, name, {:interrupt, index, value}, _completion) do
     pause(workflow_id, name, job.id, %{"index" => index, "value" => value})
     {:snooze, rescue_interval()}
   end
 
-  defp settle_outcome(job, workflow_id, name, outcome, completion) do
-    settle_result(job, workflow_id, name, outcome, completion)
+  defp settle_outcome(module, job, workflow_id, name, outcome, completion) do
+    settle_result(module, job, workflow_id, name, outcome, completion)
     outcome
   end
 
@@ -1892,7 +1925,7 @@ defmodule PgQueue.Workflow do
   # when the queue does: terminal outcomes settle here, retryable ones only on
   # the final attempt (the queue will discard the message right after).
   # Directives only ride on a completion.
-  defp settle_result(job, workflow_id, name, outcome, {directives, cache} = completion) do
+  defp settle_result(module, job, workflow_id, name, outcome, completion) do
     case outcome do
       :ok ->
         settle_completed(workflow_id, name, job.id, nil, completion)
@@ -1904,15 +1937,13 @@ defmodule PgQueue.Workflow do
         settle_failed(workflow_id, name, job.id, "cancelled", %{"reason" => describe(reason)})
 
       :discard ->
-        settle_failed(workflow_id, name, job.id, "discarded", %{"reason" => "discarded"})
+        settle_discarded(module, job, workflow_id, name, "discarded")
 
       {:discard, reason} ->
-        settle_failed(workflow_id, name, job.id, "discarded", %{"reason" => describe(reason)})
+        settle_discarded(module, job, workflow_id, name, reason)
 
       {:error, reason} ->
-        if final_attempt?(job) do
-          settle_failed(workflow_id, name, job.id, "discarded", %{"reason" => describe(reason)})
-        end
+        if final_attempt?(job), do: settle_discarded(module, job, workflow_id, name, reason)
 
       {:snooze, _seconds} ->
         :noop
@@ -1920,16 +1951,78 @@ defmodule PgQueue.Workflow do
       # PgQueue treats any other value as success (re-running a deterministic
       # non-error return could never change it).
       other ->
-        settle_completed(workflow_id, name, job.id, other, {directives, cache})
+        settle_completed(workflow_id, name, job.id, other, completion)
     end
 
     :ok
   end
 
-  defp settle_crash_if_final(job, workflow_id, name, error) do
-    if final_attempt?(job) do
-      settle_failed(workflow_id, name, job.id, "discarded", %{"reason" => describe(error)})
+  defp settle_crash_if_final(module, job, workflow_id, name, error) do
+    if final_attempt?(job), do: settle_discarded(module, job, workflow_id, name, error)
+  end
+
+  @doc false
+  # PgQueue discarding a workflow job's message on its last attempt, for a
+  # run that never settled the graph itself — killed by its timeout, or its
+  # task died. Settles it (through handle_error/2) so dependents never wait on
+  # a job that cannot run again; a job that already settled is left alone.
+  @spec __discarded__(Job.t(), term()) :: :ok
+  def __discarded__(%Job{meta: %{"workflow_id" => workflow_id, "name" => name}} = job, reason) do
+    case fetch_row(workflow_id, name) do
+      %{state: "pending", msg_id: msg_id} when msg_id == job.id ->
+        settle_discarded(job.worker, job, workflow_id, name, reason)
+
+      _settled_superseded_or_gone ->
+        :ok
     end
+  end
+
+  def __discarded__(%Job{}, _reason), do: :ok
+
+  # The job's failure is final. Its worker's handle_error/2 gets a say first:
+  # returning a completion settles the job completed — the error handled and
+  # recorded with it — acting on the directives it returned; anything else, or
+  # a handler or handled settle that raises, settles it discarded.
+  defp settle_discarded(module, job, workflow_id, name, reason) do
+    error = %{"reason" => describe(reason)}
+
+    with {:handled, value, directives} <- handle_error(module, job, reason),
+         :ok <- settle_handled(workflow_id, name, job.id, value, {directives, nil, error}) do
+      :ok
+    else
+      _unhandled -> settle_failed(workflow_id, name, job.id, "discarded", error)
+    end
+  end
+
+  defp handle_error(module, job, reason) do
+    if is_atom(module) and function_exported?(module, :handle_error, 2) do
+      case job |> module.handle_error(reason) |> split_directives() do
+        {:ok, directives} -> {:handled, nil, directives}
+        {{:ok, value}, directives} -> {:handled, value, directives}
+        _not_a_completion -> :unhandled
+      end
+    else
+      :unhandled
+    end
+  rescue
+    error ->
+      Logger.error(
+        "PgQueue.Workflow: #{inspect(module)}.handle_error/2 raised: " <> Exception.message(error)
+      )
+
+      :unhandled
+  end
+
+  defp settle_handled(workflow_id, name, msg_id, value, completion) do
+    settle_completed(workflow_id, name, msg_id, value, completion)
+  rescue
+    error ->
+      Logger.error(
+        "PgQueue.Workflow: settling #{name}'s handled failure failed: " <>
+          Exception.message(error)
+      )
+
+      :error
   end
 
   defp final_attempt?(%Job{attempt: attempt, max_attempts: max}),
@@ -2015,7 +2108,7 @@ defmodule PgQueue.Workflow do
 
   # --- Engine bookkeeping --------------------------------------------------
 
-  defp settle_completed(workflow_id, name, msg_id, value, {directives, cache}) do
+  defp settle_completed(workflow_id, name, msg_id, value, {directives, cache, error}) do
     settle(workflow_id, name, fn workflow ->
       %{rows: rows} =
         query!(
@@ -2028,7 +2121,16 @@ defmodule PgQueue.Workflow do
         # Only the current message's first completion acts: a late duplicate,
         # or a run a loop has superseded, must not write, route or send.
         [[router, breakpoints]] ->
-          step = complete(workflow_id, workflow, name, value, {router, breakpoints}, directives)
+          step =
+            complete(
+              workflow_id,
+              workflow,
+              name,
+              {value, error},
+              {router, breakpoints},
+              directives
+            )
+
           remember(value, directives, cache)
           if cache == :hit, do: put_elem(step, tuple_size(step) - 1, "cache"), else: step
 
@@ -2042,7 +2144,7 @@ defmodule PgQueue.Workflow do
   # first — a router sees the state this job leaves behind — then applied:
   # forward (releasing the dependents it chose and the jobs it sends), or back
   # to itself or an earlier job (a loop).
-  defp complete(workflow_id, workflow, name, value, {router, breakpoints}, directives) do
+  defp complete(workflow_id, workflow, name, {value, error}, {router, breakpoints}, directives) do
     update = Keyword.get(directives, :update)
 
     state =
@@ -2064,7 +2166,7 @@ defmodule PgQueue.Workflow do
       raise ArgumentError, "#{inspect(name)} cannot send jobs while looping back"
     end
 
-    mark_completed(workflow_id, name, value)
+    mark_completed(workflow_id, name, value, error)
     if update, do: store_state(workflow_id, state)
 
     after? = "after" in breakpoints
@@ -2125,13 +2227,14 @@ defmodule PgQueue.Workflow do
     )
   end
 
-  defp mark_completed(workflow_id, name, value) do
+  # `error` is set for a failure handle_error/2 handled.
+  defp mark_completed(workflow_id, name, value, error) do
     recorded = if is_nil(value), do: nil, else: encode(value)
 
     query!(
-      "UPDATE pgqueue.workflow_jobs SET state = 'completed', recorded = $3, #{@settle_stamp} " <>
-        "WHERE workflow_id = $1 AND name = $2",
-      [workflow_id, name, recorded]
+      "UPDATE pgqueue.workflow_jobs SET state = 'completed', recorded = $3, " <>
+        "error = $4::jsonb, #{@settle_stamp} WHERE workflow_id = $1 AND name = $2",
+      [workflow_id, name, recorded, error]
     )
   end
 

@@ -56,8 +56,6 @@ defmodule PgQueue do
   @default_job_timeout 300
   @default_prune_max_age 60 * 60 * 24 * 7
   @default_prune_interval 60 * 60 * 1_000
-  @default_backoff_base 5
-  @max_backoff 300
 
   # ── Enqueuing ──
 
@@ -222,6 +220,7 @@ defmodule PgQueue do
     * `{:error, reason}` → retried, or discarded past `max_attempts`
     * a raise / exit / throw → logged with its stacktrace (which Oban preserves
       on the failed job) and reported as `{:error, _}`, so it retries
+    * running past the worker's `timeout/1` → killed, `{:error, {:timeout, ms}}`
     * any other value → logged as a warning and treated as success, exactly like
       Oban, since re-running a deterministic non-error return can never succeed
 
@@ -243,6 +242,13 @@ defmodule PgQueue do
   end
 
   def run_job(%Job{worker: worker} = job) do
+    case run_timeout(worker, job) do
+      :infinity -> perform(job)
+      ms -> perform_within(job, ms)
+    end
+  end
+
+  defp perform(%Job{worker: worker} = job) do
     resolve_perform(worker.perform(job), worker)
   rescue
     exception ->
@@ -250,6 +256,37 @@ defmodule PgQueue do
   catch
     kind, reason ->
       {:error, crash(worker, kind, reason, __STACKTRACE__)}
+  end
+
+  defp run_timeout(worker, job) do
+    if Code.ensure_loaded?(worker) and function_exported?(worker, :timeout, 1),
+      do: worker.timeout(job),
+      else: :infinity
+  end
+
+  # A worker's timeout/1 bounds the attempt: it runs in a linked task that is
+  # killed once the time is up, failing the attempt like any error. The
+  # caller's testing mode travels with it (the sandbox follows $callers).
+  defp perform_within(%Job{} = job, ms) do
+    mode = Process.get(@testing_mode_key)
+
+    task =
+      Task.async(fn ->
+        if mode, do: Process.put(@testing_mode_key, mode)
+        perform(job)
+      end)
+
+    case Task.yield(task, ms) || Task.shutdown(task, :brutal_kill) do
+      {:ok, outcome} ->
+        outcome
+
+      {:exit, reason} ->
+        {:error, {:exit, reason}}
+
+      nil ->
+        Logger.warning("PgQueue: #{inspect(job.worker)} timed out after #{ms}ms")
+        {:error, {:timeout, ms}}
+    end
   end
 
   # Map a worker's return value to an outcome tuple. Multiple clauses (rather than
@@ -324,12 +361,16 @@ defmodule PgQueue do
         inspect(reason)
     )
 
+    # Settle a workflow job's graph first: should that fail, the message stays
+    # claimed and its redelivery settles it, instead of an archived message
+    # leaving the graph waiting forever.
+    settle_workflow(job, reason)
     Pgmq.archive(queue, job.id, "discarded", %{reason: describe(reason), attempts: attempt})
     :discarded
   end
 
   defp retry_or_discard(queue, %Job{} = job, reason) do
-    backoff = backoff_seconds(job.attempt)
+    backoff = backoff_seconds(job)
 
     Logger.info(
       "PgQueue: #{inspect(job.worker)} attempt #{job.attempt}/#{job.max_attempts} " <>
@@ -542,11 +583,23 @@ defmodule PgQueue do
 
   # ── Helpers ──
 
-  # Exponential backoff with jitter, capped — the shape of Oban's default backoff.
-  defp backoff_seconds(attempt) do
-    capped = min(trunc(@default_backoff_base * :math.pow(2, attempt - 1)), @max_backoff)
-    capped + :rand.uniform(@default_backoff_base)
+  # The worker's backoff/1 (see PgQueue.Worker), falling back to the default
+  # exponential backoff with jitter — the shape of Oban's — for a worker that
+  # does not define one (or no longer exists), or one that raises.
+  defp backoff_seconds(%Job{worker: worker} = job) do
+    if is_atom(worker) and Code.ensure_loaded?(worker) and function_exported?(worker, :backoff, 1),
+      do: worker.backoff(job),
+      else: PgQueue.Worker.backoff_seconds(job.attempt)
+  rescue
+    _error -> PgQueue.Worker.backoff_seconds(job.attempt)
   end
+
+  # A workflow job's graph usually settles in its own run; one that never got
+  # that far (timed out, or its task died) is settled here.
+  defp settle_workflow(%Job{meta: %{"workflow_id" => _}} = job, reason),
+    do: PgQueue.Workflow.__discarded__(job, reason)
+
+  defp settle_workflow(_job, _reason), do: :ok
 
   defp new_summary, do: %{completed: 0, cancelled: 0, discarded: 0, retried: 0, snoozed: 0}
 

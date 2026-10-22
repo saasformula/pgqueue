@@ -18,7 +18,8 @@ Oban instance with `PgQueue`.
 ## Features
 
 - At-least-once delivery with per-queue concurrency limits.
-- Retries with exponential backoff (Oban-style `max_attempts`), plus
+- Retries with exponential backoff (Oban-style `max_attempts`, a per-worker
+  `backoff:` shape or `backoff/1`), per-attempt `timeout:`, plus
   `{:cancel, _}`, `{:discard, _}`, and attempt-neutral `{:snooze, _}`.
 - Poison-message safety: a job whose worker module no longer exists fails
   through the normal retry/discard path (a newer node can still claim it
@@ -146,6 +147,9 @@ end
     `await/2`, and push `subscribe/1` over LISTEN/NOTIFY.
   - **Caching** (LangGraph's `CachePolicy`): `use PgQueue.Workflow, cache:
     [ttl: n]` reuses an earlier run's result for the same input.
+  - **Error handlers** (LangGraph's node error handlers): a worker's
+    `handle_error/2` turns a final failure into a handled completion that
+    routes to compensation.
 - **`PgQueue.Chain`** — strict per-partition FIFO
   (`chain: [by: [args: :key]]`, with `:hold` policies). Jobs are stamped with
   pgmq's `x-pgmq-group` header per partition; on a `fifo: true` queue the

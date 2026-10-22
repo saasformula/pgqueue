@@ -1,11 +1,3 @@
-defmodule PgQueue.CompositionTest.PlainWorker do
-  @moduledoc false
-  use PgQueue.Worker, queue: :composition_test
-
-  @impl PgQueue.Worker
-  def perform(_job), do: :ok
-end
-
 defmodule PgQueue.CompositionTest.BadSendWorker do
   @moduledoc false
   use PgQueue.Workflow, queue: :composition_test

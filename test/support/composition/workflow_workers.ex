@@ -102,3 +102,11 @@ defmodule PgQueue.CompositionTest.AskWorker do
     {:ok, answers, update: %{"answers" => answers}}
   end
 end
+
+defmodule PgQueue.CompositionTest.PlainWorker do
+  @moduledoc false
+  use PgQueue.Worker, queue: :composition_test
+
+  @impl PgQueue.Worker
+  def perform(_job), do: :ok
+end
