@@ -1,9 +1,8 @@
 defmodule PgQueue.QueueCase do
   @moduledoc """
   Test case for pgqueue's DB-backed tests: sandboxes `PgQueue.TestRepo`, which
-  `test_helper.exs` has already pointed pgqueue at (and installed pgmq plus the
-  workflow tables on). Queue tables and workflow rows created inside a test
-  roll back with the sandbox transaction.
+  `test_helper.exs` has already pointed pgqueue at (and installed pgmq on).
+  Queue tables created inside a test roll back with the sandbox transaction.
   """
   use ExUnit.CaseTemplate
 

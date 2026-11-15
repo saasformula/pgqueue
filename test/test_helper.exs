@@ -6,9 +6,8 @@ Application.put_env(:pgqueue, PgQueue, repo: PgQueue.TestRepo, testing: :inline)
 {:ok, _} = PgQueue.TestRepo.start_link()
 
 # One-time DDL on the plain (auto-mode) pool, before the sandbox takes over:
-# both installers are idempotent no-ops when already present.
+# an idempotent no-op when pgmq is already present.
 PgQueue.Migration.install_pgmq(PgQueue.TestRepo)
-PgQueue.Migration.install_workflow_tables(PgQueue.TestRepo)
 
 Ecto.Adapters.SQL.Sandbox.mode(PgQueue.TestRepo, :manual)
 

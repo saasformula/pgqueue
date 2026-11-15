@@ -1,12 +1,11 @@
 defmodule PgQueue.CompositionTest.Log do
   @moduledoc """
-  A tiny ETS-backed execution log shared by the `PgQueue.Workflow` /
-  `PgQueue.Chain` test workers.
+  A tiny ETS-backed execution log shared by the `PgQueue.Chain` test workers.
 
   Because `PgQueue.drain_queue/2` executes jobs synchronously, appending each
   worker's label to a public ETS table gives a deterministic record of the order
-  in which `process/1` actually ran — the source of truth for asserting
-  workflow/chain sequencing.
+  in which `process/1` actually ran — the source of truth for asserting chain
+  sequencing.
   """
 
   @table :pg_queue_composition_test_log

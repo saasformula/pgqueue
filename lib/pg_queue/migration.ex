@@ -46,9 +46,7 @@ defmodule PgQueue.Migration do
   """
 
   @doc """
-  Installs pgmq (idempotent), creates the given queues, and installs the
-  workflow-engine tables (`pgqueue.workflows` / `pgqueue.workflow_jobs`, see
-  `PgQueue.Workflow`). Options:
+  Installs pgmq (idempotent) and creates the given queues. Options:
 
     * `:queues` - queues to create up front (names, atoms or strings). Optional;
       configured queues are otherwise provisioned at boot by
@@ -57,7 +55,6 @@ defmodule PgQueue.Migration do
   def up(opts \\ []) do
     repo = Ecto.Migration.repo()
     install_pgmq(repo)
-    install_workflow_tables(repo)
 
     Enum.each(queues(opts), fn queue ->
       repo.query!("SELECT pgmq.create($1)", [to_string(queue)])
@@ -65,8 +62,8 @@ defmodule PgQueue.Migration do
   end
 
   @doc """
-  Drops the given queues. Leaves pgmq itself (and the workflow tables)
-  installed, since other databases or apps in the same cluster may rely on them.
+  Drops the given queues. Leaves pgmq itself installed, since other databases
+  or apps in the same cluster may rely on it.
   """
   def down(opts \\ []) do
     repo = Ecto.Migration.repo()
@@ -74,72 +71,6 @@ defmodule PgQueue.Migration do
     Enum.each(queues(opts), fn queue ->
       repo.query!("SELECT pgmq.drop_queue($1)", [to_string(queue)])
     end)
-  end
-
-  @doc """
-  Creates the workflow-engine state tables in their own `pgqueue` schema
-  (idempotent). The graph — membership, edges, dependency counters, terminal
-  states and recorded outputs — lives here rather than inside pgmq messages, so
-  gate checks are indexed lookups and pruning the pgmq archive cannot lose
-  workflow state. Called by `up/0` and usable standalone (release `eval`, IEx)
-  like `install_pgmq/1`.
-  """
-  @spec install_workflow_tables(module()) :: :ok
-  def install_workflow_tables(repo) do
-    statements = [
-      "CREATE SCHEMA IF NOT EXISTS pgqueue",
-      """
-      CREATE TABLE IF NOT EXISTS pgqueue.workflows (
-        id text PRIMARY KEY,
-        unique_key text,
-        context jsonb NOT NULL DEFAULT '{}'::jsonb,
-        inserted_at timestamptz NOT NULL DEFAULT now()
-      )
-      """,
-      # The hard workflow-level idempotency guarantee behind insert(unique_key:).
-      """
-      CREATE UNIQUE INDEX IF NOT EXISTS workflows_unique_key_idx
-        ON pgqueue.workflows (unique_key) WHERE unique_key IS NOT NULL
-      """,
-      """
-      CREATE TABLE IF NOT EXISTS pgqueue.workflow_jobs (
-        workflow_id text NOT NULL REFERENCES pgqueue.workflows (id) ON DELETE CASCADE,
-        name text NOT NULL,
-        queue text NOT NULL,
-        worker text NOT NULL,
-        deps text[] NOT NULL DEFAULT '{}',
-        remaining_deps integer NOT NULL DEFAULT 0,
-        on_cancelled text NOT NULL DEFAULT 'cancel',
-        on_discarded text NOT NULL DEFAULT 'cancel',
-        schedule_in integer,
-        state text NOT NULL DEFAULT 'pending'
-          CONSTRAINT workflow_jobs_state CHECK (state IN ('pending', 'completed', 'cancelled', 'discarded')),
-        error jsonb,
-        recorded text,
-        msg_id bigint,
-        inserted_at timestamptz NOT NULL DEFAULT now(),
-        settled_at timestamptz,
-        PRIMARY KEY (workflow_id, name)
-      )
-      """,
-      # Serves the "does this workflow still have live jobs?" roll-up and pruning.
-      """
-      CREATE INDEX IF NOT EXISTS workflow_jobs_pending_idx
-        ON pgqueue.workflow_jobs (workflow_id) WHERE state = 'pending'
-      """
-    ]
-
-    Enum.each(statements, &repo.query!(&1, [], timeout: 60_000))
-    :ok
-  end
-
-  @doc "Drops the workflow-engine tables and their `pgqueue` schema."
-  @spec drop_workflow_tables(module()) :: :ok
-  def drop_workflow_tables(repo) do
-    repo.query!("DROP TABLE IF EXISTS pgqueue.workflow_jobs")
-    repo.query!("DROP TABLE IF EXISTS pgqueue.workflows")
-    repo.query!("DROP SCHEMA IF EXISTS pgqueue")
-    :ok
   end
 
   @doc """

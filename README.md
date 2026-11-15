@@ -1,8 +1,9 @@
 # PgQueue
 
-A reusable, dependency-light background-job and workflow engine backed by
+A reusable, dependency-light background-job library backed by
 [pgmq](https://github.com/pgmq/pgmq) — Oban-style ergonomics, self-contained
-implementation.
+implementation. Workflows (LangGraph-style graphs of jobs) live in their own
+library built on it: [pgmq_workflow](https://github.com/saasformula/pgmq_workflow).
 
 Reach for it when an umbrella app needs durable background jobs but you don't
 want to pull in Oban. `PgQueue` is a **pure library**: it has no OTP
@@ -18,18 +19,19 @@ Oban instance with `PgQueue`.
 ## Features
 
 - At-least-once delivery with per-queue concurrency limits.
-- Retries with exponential backoff (Oban-style `max_attempts`), plus
+- Retries with exponential backoff (Oban-style `max_attempts`, a per-worker
+  `backoff:` shape or `backoff/1`), per-attempt `timeout:`, plus
   `{:cancel, _}`, `{:discard, _}`, and attempt-neutral `{:snooze, _}`.
 - Poison-message safety: a job whose worker module no longer exists fails
   through the normal retry/discard path (a newer node can still claim it
   mid-rolling-deploy), and an undecodable message is archived `discarded` at
   claim time — neither can crash a producer.
-- **Workflows** — dependency-DAG jobs (fan-out / fan-in, multi-queue,
-  recorded outputs, cascade policies) via `PgQueue.Workflow`.
 - **Chains** — strict per-partition FIFO ordering via `PgQueue.Chain`.
-- Opt-in **LISTEN/NOTIFY** wakes so jobs and workflow steps start in
-  milliseconds instead of on the next poll tick; polling remains the
-  self-healing fallback.
+- Opt-in **LISTEN/NOTIFY** wakes so jobs start in milliseconds instead of on
+  the next poll tick; polling remains the self-healing fallback.
+- **Extensions** — libraries built on the queue (`pgmq_workflow`) plug in
+  through `PgQueue.Extension`: supervised children, notifier channels and
+  pruning, plus the worker hook `on_discard/2`.
 - Inline / manual **test modes** with `assert_enqueued` helpers.
 
 ## Adopting PgQueue in a host app
@@ -57,9 +59,8 @@ Oban instance with `PgQueue`.
 
    A queue is `name: concurrency`, or `name: [concurrency: n, fifo: true]`
    for strict-FIFO claiming — dedicate `fifo` queues to `PgQueue.Chain`
-   workloads. Other keys: `notify_throttle_ms` (default 250),
-   `workflow_rescue_interval` (rescue-poll cadence for dependency-gated jobs,
-   default 300s), `testing` (`:inline` / `:manual`).
+   workloads. Other keys: `notify_throttle_ms` (default 250), `extensions`
+   (see below), `testing` (`:inline` / `:manual`).
 
 3. Add `PgQueue.child_specs/0` to the supervision tree **after the repo**:
 
@@ -101,22 +102,34 @@ end
 
 `insert/1` honors the configured test mode (inline / manual / real enqueue).
 
-## Workflows and chains
+## Retries, timeouts and chains
 
-- **`PgQueue.Workflow`** — named-job dependency DAGs: `new`, `add`,
-  `add_workflow`, `insert`; fan-out / fan-in across queues; recorded outputs
-  (`get_recorded` / `all_recorded`); cascade policies (`on_cancelled:` /
-  `on_discarded:`); ops (`status`, `cancel_all`, `retry_failed`); a
-  `:unique_key` enforced by a unique index. Graph state lives in dedicated
-  `pgqueue.workflows` / `pgqueue.workflow_jobs` tables (installed by
-  `PgQueue.Migration`), not in messages — so gate checks are PK lookups and
-  archive pruning can't break a running workflow. Execution is event-driven:
-  a settling job decrements its dependents' `remaining_deps` in the same
-  transaction and wakes any that hit zero; polling is only the backstop.
+- **Backoff and timeouts** — `use PgQueue.Worker, backoff: [initial: 1,
+  factor: 2, max: 60, jitter: false]` shapes the retry delay (or define
+  `backoff/1`); `timeout: ms` (or `timeout/1`) kills an attempt that runs too
+  long, failing it with `{:error, {:timeout, ms}}`. Keep timeouts below the
+  queue's `job_timeout`.
 - **`PgQueue.Chain`** — strict per-partition FIFO
   (`chain: [by: [args: :key]]`, with `:hold` policies). Jobs are stamped with
   pgmq's `x-pgmq-group` header per partition; on a `fifo: true` queue the
   producer claims one in-flight message per group.
+
+## Extensions
+
+A library built on the queue plugs in without the queue knowing about it:
+
+```elixir
+config :pgqueue, PgQueue, extensions: [PgWorkflow.Extension]
+```
+
+A `PgQueue.Extension` can contribute children (started by
+`PgQueue.child_specs/0` before the producers and notifier), LISTEN channels
+`PgQueue.Notifier` dispatches to it, and pruning work for `PgQueue.Pruner`.
+Its workers can react to a final discard with `on_discard/2`, which runs
+before the message is archived (a raise leaves it claimed for redelivery).
+`PgQueue.encode/1` / `decode/2` and `PgQueue.Pgmq.queue_table/1` /
+`archive_table/1` are public for extensions that enqueue or query on their
+own.
 
 ## Module map
 
@@ -125,11 +138,12 @@ end
 | `PgQueue` | Engine: `insert/1`, job execution, retry/backoff, `drain_queue/2`, `child_specs/0`. |
 | `PgQueue.Pgmq` | Thin client over pgmq's `pgmq.*` functions (send/read/delete/archive/set_vt/metrics); adds Oban-style terminal `status`/`meta` and a `snooze`. |
 | `PgQueue.Worker` / `PgQueue.Job` | `Oban.Worker`-style behaviour + job struct. |
-| `PgQueue.Workflow` / `PgQueue.Chain` / `PgQueue.Snooze` | Workflow DAGs, FIFO chains, snooze semantics. |
+| `PgQueue.Chain` / `PgQueue.Snooze` | FIFO chains, snooze semantics. |
+| `PgQueue.Extension` | Hooks for libraries built on the queue (children, notifier channels, pruning). |
 | `PgQueue.Producer` / `PgQueue.Pruner` | Per-queue poller + top-up dispatch; archive trimming. |
 | `PgQueue.Notifier` | Opt-in LISTEN/NOTIFY wakes. |
 | `PgQueue.Initializer` | Creates configured queues at boot. |
-| `PgQueue.Migration` | Installs vendored pgmq + workflow tables; creates/drops queues. |
+| `PgQueue.Migration` | Installs vendored pgmq; creates/drops queues. |
 | `PgQueue.Testing` | `with_testing_mode/2`, `assert_enqueued/1`, `refute_enqueued/1`, `all_enqueued/1`. |
 | `mix pgqueue.install` | Standalone pgmq install task. |
 
@@ -145,8 +159,8 @@ mix test apps/pgqueue/test
 
 In host apps, set `config :pgqueue, PgQueue, testing: :inline` to run jobs
 synchronously at enqueue time, or use `PgQueue.Testing.assert_enqueued/1`
-under `:manual`. `PgQueue.drain_queue/1` runs whole single-queue workflow
-graphs to completion (wakes fire in-drain).
+under `:manual`. `PgQueue.drain_queue/2` runs a queue's jobs synchronously
+(with `with_scheduled: true`, gated and scheduled ones too).
 
 See [`CLAUDE.md`](CLAUDE.md) for the full configuration reference and internal
 semantics.
