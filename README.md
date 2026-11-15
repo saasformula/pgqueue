@@ -150,6 +150,9 @@ end
   - **Error handlers** (LangGraph's node error handlers): a worker's
     `handle_error/2` turns a final failure into a handled completion that
     routes to compensation.
+  - **Visualization** (LangGraph's `draw_mermaid()`): `to_mermaid/2` renders
+    a built workflow, or an inserted one with live states, as a Mermaid
+    flowchart.
 - **`PgQueue.Chain`** — strict per-partition FIFO
   (`chain: [by: [args: :key]]`, with `:hold` policies). Jobs are stamped with
   pgmq's `x-pgmq-group` header per partition; on a `fifo: true` queue the

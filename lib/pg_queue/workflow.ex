@@ -291,6 +291,14 @@ defmodule PgQueue.Workflow do
   killed — the queue settles it when it discards the message, so dependents
   never wait on a job that cannot run again.
 
+  ## Visualization
+
+  `to_mermaid/2` renders a workflow as a [Mermaid](https://mermaid.js.org)
+  flowchart — LangGraph's `draw_mermaid()`: the graph as built (start/end,
+  sub-workflows as subgraphs, a router's edges dotted, breakpoints dashed), or
+  an inserted workflow as it stands (jobs colored by state, the routes taken
+  thick, sent jobs hanging off their sender).
+
   ## Operating on a running workflow
 
       Workflow.status(workflow_id)
@@ -374,6 +382,7 @@ defmodule PgQueue.Workflow do
   alias PgQueue.Pgmq
   alias PgQueue.Snooze
   alias PgQueue.Workflow.Callback
+  alias PgQueue.Workflow.Mermaid
   alias PgQueue.Workflow.Overwrite
   alias PgQueue.Workflow.Reducer
 
@@ -1702,6 +1711,77 @@ defmodule PgQueue.Workflow do
          ]) do
       %{rows: [[loops, limit]]} -> max((limit || @default_recursion_limit) - loops, 0)
       %{rows: []} -> nil
+    end
+  end
+
+  @doc """
+  Render the workflow as a [Mermaid](https://mermaid.js.org) flowchart —
+  LangGraph's `draw_mermaid()` — to paste in a doc or a PR, or render in a
+  dashboard.
+
+  A built `%Workflow{}` renders its graph as defined: `start`/`end` nodes,
+  sub-workflows as subgraphs, a router's edges dotted (conditional),
+  breakpoints dashed. An inserted workflow — its id or any member job, or the
+  struct with `live: true` — renders as it stands: each job colored by its
+  state, the edges a routing job chose thick and the ones it passed over
+  dotted, sent jobs hanging off their sender. Returns `nil` for an unknown
+  workflow.
+  """
+  @spec to_mermaid(target(), keyword()) :: String.t() | nil
+  def to_mermaid(target, opts \\ [])
+
+  def to_mermaid(%__MODULE__{} = workflow, opts) do
+    if Keyword.get(opts, :live, false),
+      do: live_mermaid(workflow.id),
+      else: static_mermaid(workflow)
+  end
+
+  def to_mermaid(target, _opts), do: live_mermaid(resolve_id(target))
+
+  defp static_mermaid(workflow) do
+    workflow
+    |> ordered_nodes()
+    |> Enum.map(fn node ->
+      %{
+        name: node.name,
+        deps: expand_deps(node.deps, workflow),
+        conditional: not is_nil(node.router),
+        routes: nil,
+        sent_by: nil,
+        state: nil,
+        breakpoints: node.breakpoints
+      }
+    end)
+    |> Mermaid.render()
+  end
+
+  defp live_mermaid(workflow_id) do
+    case fetch_views(workflow_id) do
+      [] ->
+        nil
+
+      views ->
+        %{rows: rows} =
+          query!(
+            "SELECT name FROM pgqueue.workflow_jobs WHERE workflow_id = $1 AND router IS NOT NULL",
+            [workflow_id]
+          )
+
+        routers = MapSet.new(rows, fn [name] -> name end)
+
+        views
+        |> Enum.map(fn view ->
+          %{
+            name: view.name,
+            deps: view.deps,
+            conditional: MapSet.member?(routers, view.name),
+            routes: view.routes,
+            sent_by: view.sent_by,
+            state: state_atom(view),
+            breakpoints: view.breakpoints
+          }
+        end)
+        |> Mermaid.render()
     end
   end
 
