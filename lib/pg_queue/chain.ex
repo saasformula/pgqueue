@@ -3,7 +3,7 @@ defmodule PgQueue.Chain do
   Run related `PgQueue` jobs strictly one-after-another — the pgmq-backed
   counterpart of Oban Pro's chained execution, with no Oban involved.
 
-  Where a `PgQueue.Workflow` wires up *specific* jobs with explicit
+  Where a workflow (see pgmq_workflow) wires up *specific* jobs with explicit
   dependencies, a chain serializes an open-ended *stream* of independently
   enqueued jobs that share an attribute. A job will not run while any
   **earlier** job in its chain (lower pgmq `msg_id` on the same queue) is still

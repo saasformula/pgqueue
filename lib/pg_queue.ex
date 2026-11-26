@@ -29,13 +29,25 @@ defmodule PgQueue do
   strict-FIFO claiming: its producer reads with `PgQueue.Pgmq.read_grouped_head/3`
   — at most one in-flight message per `x-pgmq-group` — instead of plain reads.
   `PgQueue.Chain` workers stamp that group automatically per partition, and
-  `PgQueue.Workflow` jobs get a unique group each (no accidental serialization);
+  jobs that set their own group (as `pgmq_workflow` does, one per job) keep it;
   bare `PgQueue.Worker` jobs on a fifo queue share pgmq's default group and so
   serialize — dedicate fifo queues to chained workloads.
 
   The host app adds `PgQueue.child_specs/0` to its supervision tree (after its
   repo) to start the producers, pruner and task supervisor. `PgQueue.Migration`
   creates the queue tables in the configured schema.
+
+  ## Extensions
+
+  Libraries built on the queue — the workflow engine in
+  [pgmq_workflow](https://github.com/saasformula/pgmq_workflow) is one — plug
+  in through `PgQueue.Extension` instead of the queue knowing about them:
+
+      config :pgqueue, PgQueue, extensions: [PgWorkflow.Extension]
+
+  An extension can contribute supervised children, LISTEN channels the
+  `PgQueue.Notifier` dispatches to it, and pruning work; its workers can react
+  to final discards with `c:PgQueue.Worker.on_discard/2`.
   """
 
   require Logger
@@ -56,8 +68,6 @@ defmodule PgQueue do
   @default_job_timeout 300
   @default_prune_max_age 60 * 60 * 24 * 7
   @default_prune_interval 60 * 60 * 1_000
-  @default_backoff_base 5
-  @max_backoff 300
 
   # ── Enqueuing ──
 
@@ -222,6 +232,7 @@ defmodule PgQueue do
     * `{:error, reason}` → retried, or discarded past `max_attempts`
     * a raise / exit / throw → logged with its stacktrace (which Oban preserves
       on the failed job) and reported as `{:error, _}`, so it retries
+    * running past the worker's `timeout/1` → killed, `{:error, {:timeout, ms}}`
     * any other value → logged as a warning and treated as success, exactly like
       Oban, since re-running a deterministic non-error return can never succeed
 
@@ -243,6 +254,13 @@ defmodule PgQueue do
   end
 
   def run_job(%Job{worker: worker} = job) do
+    case run_timeout(worker, job) do
+      :infinity -> perform(job)
+      ms -> perform_within(job, ms)
+    end
+  end
+
+  defp perform(%Job{worker: worker} = job) do
     resolve_perform(worker.perform(job), worker)
   rescue
     exception ->
@@ -250,6 +268,37 @@ defmodule PgQueue do
   catch
     kind, reason ->
       {:error, crash(worker, kind, reason, __STACKTRACE__)}
+  end
+
+  defp run_timeout(worker, job) do
+    if Code.ensure_loaded?(worker) and function_exported?(worker, :timeout, 1),
+      do: worker.timeout(job),
+      else: :infinity
+  end
+
+  # A worker's timeout/1 bounds the attempt: it runs in a linked task that is
+  # killed once the time is up, failing the attempt like any error. The
+  # caller's testing mode travels with it (the sandbox follows $callers).
+  defp perform_within(%Job{} = job, ms) do
+    mode = Process.get(@testing_mode_key)
+
+    task =
+      Task.async(fn ->
+        if mode, do: Process.put(@testing_mode_key, mode)
+        perform(job)
+      end)
+
+    case Task.yield(task, ms) || Task.shutdown(task, :brutal_kill) do
+      {:ok, outcome} ->
+        outcome
+
+      {:exit, reason} ->
+        {:error, {:exit, reason}}
+
+      nil ->
+        Logger.warning("PgQueue: #{inspect(job.worker)} timed out after #{ms}ms")
+        {:error, {:timeout, ms}}
+    end
   end
 
   # Map a worker's return value to an outcome tuple. Multiple clauses (rather than
@@ -324,12 +373,16 @@ defmodule PgQueue do
         inspect(reason)
     )
 
+    # The worker's on_discard/2 runs first: should it fail, the message stays
+    # claimed and its redelivery discards it again, instead of an archived
+    # message leaving whatever the hook keeps in sync behind.
+    on_discard(job, reason)
     Pgmq.archive(queue, job.id, "discarded", %{reason: describe(reason), attempts: attempt})
     :discarded
   end
 
   defp retry_or_discard(queue, %Job{} = job, reason) do
-    backoff = backoff_seconds(job.attempt)
+    backoff = backoff_seconds(job)
 
     Logger.info(
       "PgQueue: #{inspect(job.worker)} attempt #{job.attempt}/#{job.max_attempts} " <>
@@ -351,8 +404,8 @@ defmodule PgQueue do
   With `with_scheduled: true` (Oban's option of the same name), scheduled,
   snoozed and retry-backoff jobs are made visible again before every pass, and
   passes repeat until the queue is empty — this is how tests drive
-  `PgQueue.Workflow`/`PgQueue.Chain` graphs to completion, since gated jobs
-  re-snooze until their dependencies finish. A job that never stops snoozing
+  `PgQueue.Chain` (and gated extension jobs) to completion, since gated jobs
+  re-snooze until what they wait on finishes. A job that never stops snoozing
   (e.g. a held chain) would loop forever, so passes are bounded by `:max_passes`.
 
   ## Options
@@ -405,7 +458,10 @@ defmodule PgQueue do
 
   # ── Serialization ──
 
-  @doc false
+  @doc """
+  The pgmq message payload for `job` — what `insert/1` sends: its worker,
+  args, `max_attempts` and meta. For extensions that enqueue jobs themselves.
+  """
   @spec encode(Job.t()) :: map()
   def encode(%Job{} = job) do
     %{
@@ -416,7 +472,10 @@ defmodule PgQueue do
     }
   end
 
-  @doc false
+  @doc """
+  Rebuilds the `PgQueue.Job` a claimed pgmq `message` carries (the inverse of
+  `encode/1`, plus the claim's `msg_id`, `read_ct` and `enqueued_at`).
+  """
   @spec decode(atom(), Pgmq.message()) :: Job.t()
   def decode(queue, %{
         msg_id: msg_id,
@@ -484,14 +543,16 @@ defmodule PgQueue do
         {Pruner,
          queues: Keyword.keys(queues),
          max_age: Keyword.get(config(), :prune_max_age, @default_prune_max_age),
-         interval: Keyword.get(config(), :prune_interval, @default_prune_interval)}
+         interval: Keyword.get(config(), :prune_interval, @default_prune_interval),
+         extensions: PgQueue.Extension.configured()}
 
       notifier =
         if Keyword.get(config(), :notify, false) do
           [
             {Notifier,
              queues: Keyword.keys(queues),
-             throttle_ms: Keyword.get(config(), :notify_throttle_ms, 250)}
+             throttle_ms: Keyword.get(config(), :notify_throttle_ms, 250),
+             extensions: PgQueue.Extension.configured()}
           ]
         else
           []
@@ -501,8 +562,9 @@ defmodule PgQueue do
       # and notifier read them, so the enqueue path never creates on demand.
       initializer = {Initializer, queues: Keyword.keys(queues)}
 
-      [initializer, {Registry, keys: :unique, name: PgQueue.Registry}, pruner | producers] ++
-        notifier
+      # Extension children start before the notifier that dispatches to them.
+      [initializer, {Registry, keys: :unique, name: PgQueue.Registry}] ++
+        PgQueue.Extension.child_specs(config()) ++ [pruner | producers] ++ notifier
     end
   end
 
@@ -534,10 +596,24 @@ defmodule PgQueue do
 
   # ── Helpers ──
 
-  # Exponential backoff with jitter, capped — the shape of Oban's default backoff.
-  defp backoff_seconds(attempt) do
-    capped = min(trunc(@default_backoff_base * :math.pow(2, attempt - 1)), @max_backoff)
-    capped + :rand.uniform(@default_backoff_base)
+  # The worker's backoff/1 (see PgQueue.Worker), falling back to the default
+  # exponential backoff with jitter — the shape of Oban's — for a worker that
+  # does not define one (or no longer exists), or one that raises.
+  defp backoff_seconds(%Job{worker: worker} = job) do
+    if worker_exports?(worker, :backoff, 1),
+      do: worker.backoff(job),
+      else: PgQueue.Worker.backoff_seconds(job.attempt)
+  rescue
+    _error -> PgQueue.Worker.backoff_seconds(job.attempt)
+  end
+
+  defp on_discard(%Job{worker: worker} = job, reason) do
+    if worker_exports?(worker, :on_discard, 2), do: worker.on_discard(job, reason)
+  end
+
+  defp worker_exports?(worker, function, arity) do
+    is_atom(worker) and Code.ensure_loaded?(worker) and
+      function_exported?(worker, function, arity)
   end
 
   defp new_summary, do: %{completed: 0, cancelled: 0, discarded: 0, retried: 0, snoozed: 0}

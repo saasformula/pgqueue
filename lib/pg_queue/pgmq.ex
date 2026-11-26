@@ -212,8 +212,8 @@ defmodule PgQueue.Pgmq do
   them), so `archived/1` can report the outcome.
 
   The stamp only lands when the archived message has no status yet — first stamp
-  wins. So when a job is archived externally (e.g. `PgQueue.Workflow.cancel_all/2`
-  cancelling a workflow) while it is executing, the job's own late outcome cannot
+  wins. So when a job is archived externally (e.g. an extension cancelling a
+  whole workflow) while it is executing, the job's own late outcome cannot
   overwrite the cancellation. Returns whether *this* call moved the message to
   the archive (`false` when it was already gone).
   """
@@ -303,8 +303,8 @@ defmodule PgQueue.Pgmq do
 
   @doc """
   The NOTIFY channel pgmq uses for inserts on `queue` — also poked by
-  `notify/1` for non-insert wake-ups (e.g. `PgQueue.Workflow` making a
-  suspended dependent visible), so listeners need exactly one channel per queue.
+  `notify/1` for non-insert wake-ups (e.g. an extension making a suspended job
+  visible), so listeners need exactly one channel per queue.
   """
   @spec notify_channel(queue()) :: String.t()
   def notify_channel(queue), do: "pgmq.#{queue_table(to_string(queue))}.INSERT"
@@ -390,8 +390,7 @@ defmodule PgQueue.Pgmq do
   @doc """
   Queued messages on `queue` whose JSON contains `match` (jsonb `@>` containment,
   so nested fragments like `%{"meta" => %{"workflow_id" => id}}` work), FIFO by
-  `msg_id`. Powers the `PgQueue.Workflow` sibling scan and the `PgQueue.Chain`
-  predecessor gate.
+  `msg_id`. Powers the `PgQueue.Chain` predecessor gate.
 
   ## Options
     * `:before` - only messages with `msg_id` lower than this
@@ -456,7 +455,7 @@ defmodule PgQueue.Pgmq do
   message carrying `message` as its payload, preserving the archived row's
   `read_ct`, `enqueued_at` and `headers` (so retry accounting and FIFO grouping
   survive the round-trip). Returns `{:ok, new_msg_id}`, or `:error` when
-  `msg_id` is not in the archive. Powers `PgQueue.Workflow.retry_failed/2`.
+  `msg_id` is not in the archive — e.g. to retry a discarded job.
   """
   @spec requeue_archived(queue(), integer(), map()) :: {:ok, integer()} | :error
   def requeue_archived(queue, msg_id, message) when is_map(message) do
@@ -550,14 +549,16 @@ defmodule PgQueue.Pgmq do
 
   defp config, do: Application.get_env(:pgqueue, PgQueue, [])
 
-  # pgmq names the per-queue tables `q_<name>` / `a_<name>` in the `pgmq` schema.
-  # The name is validated because it is interpolated into the identifier.
-  # Public (undocumented) so PgQueue.Workflow can compose targeted queries
-  # without re-owning identifier safety.
-  @doc false
+  @doc """
+  The name of `queue`'s message table in the `pgmq` schema (`q_<name>`), for
+  extensions composing their own queries against it. The queue name is
+  validated, since it is interpolated into an identifier.
+  """
+  @spec queue_table(queue()) :: String.t()
   def queue_table(queue), do: "q_" <> safe_name!(queue)
 
-  @doc false
+  @doc "The name of `queue`'s archive table in the `pgmq` schema (`a_<name>`); see `queue_table/1`."
+  @spec archive_table(queue()) :: String.t()
   def archive_table(queue), do: "a_" <> safe_name!(queue)
 
   defp safe_name!(queue) do

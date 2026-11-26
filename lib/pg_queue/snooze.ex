@@ -1,9 +1,10 @@
 defmodule PgQueue.Snooze do
   @moduledoc """
-  Computes how long a gated job should snooze, shared by `PgQueue.Workflow` and
-  `PgQueue.Chain`.
+  Computes how long a gated job should snooze — used by `PgQueue.Chain`, and
+  public for extensions that gate jobs the same way (pgmq_workflow's
+  dependency gate).
 
-  Both gate execution by returning `{:snooze, seconds}` until the job is ready.
+  A gate returns `{:snooze, seconds}` until the job is ready.
   A fixed re-check interval would busy-poll: a job waiting on a dependency
   scheduled for tomorrow would wake thousands of times. `until_ready/2` instead
   snoozes until the earliest blocker could next change state:

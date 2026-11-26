@@ -20,6 +20,27 @@ defmodule PgQueue.Worker do
 
   `use` also defines `new/1,2`, which builds an unsaved `PgQueue.Job` to enqueue
   with `PgQueue.insert/1`.
+
+  ## Retries and timeouts
+
+  A failed attempt is retried after `backoff/1` seconds — exponential with
+  jitter, shaped by the `:backoff` option (LangGraph's `RetryPolicy`
+  intervals):
+
+      use PgQueue.Worker, backoff: [initial: 1, factor: 2, max: 60, jitter: false]
+
+  `initial` (default `5`) seconds before the first retry, multiplied by
+  `factor` (`2`) per attempt up to `max` (`300`), plus up to `initial` random
+  seconds when `jitter` (`true`). Or define `backoff/1` outright, as with Oban.
+
+  `timeout: ms` (or a `timeout/1` definition) bounds each attempt: past it the
+  run is killed and fails with `{:error, {:timeout, ms}}`, retried or discarded
+  like any failure. Keep it below the queue's `job_timeout` (the visibility
+  timeout), or the message is claimed again while the first run still goes.
+  Default `:infinity`.
+
+  A worker can also define `on_discard/2`, called when the queue gives up on a
+  job, right before its message is archived `discarded` (see the callback).
   """
 
   alias PgQueue.Job
@@ -34,9 +55,29 @@ defmodule PgQueue.Worker do
 
   @callback perform(Job.t()) :: result()
 
+  @doc "Seconds to wait before retrying the job's failed attempt (`job.attempt`)."
+  @callback backoff(Job.t()) :: non_neg_integer()
+
+  @doc "How long an attempt may run, in milliseconds, or `:infinity`."
+  @callback timeout(Job.t()) :: timeout()
+
+  @doc """
+  Called when the queue gives up on the job — its last attempt failed,
+  crashed, timed out, or its task died before acking — right before the
+  message is archived `discarded`. For bookkeeping a run could not do itself
+  (an extension settling state it keeps for the job). Raising leaves the
+  message claimed, so it is redelivered and the discard tried again. Not
+  called for a job that returns `{:discard, reason}` itself.
+  """
+  @callback on_discard(Job.t(), reason :: term()) :: any()
+
+  @optional_callbacks backoff: 1, timeout: 1, on_discard: 2
+
   defmacro __using__(opts) do
     queue = Keyword.get(opts, :queue, :default)
     max_attempts = Keyword.get(opts, :max_attempts, 20)
+    backoff = Keyword.get(opts, :backoff, [])
+    timeout = Keyword.get(opts, :timeout, :infinity)
 
     quote do
       @behaviour PgQueue.Worker
@@ -67,6 +108,33 @@ defmodule PgQueue.Worker do
           schedule_in: Keyword.get(opts, :schedule_in)
         }
       end
+
+      @impl PgQueue.Worker
+      def backoff(%PgQueue.Job{attempt: attempt}) do
+        PgQueue.Worker.backoff_seconds(attempt, unquote(backoff))
+      end
+
+      @impl PgQueue.Worker
+      def timeout(%PgQueue.Job{}), do: unquote(timeout)
+
+      defoverridable backoff: 1, timeout: 1
     end
+  end
+
+  @doc """
+  Exponential backoff with optional jitter for `attempt` (1-based): `initial`
+  seconds, times `factor` per further attempt, capped at `max`, plus up to
+  `initial` random seconds with `jitter`. See "Retries and timeouts".
+  """
+  @spec backoff_seconds(pos_integer() | nil, keyword()) :: non_neg_integer()
+  def backoff_seconds(attempt, opts \\ []) do
+    initial = Keyword.get(opts, :initial, 5)
+    factor = Keyword.get(opts, :factor, 2)
+    cap = Keyword.get(opts, :max, 300)
+    delay = min(trunc(initial * :math.pow(factor, max(attempt || 1, 1) - 1)), cap)
+
+    if Keyword.get(opts, :jitter, true) and initial > 0,
+      do: delay + :rand.uniform(ceil(initial)),
+      else: delay
   end
 end

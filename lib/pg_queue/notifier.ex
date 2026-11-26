@@ -1,9 +1,9 @@
 defmodule PgQueue.Notifier do
   @moduledoc """
   LISTENs on each configured queue's pgmq notify channel and nudges that
-  queue's `PgQueue.Producer` to dispatch immediately — so a fresh job (or a
-  `PgQueue.Workflow` dependent the engine just woke) starts in milliseconds
-  instead of waiting out the next poll tick. With notifications doing the
+  queue's `PgQueue.Producer` to dispatch immediately — so a fresh job (or one
+  an extension just made visible) starts in milliseconds instead of waiting
+  out the next poll tick. With notifications doing the
   heavy lifting, `:poll_interval` can be raised to a lazy rescue cadence and
   idle polling all but disappears.
 
@@ -12,6 +12,9 @@ defmodule PgQueue.Notifier do
   (`PgQueue.Pgmq.enable_notify/2`, throttled to `:notify_throttle_ms`) and
   opens one dedicated `Postgrex.Notifications` connection built from the
   configured repo's connection options.
+
+  It also LISTENs on each `PgQueue.Extension`'s `notify_channels/0` and hands
+  their notifications to the extension's `handle_notification/2`.
 
   Notifications are best-effort by design: the connection auto-reconnects, and
   producers keep polling regardless, so a dropped notification only costs the
@@ -40,7 +43,8 @@ defmodule PgQueue.Notifier do
       queues: queues,
       throttle_ms: Keyword.get(opts, :throttle_ms, 250),
       sync_connect: Keyword.get(opts, :sync_connect, false),
-      channels: Map.new(queues, fn queue -> {Pgmq.notify_channel(queue), queue} end)
+      channels: Map.new(queues, fn queue -> {Pgmq.notify_channel(queue), queue} end),
+      extension_channels: extension_channels(Keyword.get(opts, :extensions, []))
     }
 
     {:ok, state, {:continue, :setup}}
@@ -62,7 +66,7 @@ defmodule PgQueue.Notifier do
       |> Keyword.merge(auto_reconnect: true, sync_connect: state.sync_connect)
       |> Postgrex.Notifications.start_link()
 
-    Enum.each(state.channels, fn {channel, _queue} ->
+    Enum.each(Map.keys(state.channels) ++ Map.keys(state.extension_channels), fn channel ->
       case Postgrex.Notifications.listen(conn, channel) do
         {:ok, _ref} -> :ok
         {:eventually, _ref} -> :ok
@@ -73,6 +77,13 @@ defmodule PgQueue.Notifier do
   end
 
   @impl true
+  def handle_info({:notification, _pid, _ref, channel, payload}, state)
+      when is_map_key(state.extension_channels, channel) do
+    extension = Map.fetch!(state.extension_channels, channel)
+    dispatch(extension, channel, payload)
+    {:noreply, state}
+  end
+
   def handle_info({:notification, _pid, _ref, channel, _payload}, state) do
     with queue when not is_nil(queue) <- Map.get(state.channels, channel),
          [{pid, _value} | _rest] <- Registry.lookup(PgQueue.Registry, {:producer, queue}) do
@@ -85,6 +96,24 @@ defmodule PgQueue.Notifier do
   end
 
   def handle_info(_msg, state), do: {:noreply, state}
+
+  defp extension_channels(extensions) do
+    for extension <- extensions,
+        PgQueue.Extension.exports?(extension, :notify_channels, 0),
+        channel <- extension.notify_channels(),
+        into: %{},
+        do: {channel, extension}
+  end
+
+  # An extension's failure must not take the queue wake-ups down with it.
+  defp dispatch(extension, channel, payload) do
+    extension.handle_notification(channel, payload)
+  rescue
+    error ->
+      Logger.warning(
+        "PgQueue.Notifier: #{inspect(extension)} failed on #{channel}: #{inspect(error)}"
+      )
+  end
 
   # The trigger DDL can race with another node booting at the same moment;
   # losing that race is harmless (the winner installed the same trigger), and
