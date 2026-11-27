@@ -56,6 +56,12 @@ defmodule PgQueue.Chain do
       use PgQueue.Chain,
         chain: [by: [args: :account_id], on_cancelled: :hold, on_discarded: :hold]
 
+  A hold reads the predecessor's archived record, so it needs the default
+  `ack: :archive`: a chained worker cannot combine `ack: :delete` with a
+  `:hold` policy (it fails to compile), and a single job enqueued with
+  `ack: :delete` leaves no record to hold on — the chain moves past it as
+  under `:ignore`.
+
   ## How it works (and how it differs from Oban Pro)
 
   Ordering is enforced at **execution**: a job looks for any earlier message
@@ -89,7 +95,8 @@ defmodule PgQueue.Chain do
 
   ## Options
 
-  Passed to `use PgQueue.Chain` (`:queue` and `:max_attempts` are forwarded to
+  Passed to `use PgQueue.Chain` (`:queue`, `:max_attempts` and the other
+  `PgQueue.Worker` options, such as `:ack`, are forwarded to
   `use PgQueue.Worker`):
 
     * `:chain` — a keyword list configuring the chain: `:by`, `:on_cancelled`,
@@ -109,6 +116,7 @@ defmodule PgQueue.Chain do
   @doc false
   defmacro __using__(opts) do
     {chain_opts, worker_opts} = Keyword.split(opts, [:chain, :wait])
+    validate_hold_ack!(chain_opts, worker_opts)
 
     quote location: :keep do
       use PgQueue.Worker, unquote(worker_opts)
@@ -128,6 +136,17 @@ defmodule PgQueue.Chain do
       def perform(%PgQueue.Job{} = job) do
         PgQueue.Chain.__perform__(__MODULE__, job, @__chain_opts__)
       end
+    end
+  end
+
+  # A `:hold` policy finds terminal predecessors in the archive, which a
+  # deleted message never reaches — the combination would silently ignore.
+  defp validate_hold_ack!(chain_opts, worker_opts) do
+    if Keyword.get(worker_opts, :ack) == :delete and
+         holding_statuses(Keyword.get(chain_opts, :chain, [])) != [] do
+      raise ArgumentError,
+            "PgQueue.Chain: an :on_cancelled/:on_discarded :hold policy needs archived " <>
+              "predecessors, so it cannot be combined with ack: :delete"
     end
   end
 

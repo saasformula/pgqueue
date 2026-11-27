@@ -11,6 +11,11 @@ defmodule PgQueue.Testing do
         {:ok, job} = MyApp.enqueue_something()
         assert_enqueued(worker: MyApp.SomeJob, args: %{id: job.id})
       end)
+
+  These helpers look at jobs still on the queue, so a job's `ack` setting
+  does not change what they see before it runs. After it finishes, a job
+  enqueued with `ack: :delete` is gone from the queue and leaves no row for
+  `PgQueue.Pgmq.archived/1` either — assert on its effects instead.
   """
 
   import ExUnit.Assertions

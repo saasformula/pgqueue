@@ -11,6 +11,9 @@ defmodule PgQueue do
       `max_attempts` (pgmq's `read_ct`) is reached, then archived as `discarded`;
     * **cancellation** — a worker returning `{:cancel, reason}` archives the job
       as `cancelled` and never retries it;
+    * **archive or delete** — a finished job's message is archived as its record
+      by default, or deleted outright for a job enqueued with `ack: :delete`
+      (see "Acknowledgement" in `PgQueue.Worker`);
     * **inline testing** — with `testing: :inline`, `insert/1` runs the job
       synchronously at enqueue time, exactly like Oban's inline test mode.
 
@@ -339,22 +342,24 @@ defmodule PgQueue do
   end
 
   @doc """
-  Applies a `run_job/1` outcome to the queue: archives terminal jobs, reschedules
-  retries with backoff, and discards jobs that have exhausted `max_attempts`.
+  Applies a `run_job/1` outcome to the queue: acknowledges terminal jobs,
+  reschedules retries with backoff, and discards jobs that have exhausted
+  `max_attempts`. A terminal job's message is archived with its outcome, or
+  deleted when the job carries `ack: :delete`.
   """
   @spec apply_result(atom(), Job.t(), tuple()) :: atom()
   def apply_result(queue, %Job{} = job, outcome) do
     case outcome do
       {:ok, _value} ->
-        Pgmq.archive(queue, job.id, "completed")
+        acknowledge(queue, job, "completed", %{})
         :completed
 
       {:cancel, reason} ->
-        Pgmq.archive(queue, job.id, "cancelled", %{reason: describe(reason)})
+        acknowledge(queue, job, "cancelled", %{reason: describe(reason)})
         :cancelled
 
       {:discard, reason} ->
-        Pgmq.archive(queue, job.id, "discarded", %{reason: describe(reason)})
+        acknowledge(queue, job, "discarded", %{reason: describe(reason)})
         :discarded
 
       {:snooze, seconds} ->
@@ -374,10 +379,10 @@ defmodule PgQueue do
     )
 
     # The worker's on_discard/2 runs first: should it fail, the message stays
-    # claimed and its redelivery discards it again, instead of an archived
+    # claimed and its redelivery discards it again, instead of an acknowledged
     # message leaving whatever the hook keeps in sync behind.
     on_discard(job, reason)
-    Pgmq.archive(queue, job.id, "discarded", %{reason: describe(reason), attempts: attempt})
+    acknowledge(queue, job, "discarded", %{reason: describe(reason), attempts: attempt})
     :discarded
   end
 
@@ -392,6 +397,17 @@ defmodule PgQueue do
     Pgmq.set_vt(queue, job.id, backoff)
     :retried
   end
+
+  # A finished job's message is archived with its outcome — the only record a
+  # plain job has — or, under `ack: :delete`, removed outright. Both are no-ops
+  # on a message that already left the queue (an extension archived it
+  # externally, or the producer's :DOWN fallback re-applies an outcome), so
+  # the first acknowledgement stands either way.
+  defp acknowledge(queue, %Job{ack: :delete} = job, _status, _meta),
+    do: Pgmq.delete(queue, job.id)
+
+  defp acknowledge(queue, %Job{} = job, status, meta),
+    do: Pgmq.archive(queue, job.id, status, meta)
 
   # ── Draining (synchronous processing; used by tests and maintenance) ──
 
@@ -460,17 +476,26 @@ defmodule PgQueue do
 
   @doc """
   The pgmq message payload for `job` — what `insert/1` sends: its worker,
-  args, `max_attempts` and meta. For extensions that enqueue jobs themselves.
+  args, `max_attempts` and meta, plus `"ack" => "delete"` for a job that is
+  deleted rather than archived when it finishes (the default, `:archive`,
+  is left out, so such payloads are unchanged). For extensions that enqueue
+  jobs themselves.
   """
   @spec encode(Job.t()) :: map()
   def encode(%Job{} = job) do
-    %{
-      "worker" => to_string(job.worker),
-      "args" => job.args,
-      "max_attempts" => job.max_attempts,
-      "meta" => job.meta || %{}
-    }
+    put_ack(
+      %{
+        "worker" => to_string(job.worker),
+        "args" => job.args,
+        "max_attempts" => job.max_attempts,
+        "meta" => job.meta || %{}
+      },
+      job.ack
+    )
   end
+
+  defp put_ack(payload, :archive), do: payload
+  defp put_ack(payload, :delete), do: Map.put(payload, "ack", "delete")
 
   @doc """
   Rebuilds the `PgQueue.Job` a claimed pgmq `message` carries (the inverse of
@@ -491,9 +516,16 @@ defmodule PgQueue do
       max_attempts: message["max_attempts"] || 20,
       attempt: read_ct,
       enqueued_at: enqueued_at,
+      ack: to_ack(message["ack"]),
       meta: message["meta"] || %{}
     }
   end
+
+  # Anything but an explicit "delete" archives — messages from before the
+  # setting existed, and any value this node does not recognize, keep the
+  # record rather than lose it.
+  defp to_ack("delete"), do: :delete
+  defp to_ack(_other), do: :archive
 
   # Workers are compiled modules, so their atoms already exist —
   # `to_existing_atom` avoids the unbounded-atom risk of `to_atom` on stored
