@@ -373,7 +373,12 @@ defmodule PgQueue.Pgmq do
     end
   end
 
-  @doc "Archived (terminal) messages on `queue`, most-recently-archived first."
+  @doc """
+  Archived (terminal) messages on `queue`, most-recently-archived first.
+
+  Jobs enqueued with `ack: :delete` never appear here: their message is
+  deleted when they finish, leaving no archive row.
+  """
   @spec archived(queue()) :: [map()]
   def archived(queue) do
     name = to_string(queue)

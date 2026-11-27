@@ -22,6 +22,8 @@ Oban instance with `PgQueue`.
 - Retries with exponential backoff (Oban-style `max_attempts`, a per-worker
   `backoff:` shape or `backoff/1`), per-attempt `timeout:`, plus
   `{:cancel, _}`, `{:discard, _}`, and attempt-neutral `{:snooze, _}`.
+- Finished jobs are archived as their record by default, or deleted outright
+  per worker or per job (`ack: :delete`) when the record lives elsewhere.
 - Poison-message safety: a job whose worker module no longer exists fails
   through the normal retry/discard path (a newer node can still claim it
   mid-rolling-deploy), and an undecodable message is archived `discarded` at
@@ -102,13 +104,21 @@ end
 
 `insert/1` honors the configured test mode (inline / manual / real enqueue).
 
-## Retries, timeouts and chains
+## Retries, timeouts, acknowledgement and chains
 
 - **Backoff and timeouts** — `use PgQueue.Worker, backoff: [initial: 1,
   factor: 2, max: 60, jitter: false]` shapes the retry delay (or define
   `backoff/1`); `timeout: ms` (or `timeout/1`) kills an attempt that runs too
   long, failing it with `{:error, {:timeout, ms}}`. Keep timeouts below the
   queue's `job_timeout`.
+- **Archive or delete** — a finished job (completed, cancelled or discarded)
+  is archived with its outcome by default and kept for `prune_max_age`.
+  `use PgQueue.Worker, ack: :delete`, or `MyWorker.new(args, ack: :delete)`
+  per job (overriding the worker either way), deletes its message instead —
+  for jobs whose record lives elsewhere or whose payload should not be kept.
+  The setting travels in the message; retries and snoozes are unchanged,
+  `on_discard/2` still runs first, and undecodable messages are always
+  archived. Deleted jobs never show up in `PgQueue.Pgmq.archived/1`.
 - **`PgQueue.Chain`** — strict per-partition FIFO
   (`chain: [by: [args: :key]]`, with `:hold` policies). Jobs are stamped with
   pgmq's `x-pgmq-group` header per partition; on a `fifo: true` queue the
