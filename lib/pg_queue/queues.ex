@@ -2,12 +2,13 @@ defmodule PgQueue.Queues do
   @moduledoc false
 
   # The `queues:` config, parsed. An entry is `name: concurrency` or
-  # `name: [concurrency: n, fifo: bool, poll_interval: ms]`; a key ending in
-  # `*` is a prefix entry, covering every queue whose name starts with what
-  # comes before the `*` (`"wf_*": 5`). Exact entries are started at boot by
-  # `PgQueue.child_specs/0`; prefix entries by `PgQueue.Discovery`, which asks
-  # `prefix_match/2` for a queue's options. An exact entry wins over any prefix
-  # entry, and the longest prefix wins between prefix entries.
+  # `name: [concurrency: n, fifo: bool, poll_interval: ms]`. An entry whose
+  # options carry `prefix:` is a prefix entry: its key is just a name for the
+  # group, and it covers every queue whose name starts with the prefix
+  # (`workflows: [prefix: "wf_", concurrency: 5]`). Exact entries are started
+  # at boot by `PgQueue.child_specs/0`; prefix entries by `PgQueue.Discovery`,
+  # which asks `prefix_match/2` for a queue's options. An exact entry wins over
+  # any prefix entry, and the longest prefix wins between prefix entries.
 
   @type opts :: [
           concurrency: non_neg_integer(),
@@ -20,15 +21,19 @@ defmodule PgQueue.Queues do
   @spec parse!([{atom() | String.t(), non_neg_integer() | keyword()}]) :: t()
   def parse!(entries) do
     {prefixes, exact} =
-      entries
-      |> Enum.map(fn {key, value} -> {key, normalize!(key, value)} end)
-      |> Enum.split_with(fn {key, _opts} -> prefix_key?(key) end)
+      Enum.split_with(entries, fn {_key, value} ->
+        is_list(value) and Keyword.has_key?(value, :prefix)
+      end)
 
     prefixes =
       prefixes
-      |> Enum.map(fn {key, opts} -> {key |> to_string() |> String.trim_trailing("*"), opts} end)
+      |> Enum.map(fn {key, value} -> {key, prefix!(key, value), normalize!(key, value)} end)
+      |> tap(&reject_shared_prefixes!/1)
+      |> Enum.map(fn {_key, prefix, opts} -> {prefix, opts} end)
       # Longest first, so the first prefix that matches is the most specific.
       |> Enum.sort_by(fn {prefix, _opts} -> byte_size(prefix) end, :desc)
+
+    exact = Enum.map(exact, fn {key, value} -> {key, normalize!(key, value)} end)
 
     %{exact: exact, prefixes: prefixes}
   end
@@ -44,20 +49,29 @@ defmodule PgQueue.Queues do
     Enum.find_value(prefixes, fn {prefix, opts} -> String.starts_with?(queue, prefix) && opts end)
   end
 
-  defp prefix_key?(key) do
-    key = to_string(key)
+  defp prefix!(key, value) do
+    case Keyword.fetch!(value, :prefix) do
+      prefix when is_binary(prefix) and prefix != "" ->
+        prefix
 
-    case String.split(key, "*") do
-      [_name] ->
-        false
-
-      [_prefix, ""] ->
-        true
-
-      _star_elsewhere ->
+      other ->
         raise ArgumentError,
-              "invalid queue entry #{inspect(key)}: a `*` may only end a prefix entry, as in \"wf_*\""
+              "invalid queue entry #{inspect(key)}: :prefix must be a non-empty string, got: #{inspect(other)}"
     end
+  end
+
+  # Two entries with one prefix would leave which options apply to chance.
+  defp reject_shared_prefixes!(prefixes) do
+    prefixes
+    |> Enum.group_by(fn {_key, prefix, _opts} -> prefix end, fn {key, _prefix, _opts} -> key end)
+    |> Enum.each(fn
+      {_prefix, [_one]} ->
+        :ok
+
+      {prefix, keys} ->
+        raise ArgumentError,
+              "queue entries #{Enum.map_join(keys, ", ", &inspect/1)} share the prefix #{inspect(prefix)}"
+    end)
   end
 
   # A concurrency of 0 is a queue this instance provisions, notifies and

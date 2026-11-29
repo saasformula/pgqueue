@@ -64,12 +64,17 @@ First adopter: `helpdesk`, which replaced its Oban instance with `PgQueue`.
    one. Other keys: `notify_throttle_ms` (default 250), `queue_scan_interval`
    (see below), `extensions` (see below), `testing` (`:inline` / `:manual`).
 
-   **Queues created at runtime.** A key ending in `*` covers every queue
-   whose name starts with the rest of the key, including queues created after
-   boot (one per workflow, tenant or integration):
+   **Queues created at runtime.** An entry with a `:prefix` option covers
+   every queue whose name starts with that string, including queues created
+   after boot (one per workflow, tenant or integration). Its key only names
+   the group:
 
    ```elixir
-   queues: [default: 10, "wf_*": [concurrency: 5, poll_interval: 30_000], wf_3f9a2c1b: 2]
+   queues: [
+     default: 10,
+     workflows: [prefix: "wf_", concurrency: 5, poll_interval: 30_000],
+     wf_3f9a2c1b: 2
+   ]
    ```
 
    An exact entry wins over a prefix entry, and the longest prefix wins.

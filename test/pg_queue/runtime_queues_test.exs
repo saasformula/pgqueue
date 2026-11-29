@@ -37,8 +37,8 @@ defmodule PgQueue.RuntimeQueuesTest do
       queues =
         Queues.parse!([
           {:default, 10},
-          {:"rtq_*", 5},
-          {:"rtq_big_*", [concurrency: 8, poll_interval: 30_000]},
+          {:rtq, [prefix: "rtq_", concurrency: 5]},
+          {:rtq_big, [prefix: "rtq_big_", concurrency: 8, poll_interval: 30_000]},
           {"rtq_one", 2}
         ])
 
@@ -57,11 +57,15 @@ defmodule PgQueue.RuntimeQueuesTest do
       assert Queues.prefix_match(queues, "other") == nil
     end
 
-    test "a * anywhere but at the end is a config error" do
-      for key <- [:"rtq_*_x", :"rtq_**", :"*rtq"] do
-        assert_raise ArgumentError, ~r/may only end a prefix entry/, fn ->
-          Queues.parse!([{key, 1}])
+    test "the prefix must be a non-empty string, and no two entries may share one" do
+      for prefix <- ["", :rtq_, nil] do
+        assert_raise ArgumentError, ~r/:prefix must be a non-empty string/, fn ->
+          Queues.parse!(rtq: [prefix: prefix])
         end
+      end
+
+      assert_raise ArgumentError, ~r/entries :a, :b share the prefix "rtq_"/, fn ->
+        Queues.parse!(a: [prefix: "rtq_"], b: [prefix: "rtq_", concurrency: 2])
       end
     end
 
@@ -83,18 +87,21 @@ defmodule PgQueue.RuntimeQueuesTest do
         refute Enum.any?(specs, &match?(%{id: PgQueue.QueueSupervisor}, &1))
       end)
 
-      with_config([queues: [default: 10, "rtq_*": 3], testing: nil], fn ->
-        specs = PgQueue.child_specs()
+      with_config(
+        [queues: [default: 10, rtq: [prefix: "rtq_", concurrency: 3]], testing: nil],
+        fn ->
+          specs = PgQueue.child_specs()
 
-        # The initializer creates no queue for the prefix entry, and only the
-        # exact entry gets a producer at boot.
-        assert {PgQueue.Initializer, queues: [:default]} in specs
-        assert [:default] == for({Producer, opts} <- specs, do: opts[:queue])
+          # The initializer creates no queue for the prefix entry, and only the
+          # exact entry gets a producer at boot.
+          assert {PgQueue.Initializer, queues: [:default]} in specs
+          assert [:default] == for({Producer, opts} <- specs, do: opts[:queue])
 
-        assert Enum.any?(specs, &match?(%{id: PgQueue.QueueSupervisor}, &1))
-        assert [opts] = for({Discovery, opts} <- specs, do: opts)
-        assert opts[:scan_interval] == 30_000
-      end)
+          assert Enum.any?(specs, &match?(%{id: PgQueue.QueueSupervisor}, &1))
+          assert [opts] = for({Discovery, opts} <- specs, do: opts)
+          assert opts[:scan_interval] == 30_000
+        end
+      )
     end
 
     test "an entry's poll_interval overrides the global one" do
@@ -133,7 +140,10 @@ defmodule PgQueue.RuntimeQueuesTest do
     test "starts each matching queue with the longest prefix's options" do
       Enum.each(~w(rtq_a rtq_big_b other_c), &Pgmq.create/1)
 
-      start_discovery("rtq_*": 3, "rtq_big_*": [concurrency: 7, poll_interval: 45_000])
+      start_discovery(
+        rtq: [prefix: "rtq_", concurrency: 3],
+        rtq_big: [prefix: "rtq_big_", concurrency: 7, poll_interval: 45_000]
+      )
 
       assert running() == ["rtq_a", "rtq_big_b"]
       assert %{concurrency: 3, poll_interval: 60_000} = producer_state("rtq_a")
@@ -142,7 +152,7 @@ defmodule PgQueue.RuntimeQueuesTest do
 
     test "runs the jobs on a queue it started" do
       Pgmq.create("rtq_jobs")
-      start_discovery("rtq_*": 1)
+      start_discovery(rtq: [prefix: "rtq_", concurrency: 1])
 
       with_testing_mode(:manual, fn ->
         PgQueue.insert(Echo.new(%{"n" => 1}, queue: "rtq_jobs"))
@@ -159,14 +169,14 @@ defmodule PgQueue.RuntimeQueuesTest do
         "INSERT INTO pgmq.meta (queue_name, is_partitioned, is_unlogged) VALUES ('rtq-odd', false, false)"
       )
 
-      start_discovery(rtq_exact: 1, "rtq*": 1)
+      start_discovery(rtq_exact: 1, rtq: [prefix: "rtq", concurrency: 1])
 
       assert running() == []
     end
 
     test "stops the producer of a dropped queue and leaves the others running" do
       Enum.each(~w(rtq_keep rtq_drop), &Pgmq.create/1)
-      discovery = start_discovery("rtq_*": 1)
+      discovery = start_discovery(rtq: [prefix: "rtq_", concurrency: 1])
       keep = producer("rtq_keep")
 
       Pgmq.drop("rtq_drop")
@@ -178,7 +188,7 @@ defmodule PgQueue.RuntimeQueuesTest do
     end
 
     test "starts a created queue at once, without waiting for a scan" do
-      discovery = start_discovery("rtq_*": 1)
+      discovery = start_discovery(rtq: [prefix: "rtq_", concurrency: 1])
       assert running() == []
 
       Pgmq.create("rtq_new")
@@ -193,7 +203,9 @@ defmodule PgQueue.RuntimeQueuesTest do
     # transaction, it is still delivered at commit.
     test "a queue dropped before it is started stays dropped" do
       notifier = start_supervised!({PgQueue.Notifier, queues: [], discovery: true})
-      discovery = start_discovery(["rtq_*": [concurrency: 1, fifo: true]], notify: true)
+
+      discovery =
+        start_discovery([rtq: [prefix: "rtq_", concurrency: 1, fifo: true]], notify: true)
 
       Discovery.queue_created("rtq_gone")
       :sys.get_state(discovery)
@@ -218,7 +230,7 @@ defmodule PgQueue.RuntimeQueuesTest do
 
       notifier = start_supervised!({PgQueue.Notifier, queues: [], discovery: true})
       Pgmq.create("rtq_again")
-      discovery = start_discovery(["rtq_*": 1], notify: true)
+      discovery = start_discovery([rtq: [prefix: "rtq_", concurrency: 1]], notify: true)
       :sys.get_state(notifier)
       pid = producer("rtq_again")
       assert triggers.() == [[1]]
@@ -238,7 +250,7 @@ defmodule PgQueue.RuntimeQueuesTest do
 
     test "starts its queues again as soon as the supervisor is back" do
       Enum.each(~w(rtq_one rtq_two), &Pgmq.create/1)
-      start_discovery("rtq_*": 1)
+      start_discovery(rtq: [prefix: "rtq_", concurrency: 1])
       old = producer("rtq_one")
 
       # Idle first: a producer killed in the middle of a read would take the
@@ -266,11 +278,11 @@ defmodule PgQueue.RuntimeQueuesTest do
 
     test "a restart starts no queue twice" do
       Pgmq.create("rtq_once")
-      start_discovery("rtq_*": 1)
+      start_discovery(rtq: [prefix: "rtq_", concurrency: 1])
       pid = producer("rtq_once")
 
       stop_supervised!(Discovery)
-      start_discovery("rtq_*": 1)
+      start_discovery(rtq: [prefix: "rtq_", concurrency: 1])
 
       assert producer("rtq_once") == pid
       assert DynamicSupervisor.count_children(PgQueue.QueueSupervisor).active == 1
@@ -290,7 +302,7 @@ defmodule PgQueue.RuntimeQueuesTest do
         start_supervised!({PgQueue.Notifier, queues: [], discovery: true, sync_connect: true})
 
       Pgmq.create("rtq_ping")
-      discovery = start_discovery(["rtq_*": 1], notify: true)
+      discovery = start_discovery([rtq: [prefix: "rtq_", concurrency: 1]], notify: true)
       channel = Pgmq.notify_channel("rtq_ping")
 
       assert %{channels: %{^channel => "rtq_ping"}, listens: %{^channel => _ref}} =
@@ -379,7 +391,7 @@ defmodule PgQueue.RuntimeQueuesTest do
 
     test "the notifier hands a created queue's name to discovery" do
       notifier = start_supervised!({PgQueue.Notifier, queues: [], discovery: true})
-      discovery = start_discovery("rtq_*": 1)
+      discovery = start_discovery(rtq: [prefix: "rtq_", concurrency: 1])
 
       Pgmq.create("rtq_told")
 
@@ -396,7 +408,7 @@ defmodule PgQueue.RuntimeQueuesTest do
 
     test "the pruner trims the archive of a queue discovery started" do
       Pgmq.create("rtq_old")
-      start_discovery("rtq_*": 1)
+      start_discovery(rtq: [prefix: "rtq_", concurrency: 1])
 
       {:ok, msg_id} = Pgmq.send("rtq_old", %{"x" => 1})
       Pgmq.archive("rtq_old", msg_id, "completed")

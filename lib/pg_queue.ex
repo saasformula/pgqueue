@@ -44,14 +44,19 @@ defmodule PgQueue do
 
   ## Queues created at runtime
 
-  A key ending in `*` is a prefix entry: it covers every queue whose name
-  starts with the rest of the key, including queues created after boot (one
-  per workflow, tenant or integration), with the same options as any entry:
+  An entry with a `:prefix` option is a prefix entry: it covers every queue
+  whose name starts with that string, including queues created after boot (one
+  per workflow, tenant or integration), with the same options as any entry.
+  Its key only names the group:
 
-      queues: [default: 10, "wf_*": [concurrency: 5, poll_interval: 30_000], wf_3f9a2c1b: 2]
+      queues: [
+        default: 10,
+        workflows: [prefix: "wf_", concurrency: 5, poll_interval: 30_000],
+        wf_3f9a2c1b: 2
+      ]
 
   An exact entry wins over a prefix entry, and the longest prefix wins between
-  prefix entries; a `*` anywhere but at the end raises. `PgQueue.Discovery`
+  prefix entries; two entries with the same prefix raise. `PgQueue.Discovery`
   starts a producer for each matching queue when it appears: within
   `queue_scan_interval` (default `:timer.seconds(30)`) of its creation, or at
   once on every instance with `notify: true` when it was created through

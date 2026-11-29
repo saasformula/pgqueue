@@ -1,7 +1,7 @@
 defmodule PgQueue.Discovery do
   @moduledoc """
   Reads the queues created at runtime whose name matches a prefix entry in the
-  `queues:` config, such as `"wf_*": 5`.
+  `queues:` config, such as `workflows: [prefix: "wf_", concurrency: 5]`.
 
   `PgQueue.child_specs/0` starts it, with `PgQueue.QueueSupervisor`, only when
   the config has a prefix entry. It lists the database's queues
