@@ -10,8 +10,8 @@ defmodule Mix.Tasks.Pgqueue.Install do
       mix pgqueue.install
 
   Normally the host app's migration installs pgmq (via `PgQueue.Migration.up/1`);
-  this task is for installing/upgrading it standalone — e.g. a dev/staging box or
-  a DBA-run step. In a release (no Mix), use
+  this task is for installing it standalone — e.g. a dev/staging box or a
+  DBA-run step. In a release (no Mix), use
   `bin/my_app eval "PgQueue.Migration.install_pgmq(MyApp.Repo)"` instead.
   """
 
@@ -21,10 +21,7 @@ defmodule Mix.Tasks.Pgqueue.Install do
 
   @impl Mix.Task
   def run(_args) do
-    repo =
-      :pgqueue
-      |> Application.fetch_env!(PgQueue)
-      |> Keyword.fetch!(:repo)
+    repo = PgQueue.Config.repo()
 
     {:ok, _} = Application.ensure_all_started(:ecto_sql)
     {:ok, _} = repo.start_link(pool_size: 2)

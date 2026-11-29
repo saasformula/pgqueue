@@ -29,8 +29,8 @@ defmodule PgQueue.MixProject do
 
   defp aliases do
     [
-      # The suite's own repo (see test/support/test_repo.ex); the database is
-      # shared with the other apps' test repos, so create is usually a no-op.
+      # The suite's own repo (see test/support/test_repo.ex): create its database
+      # if it is not there yet.
       test: ["ecto.create --quiet -r PgQueue.TestRepo", "test"]
     ]
   end

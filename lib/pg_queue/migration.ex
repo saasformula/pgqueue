@@ -40,9 +40,6 @@ defmodule PgQueue.Migration do
   pgqueue.install`, or — as a last resort — with psql directly:
 
       psql "$DATABASE_URL" -f priv/sql/pgmq.sql
-
-  Configured queues are provisioned at boot by `PgQueue.Initializer`, so listing
-  them in `up/1` is optional — it just provisions them up front at deploy time.
   """
 
   @doc """

@@ -24,8 +24,7 @@ defmodule PgQueue.Worker do
   ## Retries and timeouts
 
   A failed attempt is retried after `backoff/1` seconds — exponential with
-  jitter, shaped by the `:backoff` option (LangGraph's `RetryPolicy`
-  intervals):
+  jitter, shaped by the `:backoff` option:
 
       use PgQueue.Worker, backoff: [initial: 1, factor: 2, max: 60, jitter: false]
 
@@ -98,9 +97,15 @@ defmodule PgQueue.Worker do
 
   @optional_callbacks backoff: 1, timeout: 1, on_discard: 2
 
+  @default_max_attempts 20
+
+  @doc "The retry limit of a job whose worker (or message) states none."
+  @spec default_max_attempts() :: pos_integer()
+  def default_max_attempts, do: @default_max_attempts
+
   defmacro __using__(opts) do
     queue = Keyword.get(opts, :queue, :default)
-    max_attempts = Keyword.get(opts, :max_attempts, 20)
+    max_attempts = Keyword.get(opts, :max_attempts, @default_max_attempts)
     backoff = Keyword.get(opts, :backoff, [])
     timeout = Keyword.get(opts, :timeout, :infinity)
     ack = validate_ack!(Keyword.get(opts, :ack, :archive))

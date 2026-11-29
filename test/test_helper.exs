@@ -1,6 +1,5 @@
-# pgqueue's own suite runs against PgQueue.TestRepo, not a host app's repo:
-# point the library at it (replacing any host repo the umbrella config names)
-# while keeping the inline testing default.
+# pgqueue has no repo of its own: point it at the suite's PgQueue.TestRepo,
+# with inline testing as the default.
 Application.put_env(:pgqueue, PgQueue, repo: PgQueue.TestRepo, testing: :inline)
 
 {:ok, _} = PgQueue.TestRepo.start_link()

@@ -1,7 +1,8 @@
 defmodule PgQueue do
   @moduledoc """
-  A lightweight background-job system backed by a pgmq-style Postgres queue
-  (`PgQueue.Pgmq`), in the spirit of Oban but self-contained and dependency-light.
+  A lightweight background-job system backed by
+  [pgmq](https://github.com/pgmq/pgmq) (through `PgQueue.Pgmq`), in the spirit
+  of Oban but focused on scalability.
 
   It provides the behaviors most job systems need:
 
@@ -28,33 +29,30 @@ defmodule PgQueue do
         prune_max_age: 60 * 60 * 24 * 7,
         prune_interval: :timer.hours(1)
 
-  A queue is `name: concurrency`, or `name: [concurrency: n, fifo: true]` for
-  strict-FIFO claiming: its producer reads with `PgQueue.Pgmq.read_grouped_head/3`
-  — at most one in-flight message per `x-pgmq-group` — instead of plain reads.
-  `PgQueue.Chain` workers stamp that group automatically per partition, and
-  jobs that set their own group (as `pgmq_workflow` does, one per job) keep it;
-  bare `PgQueue.Worker` jobs on a fifo queue share pgmq's default group and so
-  serialize — dedicate fifo queues to chained workloads.
+  Only `:repo` is required; `PgQueue.Config` holds the default of every other
+  key.
 
-  The host app adds `PgQueue.child_specs/0` to its supervision tree (after its
-  repo) to start the producers, pruner and task supervisor. `PgQueue.Migration`
-  creates the queue tables in the configured schema.
+  A queue is `name: concurrency`, or `name: [concurrency: n, fifo: true]` for
+  strict-FIFO claiming: at most one in-flight message per `x-pgmq-group` (see
+  "FIFO queues" in `PgQueue.Chain`, whose workers stamp that group per
+  partition). Bare `PgQueue.Worker` jobs on a fifo queue share pgmq's default
+  group and so serialize — dedicate fifo queues to chained workloads.
+
+  The host app adds `PgQueue.child_specs/0` to its supervision tree, after its
+  repo. `PgQueue.Migration` installs pgmq, which keeps every queue's tables in
+  its own `pgmq` schema.
 
   ## Extensions
 
   Libraries built on the queue — the workflow engine in
   [pgmq_workflow](https://github.com/saasformula/pgmq_workflow) is one — plug
-  in through `PgQueue.Extension` instead of the queue knowing about them:
-
-      config :pgqueue, PgQueue, extensions: [PgWorkflow.Extension]
-
-  An extension can contribute supervised children, LISTEN channels the
-  `PgQueue.Notifier` dispatches to it, and pruning work; its workers can react
-  to final discards with `c:PgQueue.Worker.on_discard/2`.
+  in through `PgQueue.Extension` (`extensions: [PgWorkflow.Extension]`) instead
+  of the queue knowing about them.
   """
 
   require Logger
 
+  alias PgQueue.Config
   alias PgQueue.Initializer
   alias PgQueue.Job
   alias PgQueue.Notifier
@@ -66,11 +64,6 @@ defmodule PgQueue do
   # `PgQueue.Testing.with_testing_mode/2`. Mirrors Oban.Testing; production
   # never sets it.
   @testing_mode_key :pg_queue_testing_mode
-
-  @default_poll_interval 1_000
-  @default_job_timeout 300
-  @default_prune_max_age 60 * 60 * 24 * 7
-  @default_prune_interval 60 * 60 * 1_000
 
   # ── Enqueuing ──
 
@@ -100,8 +93,6 @@ defmodule PgQueue do
     end
   end
 
-  # Round-trip through JSON so nested atom keys/values become the strings the
-  # enqueued-then-decoded path would produce.
   defp json_normalize(map) when is_map(map), do: Jason.decode!(Jason.encode!(map))
 
   defp insert_enqueue(%Job{} = job, opts) do
@@ -513,7 +504,7 @@ defmodule PgQueue do
       queue: queue,
       worker: to_worker(message["worker"]),
       args: message["args"] || %{},
-      max_attempts: message["max_attempts"] || 20,
+      max_attempts: message["max_attempts"] || PgQueue.Worker.default_max_attempts(),
       attempt: read_ct,
       enqueued_at: enqueued_at,
       ack: to_ack(message["ack"]),
@@ -529,10 +520,9 @@ defmodule PgQueue do
 
   # Workers are compiled modules, so their atoms already exist —
   # `to_existing_atom` avoids the unbounded-atom risk of `to_atom` on stored
-  # data. A name with no live atom (the worker was renamed or removed, or only
-  # a newer node has it mid-rolling-deploy) stays a string: the job still
-  # decodes, and `run_job/1` fails it through the ordinary retry/discard path
-  # instead of the decode raising inside whatever process claimed the message.
+  # data. A name with no live atom stays a string, so the job still decodes and
+  # `run_job/1` fails it through the ordinary retry/discard path (see
+  # `PgQueue.Job`) instead of the decode raising in whatever process claimed it.
   defp to_worker(worker) when is_binary(worker) do
     String.to_existing_atom(worker)
   rescue
@@ -542,11 +532,11 @@ defmodule PgQueue do
   # ── Supervision / config ──
 
   @doc """
-  Child specs for the queue subsystem — the task supervisor, plus (unless in
-  test mode) the producer registry, one producer per configured queue, the
-  archive pruner, and — with `notify: true` — the `PgQueue.Notifier` that turns
-  polling into LISTEN/NOTIFY push. Add these to the host app's supervision tree
-  after its repo.
+  Child specs for the queue subsystem: the task supervisor, plus — outside the
+  `:inline` / `:manual` testing modes — the queue initializer, the producer
+  registry, each extension's children, the archive pruner, one producer per
+  configured queue and, with `notify: true`, the `PgQueue.Notifier`. Add them
+  to the host app's supervision tree after its repo.
   """
   @spec child_specs() :: [Supervisor.child_spec() | {module(), keyword()}]
   def child_specs do
@@ -557,9 +547,9 @@ defmodule PgQueue do
     if testing_mode() in [:inline, :manual] do
       []
     else
-      poll_interval = Keyword.get(config(), :poll_interval, @default_poll_interval)
-      job_timeout = Keyword.get(config(), :job_timeout, @default_job_timeout)
-      queues = configured_queues()
+      config = Config.all()
+      queues = configured_queues(config)
+      queue_names = Keyword.keys(queues)
 
       producers =
         for {queue, opts} <- queues do
@@ -567,24 +557,24 @@ defmodule PgQueue do
            queue: queue,
            concurrency: opts[:concurrency],
            fifo: opts[:fifo],
-           poll_interval: poll_interval,
-           job_timeout: job_timeout}
+           poll_interval: config[:poll_interval],
+           job_timeout: config[:job_timeout]}
         end
 
       pruner =
         {Pruner,
-         queues: Keyword.keys(queues),
-         max_age: Keyword.get(config(), :prune_max_age, @default_prune_max_age),
-         interval: Keyword.get(config(), :prune_interval, @default_prune_interval),
-         extensions: PgQueue.Extension.configured()}
+         queues: queue_names,
+         max_age: config[:prune_max_age],
+         interval: config[:prune_interval],
+         extensions: config[:extensions]}
 
       notifier =
-        if Keyword.get(config(), :notify, false) do
+        if config[:notify] do
           [
             {Notifier,
-             queues: Keyword.keys(queues),
-             throttle_ms: Keyword.get(config(), :notify_throttle_ms, 250),
-             extensions: PgQueue.Extension.configured()}
+             queues: queue_names,
+             throttle_ms: config[:notify_throttle_ms],
+             extensions: config[:extensions]}
           ]
         else
           []
@@ -592,19 +582,17 @@ defmodule PgQueue do
 
       # The initializer provisions every configured queue before the producers
       # and notifier read them, so the enqueue path never creates on demand.
-      initializer = {Initializer, queues: Keyword.keys(queues)}
+      initializer = {Initializer, queues: queue_names}
 
       # Extension children start before the notifier that dispatches to them.
       [initializer, {Registry, keys: :unique, name: PgQueue.Registry}] ++
-        PgQueue.Extension.child_specs(config()) ++ [pruner | producers] ++ notifier
+        PgQueue.Extension.child_specs(config) ++ [pruner | producers] ++ notifier
     end
   end
 
   # A queue configures as `name: concurrency` or `name: [concurrency: n, fifo: bool]`.
-  defp configured_queues do
-    config()
-    |> Keyword.get(:queues, [])
-    |> Enum.map(fn
+  defp configured_queues(config) do
+    Enum.map(config[:queues], fn
       {queue, concurrency} when is_integer(concurrency) ->
         {queue, [concurrency: concurrency, fifo: false]}
 
@@ -621,10 +609,8 @@ defmodule PgQueue do
   """
   @spec testing_mode() :: :inline | :manual | nil
   def testing_mode do
-    Process.get(@testing_mode_key) || Keyword.get(config(), :testing)
+    Process.get(@testing_mode_key) || Config.fetch!(:testing)
   end
-
-  defp config, do: Application.get_env(:pgqueue, __MODULE__, [])
 
   # ── Helpers ──
 

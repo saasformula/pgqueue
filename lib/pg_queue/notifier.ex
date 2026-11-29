@@ -3,9 +3,9 @@ defmodule PgQueue.Notifier do
   LISTENs on each configured queue's pgmq notify channel and nudges that
   queue's `PgQueue.Producer` to dispatch immediately — so a fresh job (or one
   an extension just made visible) starts in milliseconds instead of waiting
-  out the next poll tick. With notifications doing the
-  heavy lifting, `:poll_interval` can be raised to a lazy rescue cadence and
-  idle polling all but disappears.
+  out the next poll tick. With notifications doing the heavy lifting,
+  `:poll_interval` can be raised to a lazy rescue cadence and idle polling all
+  but disappears.
 
   Enabled by `config :pgqueue, PgQueue, notify: true` (see
   `PgQueue.child_specs/0`). On boot it turns on pgmq's per-queue insert trigger
@@ -25,6 +25,7 @@ defmodule PgQueue.Notifier do
 
   require Logger
 
+  alias PgQueue.Config
   alias PgQueue.Pgmq
 
   # Keys of a repo's config that a bare Postgrex connection understands.
@@ -41,7 +42,7 @@ defmodule PgQueue.Notifier do
 
     state = %{
       queues: queues,
-      throttle_ms: Keyword.get(opts, :throttle_ms, 250),
+      throttle_ms: Keyword.get(opts, :throttle_ms, Config.fetch!(:notify_throttle_ms)),
       sync_connect: Keyword.get(opts, :sync_connect, false),
       channels: Map.new(queues, fn queue -> {Pgmq.notify_channel(queue), queue} end),
       extension_channels: extension_channels(Keyword.get(opts, :extensions, []))
@@ -132,7 +133,7 @@ defmodule PgQueue.Notifier do
   # same way Ecto does — otherwise the notifications connection would silently
   # point at the driver defaults (wrong database, no notifications).
   defp conn_opts do
-    config = repo().config()
+    config = Config.repo().config()
 
     parsed_url =
       case Keyword.get(config, :url) do
@@ -143,11 +144,5 @@ defmodule PgQueue.Notifier do
     config
     |> Keyword.take(@conn_opt_keys)
     |> Keyword.merge(Keyword.take(parsed_url, @conn_opt_keys))
-  end
-
-  defp repo do
-    :pgqueue
-    |> Application.get_env(PgQueue, [])
-    |> Keyword.fetch!(:repo)
   end
 end
