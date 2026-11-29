@@ -261,10 +261,23 @@ defmodule PgQueue.Pgmq do
     end
   end
 
-  @doc "Deletes (acknowledges) a message without archiving it. Wraps `pgmq.delete`."
-  @spec delete(queue(), integer()) :: :ok
-  def delete(queue, msg_id) do
-    query!("SELECT pgmq.delete($1, $2::bigint)", [to_string(queue), msg_id])
+  @doc """
+  Deletes (acknowledges) a message without archiving it. Wraps `pgmq.delete`.
+
+  ## Options
+
+  `delete/3`, `archive/5`, `set_vt/4` and `snooze/4` all take:
+
+    * `:enqueued_at` - the claimed message's `enqueued_at`. The call then only
+      touches the message that has both this `msg_id` and this timestamp. A
+      queue that was dropped and created again under the same name numbers
+      its messages from 1 again, so a job still running from the old queue
+      would otherwise acknowledge whichever new message has its `msg_id`.
+  """
+  @spec delete(queue(), integer(), keyword()) :: :ok
+  def delete(queue, msg_id, opts \\ []) do
+    name = to_string(queue)
+    on_message(name, "pgmq.delete($1, $2::bigint)", [name, msg_id], opts)
     :ok
   end
 
@@ -278,32 +291,40 @@ defmodule PgQueue.Pgmq do
   wins. So when a job is archived externally (e.g. an extension cancelling a
   whole workflow) while it is executing, the job's own late outcome cannot
   overwrite the cancellation. Returns whether *this* call moved the message to
-  the archive (`false` when it was already gone).
+  the archive (`false` when it was already gone). Takes `:enqueued_at` (see
+  `delete/3`).
   """
-  @spec archive(queue(), integer(), String.t(), map()) :: boolean()
-  def archive(queue, msg_id, status, meta \\ %{}) do
+  @spec archive(queue(), integer(), String.t(), map(), keyword()) :: boolean()
+  def archive(queue, msg_id, status, meta \\ %{}, opts \\ []) do
     name = to_string(queue)
-    %{rows: [[archived_now?]]} = query!("SELECT pgmq.archive($1, $2::bigint)", [name, msg_id])
+    result = on_message(name, "pgmq.archive($1, $2::bigint)", [name, msg_id], opts)
 
     stamp = %{@status_key => status, @meta_key => meta}
+    {same_message, params} = same_message(opts, [msg_id, stamp])
 
     query!(
       "UPDATE pgmq.#{archive_table(name)} SET message = message || $2::jsonb " <>
-        "WHERE msg_id = $1 AND NOT (message ? '#{@status_key}')",
-      [msg_id, stamp]
+        "WHERE msg_id = $1 AND NOT (message ? '#{@status_key}')#{same_message}",
+      params
     )
 
-    archived_now?
+    match?(%{rows: [[true]]}, result)
   end
 
-  @doc "Reschedules a message to become visible `vt_seconds` from now. Wraps `pgmq.set_vt`."
-  @spec set_vt(queue(), integer(), number()) :: :ok
-  def set_vt(queue, msg_id, vt_seconds) do
-    query!("SELECT pgmq.set_vt($1, $2::bigint, $3::integer)", [
-      to_string(queue),
-      msg_id,
-      to_int(vt_seconds)
-    ])
+  @doc """
+  Reschedules a message to become visible `vt_seconds` from now. Wraps
+  `pgmq.set_vt`. Takes `:enqueued_at` (see `delete/3`).
+  """
+  @spec set_vt(queue(), integer(), number(), keyword()) :: :ok
+  def set_vt(queue, msg_id, vt_seconds, opts \\ []) do
+    name = to_string(queue)
+
+    on_message(
+      name,
+      "pgmq.set_vt($1, $2::bigint, $3::integer)",
+      [name, msg_id, to_int(vt_seconds)],
+      opts
+    )
 
     :ok
   end
@@ -313,20 +334,45 @@ defmodule PgQueue.Pgmq do
   bump the current claim added, so a snooze does not consume a retry attempt.
 
   pgmq has no snooze primitive, so this is `pgmq.set_vt` plus a `read_ct`
-  decrement on the queue table.
+  decrement on the queue table. Takes `:enqueued_at` (see `delete/3`).
   """
-  @spec snooze(queue(), integer(), number()) :: :ok
-  def snooze(queue, msg_id, vt_seconds) do
+  @spec snooze(queue(), integer(), number(), keyword()) :: :ok
+  def snooze(queue, msg_id, vt_seconds, opts \\ []) do
     name = to_string(queue)
-
-    query!("SELECT pgmq.set_vt($1, $2::bigint, $3::integer)", [name, msg_id, to_int(vt_seconds)])
+    set_vt(name, msg_id, vt_seconds, opts)
+    {same_message, params} = same_message(opts, [msg_id])
 
     query!(
-      "UPDATE pgmq.#{queue_table(name)} SET read_ct = GREATEST(read_ct - 1, 0) WHERE msg_id = $1",
-      [msg_id]
+      "UPDATE pgmq.#{queue_table(name)} SET read_ct = GREATEST(read_ct - 1, 0) " <>
+        "WHERE msg_id = $1#{same_message}",
+      params
     )
 
     :ok
+  end
+
+  # Runs a pgmq function on message $2 of queue $1: on that `msg_id` alone, or,
+  # given `:enqueued_at`, only when the message is also the one enqueued then.
+  defp on_message(name, call, params, opts) do
+    case Keyword.get(opts, :enqueued_at) do
+      nil ->
+        query!("SELECT " <> call, params)
+
+      %DateTime{} = enqueued_at ->
+        query!(
+          "SELECT #{call} FROM pgmq.#{queue_table(name)} " <>
+            "WHERE msg_id = $2::bigint AND enqueued_at = $#{length(params) + 1}",
+          params ++ [enqueued_at]
+        )
+    end
+  end
+
+  # The same check for a statement on the queue's or archive's table.
+  defp same_message(opts, params) do
+    case Keyword.get(opts, :enqueued_at) do
+      nil -> {"", params}
+      %DateTime{} = at -> {" AND enqueued_at = $#{length(params) + 1}", params ++ [at]}
+    end
   end
 
   @doc """

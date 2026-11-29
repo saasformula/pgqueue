@@ -412,6 +412,64 @@ defmodule PgQueue.RuntimeQueuesTest do
     end
   end
 
+  describe "a queue dropped and created again under the same name" do
+    # The new queue numbers its messages from 1 again, so a job still running
+    # from the old one holds the msg_id of a message it never claimed.
+    test "a job from the old queue does not acknowledge a new message" do
+      Pgmq.create("rtq_reset")
+
+      for outcome <- [{:ok, :ok}, {:cancel, "stop"}, {:snooze, 60}, {:error, "boom"}] do
+        with_testing_mode(:manual, fn ->
+          PgQueue.insert(Echo.new(%{"old" => true}, queue: "rtq_reset"))
+        end)
+
+        [message] = Pgmq.read("rtq_reset", 60, 1)
+        old = PgQueue.decode("rtq_reset", message)
+
+        Pgmq.drop("rtq_reset")
+        Pgmq.create("rtq_reset")
+
+        with_testing_mode(:manual, fn ->
+          PgQueue.insert(Echo.new(%{"new" => true}, queue: "rtq_reset"))
+        end)
+
+        # Enqueued later: in the sandbox both share one transaction's now().
+        TestRepo.query!(
+          "UPDATE pgmq.q_rtq_reset SET enqueued_at = enqueued_at + interval '1 second'"
+        )
+
+        assert [%{msg_id: id, read_ct: 0, vt: vt}] = Pgmq.list("rtq_reset")
+        assert id == old.id
+
+        PgQueue.apply_result("rtq_reset", old, outcome)
+
+        assert [%{msg_id: ^id, read_ct: 0, vt: ^vt}] = Pgmq.list("rtq_reset")
+        assert Pgmq.archived("rtq_reset") == []
+
+        Pgmq.drop("rtq_reset")
+        Pgmq.create("rtq_reset")
+      end
+    end
+
+    test "an outcome still reaches the message that was claimed" do
+      Pgmq.create("rtq_same")
+
+      with_testing_mode(:manual, fn ->
+        PgQueue.insert(Echo.new(%{"n" => 1}, queue: "rtq_same"))
+        PgQueue.insert(Echo.new(%{"n" => 2}, queue: "rtq_same", ack: :delete))
+      end)
+
+      [first, second] = Pgmq.read("rtq_same", 60, 2)
+      assert PgQueue.execute("rtq_same", first) == :completed
+      assert PgQueue.execute("rtq_same", second) == :completed
+
+      assert Pgmq.list("rtq_same") == []
+
+      assert [%{status: "completed", message: %{"args" => %{"n" => 1}}}] =
+               Pgmq.archived("rtq_same")
+    end
+  end
+
   describe "PgQueue.Pgmq" do
     # Replacing the trigger takes the table's strongest lock, so a queue that
     # already has it is left alone.

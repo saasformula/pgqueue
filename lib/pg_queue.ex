@@ -192,15 +192,19 @@ defmodule PgQueue do
   # timeout and is discarded on a later claim.
   @doc false
   @spec discard_undecodable(Pgmq.queue(), Pgmq.message(), Exception.t()) :: :discarded
-  def discard_undecodable(queue, %{msg_id: msg_id}, error) do
+  def discard_undecodable(queue, %{msg_id: msg_id} = message, error) do
     Logger.error(
       "PgQueue: discarding undecodable message #{msg_id} on #{queue}: " <>
         Exception.message(error)
     )
 
-    Pgmq.archive(queue, msg_id, "discarded", %{
-      reason: "undecodable: " <> Exception.message(error)
-    })
+    Pgmq.archive(
+      queue,
+      msg_id,
+      "discarded",
+      %{reason: "undecodable: " <> Exception.message(error)},
+      same_message(message[:enqueued_at])
+    )
 
     :discarded
   rescue
@@ -389,7 +393,7 @@ defmodule PgQueue do
         :discarded
 
       {:snooze, seconds} ->
-        Pgmq.snooze(queue, job.id, seconds)
+        Pgmq.snooze(queue, job.id, seconds, same_message(job.enqueued_at))
         :snoozed
 
       {:error, reason} ->
@@ -420,7 +424,7 @@ defmodule PgQueue do
         "failed, retrying in #{backoff}s: #{inspect(reason)}"
     )
 
-    Pgmq.set_vt(queue, job.id, backoff)
+    Pgmq.set_vt(queue, job.id, backoff, same_message(job.enqueued_at))
     :retried
   end
 
@@ -430,10 +434,17 @@ defmodule PgQueue do
   # externally, or the producer's :DOWN fallback re-applies an outcome), so
   # the first acknowledgement stands either way.
   defp acknowledge(queue, %Job{ack: :delete} = job, _status, _meta),
-    do: Pgmq.delete(queue, job.id)
+    do: Pgmq.delete(queue, job.id, same_message(job.enqueued_at))
 
   defp acknowledge(queue, %Job{} = job, status, meta),
-    do: Pgmq.archive(queue, job.id, status, meta)
+    do: Pgmq.archive(queue, job.id, status, meta, same_message(job.enqueued_at))
+
+  # An outcome is applied to the message that was claimed, told by its
+  # `enqueued_at` as well as its `msg_id`: a queue dropped and created again
+  # under the same name numbers its messages from 1 again, and a job still
+  # running from the old queue must not acknowledge a new one.
+  defp same_message(%DateTime{} = enqueued_at), do: [enqueued_at: enqueued_at]
+  defp same_message(_unknown), do: []
 
   # ── Draining (synchronous processing; used by tests and maintenance) ──
 
