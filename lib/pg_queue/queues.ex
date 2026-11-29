@@ -9,11 +9,15 @@ defmodule PgQueue.Queues do
   # `prefix_match/2` for a queue's options. An exact entry wins over any prefix
   # entry, and the longest prefix wins between prefix entries.
 
-  @type opts :: [concurrency: pos_integer(), fifo: boolean(), poll_interval: pos_integer() | nil]
+  @type opts :: [
+          concurrency: non_neg_integer(),
+          fifo: boolean(),
+          poll_interval: pos_integer() | nil
+        ]
   @type t :: %{exact: [{atom() | String.t(), opts()}], prefixes: [{String.t(), opts()}]}
 
   @doc false
-  @spec parse!([{atom() | String.t(), pos_integer() | keyword()}]) :: t()
+  @spec parse!([{atom() | String.t(), non_neg_integer() | keyword()}]) :: t()
   def parse!(entries) do
     {prefixes, exact} =
       entries
@@ -56,7 +60,9 @@ defmodule PgQueue.Queues do
     end
   end
 
-  defp normalize!(_key, concurrency) when is_integer(concurrency) and concurrency > 0,
+  # A concurrency of 0 is a queue this instance provisions, notifies and
+  # prunes but never claims from (an enqueue-only node).
+  defp normalize!(_key, concurrency) when is_integer(concurrency) and concurrency >= 0,
     do: [concurrency: concurrency, fifo: false, poll_interval: nil]
 
   defp normalize!(_key, opts) when is_list(opts) do
@@ -69,6 +75,6 @@ defmodule PgQueue.Queues do
 
   defp normalize!(key, value) do
     raise ArgumentError,
-          "invalid queue entry #{inspect(key)}: expected a concurrency or a keyword list, got: #{inspect(value)}"
+          "invalid queue entry #{inspect(key)}: expected a concurrency (0 or more) or a keyword list, got: #{inspect(value)}"
   end
 end

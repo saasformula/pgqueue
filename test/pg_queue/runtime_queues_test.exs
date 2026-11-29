@@ -65,6 +65,17 @@ defmodule PgQueue.RuntimeQueuesTest do
       end
     end
 
+    test "a concurrency of 0 is a queue that is provisioned but never claimed" do
+      queues = Queues.parse!(default: 0, mailers: [concurrency: 0])
+
+      assert [default: [concurrency: 0, fifo: false, poll_interval: nil], mailers: _] =
+               queues.exact
+
+      assert_raise ArgumentError, ~r/invalid queue entry :default/, fn ->
+        Queues.parse!(default: -1)
+      end
+    end
+
     test "child_specs/0 starts discovery only with a prefix entry" do
       with_config([queues: [default: 10], testing: nil], fn ->
         specs = PgQueue.child_specs()
