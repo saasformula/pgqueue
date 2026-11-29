@@ -220,7 +220,7 @@ defmodule PgQueue.Notifier do
   defp refresh(%{channels: channels, throttle_ms: throttle_ms}) do
     for name <- Map.values(channels) |> Pgmq.notify_disabled() do
       queue = Map.get(channels, Pgmq.notify_channel(name))
-      enable_notify(queue, state.throttle_ms, create: false)
+      enable_notify(queue, throttle_ms, create: false)
       nudge(queue)
     end
 
