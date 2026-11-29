@@ -62,6 +62,10 @@ defmodule PgQueue.Pgmq do
   @status_key "__pgqueue_status"
   @meta_key "__pgqueue_meta"
 
+  # What `row_to_message/1` and `row_to_archived/1` decode, in column order.
+  @message_columns "msg_id, read_ct, enqueued_at, vt, message, headers"
+  @archive_columns "msg_id, read_ct, message, archived_at"
+
   # ── Queue provisioning ──
 
   @doc "Creates `queue` and its archive if absent (idempotent). Wraps `pgmq.create`."
@@ -154,16 +158,7 @@ defmodule PgQueue.Pgmq do
   one. For strict per-group ordering use `read_grouped_head/3`.
   """
   @spec read(queue(), number(), pos_integer()) :: [message()]
-  def read(queue, vt_seconds, qty) do
-    sql =
-      "SELECT msg_id, read_ct, enqueued_at, vt, message, headers " <>
-        "FROM pgmq.read($1, $2::integer, $3::integer)"
-
-    case soft_query(sql, [to_string(queue), to_int(vt_seconds), qty]) do
-      {:ok, %{rows: rows}} -> Enum.map(rows, &row_to_message/1)
-      :absent -> []
-    end
-  end
+  def read(queue, vt_seconds, qty), do: claim("read", queue, vt_seconds, qty)
 
   @doc """
   Claims at most **one message per FIFO group** — each group's head (lowest
@@ -177,15 +172,15 @@ defmodule PgQueue.Pgmq do
   share one default group. See https://pgmq.github.io/pgmq/latest/fifo-queues/.
   """
   @spec read_grouped_head(queue(), number(), pos_integer()) :: [message()]
-  def read_grouped_head(queue, vt_seconds, qty) do
-    sql =
-      "SELECT msg_id, read_ct, enqueued_at, vt, message, headers " <>
-        "FROM pgmq.read_grouped_head($1, $2::integer, $3::integer)"
+  def read_grouped_head(queue, vt_seconds, qty),
+    do: claim("read_grouped_head", queue, vt_seconds, qty)
 
-    case soft_query(sql, [to_string(queue), to_int(vt_seconds), qty]) do
-      {:ok, %{rows: rows}} -> Enum.map(rows, &row_to_message/1)
-      :absent -> []
-    end
+  # `pgmq.read` and `pgmq.read_grouped_head` share a signature and a row shape.
+  defp claim(function, queue, vt_seconds, qty) do
+    messages(
+      "SELECT #{@message_columns} FROM pgmq.#{function}($1, $2::integer, $3::integer)",
+      [to_string(queue), to_int(vt_seconds), qty]
+    )
   end
 
   @doc """
@@ -256,12 +251,10 @@ defmodule PgQueue.Pgmq do
   """
   @spec snooze(queue(), integer(), number()) :: :ok
   def snooze(queue, msg_id, vt_seconds) do
-    name = to_string(queue)
-
-    query!("SELECT pgmq.set_vt($1, $2::bigint, $3::integer)", [name, msg_id, to_int(vt_seconds)])
+    :ok = set_vt(queue, msg_id, vt_seconds)
 
     query!(
-      "UPDATE pgmq.#{queue_table(name)} SET read_ct = GREATEST(read_ct - 1, 0) WHERE msg_id = $1",
+      "UPDATE pgmq.#{queue_table(queue)} SET read_ct = GREATEST(read_ct - 1, 0) WHERE msg_id = $1",
       [msg_id]
     )
 
@@ -276,15 +269,10 @@ defmodule PgQueue.Pgmq do
   """
   @spec make_all_visible(queue()) :: non_neg_integer()
   def make_all_visible(queue) do
-    name = to_string(queue)
-
     sql =
-      "UPDATE pgmq.#{queue_table(name)} SET vt = clock_timestamp() WHERE vt > clock_timestamp()"
+      "UPDATE pgmq.#{queue_table(queue)} SET vt = clock_timestamp() WHERE vt > clock_timestamp()"
 
-    case soft_query(sql, []) do
-      {:ok, %{num_rows: num_rows}} -> num_rows
-      :absent -> 0
-    end
+    soft_query(sql).num_rows
   end
 
   # ── Insert notifications (LISTEN/NOTIFY) ──
@@ -310,7 +298,7 @@ defmodule PgQueue.Pgmq do
   visible), so listeners need exactly one channel per queue.
   """
   @spec notify_channel(queue()) :: String.t()
-  def notify_channel(queue), do: "pgmq.#{queue_table(to_string(queue))}.INSERT"
+  def notify_channel(queue), do: "pgmq.#{queue_table(queue)}.INSERT"
 
   @doc """
   Nudges any listener on `queue`'s notify channel to check the queue now.
@@ -325,9 +313,9 @@ defmodule PgQueue.Pgmq do
   @doc "Deletes every message on `queue`, returning the count removed. Wraps `pgmq.purge_queue`."
   @spec purge(queue()) :: non_neg_integer()
   def purge(queue) do
-    case soft_query("SELECT pgmq.purge_queue($1)", [to_string(queue)]) do
-      {:ok, %{rows: [[count]]}} -> count
-      :absent -> 0
+    case soft_query("SELECT pgmq.purge_queue($1)", [to_string(queue)]).rows do
+      [[count]] -> count
+      [] -> 0
     end
   end
 
@@ -345,8 +333,8 @@ defmodule PgQueue.Pgmq do
     sql =
       "SELECT queue_length, oldest_msg_age_sec, newest_msg_age_sec, total_messages FROM pgmq.metrics($1)"
 
-    case soft_query(sql, [to_string(queue)]) do
-      {:ok, %{rows: [[length, oldest, newest, total]]}} ->
+    case soft_query(sql, [to_string(queue)]).rows do
+      [[length, oldest, newest, total]] ->
         %{
           queue_length: length,
           oldest_msg_age_sec: oldest || 0,
@@ -354,7 +342,7 @@ defmodule PgQueue.Pgmq do
           total_messages: total
         }
 
-      :absent ->
+      [] ->
         %{queue_length: 0, oldest_msg_age_sec: 0, newest_msg_age_sec: 0, total_messages: 0}
     end
   end
@@ -364,16 +352,7 @@ defmodule PgQueue.Pgmq do
   @doc "Every message currently on `queue` (visible or not), oldest first by `msg_id`."
   @spec list(queue()) :: [message()]
   def list(queue) do
-    name = to_string(queue)
-
-    sql =
-      "SELECT msg_id, read_ct, enqueued_at, vt, message, headers " <>
-        "FROM pgmq.#{queue_table(name)} ORDER BY msg_id"
-
-    case soft_query(sql, []) do
-      {:ok, %{rows: rows}} -> Enum.map(rows, &row_to_message/1)
-      :absent -> []
-    end
+    messages("SELECT #{@message_columns} FROM pgmq.#{queue_table(queue)} ORDER BY msg_id")
   end
 
   @doc """
@@ -384,15 +363,10 @@ defmodule PgQueue.Pgmq do
   """
   @spec archived(queue()) :: [map()]
   def archived(queue) do
-    name = to_string(queue)
-
-    sql =
-      "SELECT msg_id, read_ct, message, archived_at FROM pgmq.#{archive_table(name)} ORDER BY archived_at DESC, msg_id DESC"
-
-    case soft_query(sql, []) do
-      {:ok, %{rows: rows}} -> Enum.map(rows, &row_to_archived/1)
-      :absent -> []
-    end
+    archived_messages(
+      "SELECT #{@archive_columns} FROM pgmq.#{archive_table(queue)} " <>
+        "ORDER BY archived_at DESC, msg_id DESC"
+    )
   end
 
   @doc """
@@ -405,18 +379,13 @@ defmodule PgQueue.Pgmq do
   """
   @spec queued_matching(queue(), map(), keyword()) :: [message()]
   def queued_matching(queue, match, opts \\ []) when is_map(match) do
-    name = to_string(queue)
     {before_sql, params} = before_filter(Keyword.get(opts, :before), [match])
 
-    sql =
-      "SELECT msg_id, read_ct, enqueued_at, vt, message, headers " <>
-        "FROM pgmq.#{queue_table(name)} " <>
-        "WHERE message @> $1::jsonb#{before_sql} ORDER BY msg_id"
-
-    case soft_query(sql, params) do
-      {:ok, %{rows: rows}} -> Enum.map(rows, &row_to_message/1)
-      :absent -> []
-    end
+    messages(
+      "SELECT #{@message_columns} FROM pgmq.#{queue_table(queue)} " <>
+        "WHERE message @> $1::jsonb#{before_sql} ORDER BY msg_id",
+      params
+    )
   end
 
   @doc """
@@ -430,7 +399,6 @@ defmodule PgQueue.Pgmq do
   """
   @spec archived_matching(queue(), map(), keyword()) :: [map()]
   def archived_matching(queue, match, opts \\ []) when is_map(match) do
-    name = to_string(queue)
     {before_sql, params} = before_filter(Keyword.get(opts, :before), [match])
 
     {status_sql, params} =
@@ -443,14 +411,11 @@ defmodule PgQueue.Pgmq do
            params ++ [List.wrap(statuses)]}
       end
 
-    sql =
-      "SELECT msg_id, read_ct, message, archived_at FROM pgmq.#{archive_table(name)} " <>
-        "WHERE message @> $1::jsonb#{before_sql}#{status_sql} ORDER BY msg_id"
-
-    case soft_query(sql, params) do
-      {:ok, %{rows: rows}} -> Enum.map(rows, &row_to_archived/1)
-      :absent -> []
-    end
+    archived_messages(
+      "SELECT #{@archive_columns} FROM pgmq.#{archive_table(queue)} " <>
+        "WHERE message @> $1::jsonb#{before_sql}#{status_sql} ORDER BY msg_id",
+      params
+    )
   end
 
   defp before_filter(nil, params), do: {"", params}
@@ -467,12 +432,10 @@ defmodule PgQueue.Pgmq do
   """
   @spec requeue_archived(queue(), integer(), map()) :: {:ok, integer()} | :error
   def requeue_archived(queue, msg_id, message) when is_map(message) do
-    name = to_string(queue)
-
     sql =
-      "WITH moved AS (DELETE FROM pgmq.#{archive_table(name)} WHERE msg_id = $1 " <>
+      "WITH moved AS (DELETE FROM pgmq.#{archive_table(queue)} WHERE msg_id = $1 " <>
         "RETURNING read_ct, enqueued_at, headers) " <>
-        "INSERT INTO pgmq.#{queue_table(name)} (read_ct, enqueued_at, vt, message, headers) " <>
+        "INSERT INTO pgmq.#{queue_table(queue)} (read_ct, enqueued_at, vt, message, headers) " <>
         "SELECT read_ct, enqueued_at, clock_timestamp(), $2::jsonb, headers FROM moved " <>
         "RETURNING msg_id"
 
@@ -485,18 +448,20 @@ defmodule PgQueue.Pgmq do
   @doc "Deletes archived rows on `queue` older than `max_age_seconds`. Returns the count removed."
   @spec prune_archive(queue(), number()) :: non_neg_integer()
   def prune_archive(queue, max_age_seconds) do
-    name = to_string(queue)
-
     sql =
-      "DELETE FROM pgmq.#{archive_table(name)} WHERE archived_at < clock_timestamp() - (interval '1 second' * $1)"
+      "DELETE FROM pgmq.#{archive_table(queue)} " <>
+        "WHERE archived_at < clock_timestamp() - (interval '1 second' * $1)"
 
-    case soft_query(sql, [max_age_seconds * 1.0]) do
-      {:ok, %{num_rows: num_rows}} -> num_rows
-      :absent -> 0
-    end
+    soft_query(sql, [max_age_seconds * 1.0]).num_rows
   end
 
   # ── Row decoding ──
+
+  defp messages(sql, params \\ []),
+    do: Enum.map(soft_query(sql, params).rows, &row_to_message/1)
+
+  defp archived_messages(sql, params \\ []),
+    do: Enum.map(soft_query(sql, params).rows, &row_to_archived/1)
 
   defp row_to_message([msg_id, read_ct, enqueued_at, vt, message, headers]) do
     %{
@@ -532,15 +497,23 @@ defmodule PgQueue.Pgmq do
 
   defp query!(sql, params), do: repo().query!(sql, params)
 
-  # Runs a read-only query, treating "the queue's table doesn't exist yet" (a
-  # queue not yet provisioned by `PgQueue.Initializer`) — or pgmq not being
-  # installed at all — as an empty result rather than an error.
-  defp soft_query(sql, params) do
+  # What a query finds on a queue that is not there: no rows, nothing touched.
+  @absent %{rows: [], num_rows: 0}
+
+  # Runs a query, treating "the queue's table doesn't exist yet" (a queue not
+  # yet provisioned by `PgQueue.Initializer`) — or pgmq not being installed at
+  # all — as an empty result rather than an error.
+  defp soft_query(sql, params \\ []) do
     case repo().query(sql, params) do
-      {:ok, result} -> {:ok, result}
-      {:error, %Postgrex.Error{postgres: %{code: :undefined_table}}} -> :absent
-      {:error, %Postgrex.Error{postgres: %{code: :undefined_function}}} -> :absent
-      {:error, error} -> raise error
+      {:ok, result} ->
+        result
+
+      {:error, %Postgrex.Error{postgres: %{code: code}}}
+      when code in [:undefined_table, :undefined_function] ->
+        @absent
+
+      {:error, error} ->
+        raise error
     end
   end
 
