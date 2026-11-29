@@ -35,7 +35,7 @@ defmodule PgQueue.Job do
 
   @type t :: %__MODULE__{
           id: integer() | nil,
-          queue: atom(),
+          queue: atom() | String.t(),
           worker: module() | String.t(),
           args: map(),
           max_attempts: pos_integer(),

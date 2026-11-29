@@ -16,6 +16,13 @@ defmodule PgQueue.Notifier do
   It also LISTENs on each `PgQueue.Extension`'s `notify_channels/0` and hands
   their notifications to the extension's `handle_notification/2`.
 
+  Queues started at runtime join later. With `discovery: true` (the config has
+  a prefix entry) it LISTENs on `PgQueue.Pgmq.queue_created_channel/0` and
+  hands each new queue's name to `PgQueue.Discovery.queue_created/1`;
+  discovery then calls `add_queue/1` for every queue it starts, and
+  `remove_queue/1` for every queue it stops. On boot it also covers every queue
+  that already has a producer, so a restart keeps the queues discovery started.
+
   Notifications are best-effort by design: the connection auto-reconnects, and
   producers keep polling regardless, so a dropped notification only costs the
   usual poll latency — never a lost job.
@@ -31,20 +38,40 @@ defmodule PgQueue.Notifier do
   @conn_opt_keys ~w(hostname host port database username password ssl ssl_opts
                     socket socket_dir parameters connect_timeout)a
 
+  @queue_created_channel Pgmq.queue_created_channel()
+
   def start_link(opts) do
     GenServer.start_link(__MODULE__, opts, name: __MODULE__)
   end
 
+  @doc """
+  Turns on `queue`'s insert trigger and LISTENs on its channel, for a queue
+  started after boot. Does nothing for a queue already covered, or when the
+  notifier is not running.
+  """
+  @spec add_queue(Pgmq.queue()) :: :ok
+  def add_queue(queue), do: GenServer.cast(__MODULE__, {:add_queue, queue})
+
+  @doc "Stops LISTENing on `queue`'s channel, for a queue whose producer stopped."
+  @spec remove_queue(Pgmq.queue()) :: :ok
+  def remove_queue(queue), do: GenServer.cast(__MODULE__, {:remove_queue, queue})
+
   @impl true
   def init(opts) do
-    queues = Keyword.fetch!(opts, :queues)
+    queues =
+      (Keyword.fetch!(opts, :queues) ++ PgQueue.Producer.running_queues())
+      |> Enum.uniq_by(&to_string/1)
 
     state = %{
       queues: queues,
       throttle_ms: Keyword.get(opts, :throttle_ms, 250),
       sync_connect: Keyword.get(opts, :sync_connect, false),
+      discovery: Keyword.get(opts, :discovery, false),
       channels: Map.new(queues, fn queue -> {Pgmq.notify_channel(queue), queue} end),
-      extension_channels: extension_channels(Keyword.get(opts, :extensions, []))
+      extension_channels: extension_channels(Keyword.get(opts, :extensions, [])),
+      conn: nil,
+      # channel => the LISTEN's ref, to UNLISTEN a queue that stops
+      listens: %{}
     }
 
     {:ok, state, {:continue, :setup}}
@@ -66,14 +93,39 @@ defmodule PgQueue.Notifier do
       |> Keyword.merge(auto_reconnect: true, sync_connect: state.sync_connect)
       |> Postgrex.Notifications.start_link()
 
-    Enum.each(Map.keys(state.channels) ++ Map.keys(state.extension_channels), fn channel ->
-      case Postgrex.Notifications.listen(conn, channel) do
-        {:ok, _ref} -> :ok
-        {:eventually, _ref} -> :ok
-      end
-    end)
+    created = if state.discovery, do: [@queue_created_channel], else: []
+    channels = Map.keys(state.channels) ++ Map.keys(state.extension_channels) ++ created
+    listens = Map.new(channels, fn channel -> {channel, listen(conn, channel)} end)
+    Enum.each(state.queues, &nudge/1)
 
-    {:noreply, state}
+    {:noreply, %{state | conn: conn, listens: listens}}
+  end
+
+  @impl true
+  def handle_cast({:add_queue, queue}, state) do
+    channel = Pgmq.notify_channel(queue)
+
+    if Map.has_key?(state.channels, channel) do
+      {:noreply, state}
+    else
+      enable_notify(queue, state.throttle_ms)
+      ref = listen(state.conn, channel)
+      nudge(queue)
+
+      {:noreply,
+       %{
+         state
+         | channels: Map.put(state.channels, channel, queue),
+           listens: Map.put(state.listens, channel, ref)
+       }}
+    end
+  end
+
+  def handle_cast({:remove_queue, queue}, state) do
+    channel = Pgmq.notify_channel(queue)
+    {ref, listens} = Map.pop(state.listens, channel)
+    if ref, do: Postgrex.Notifications.unlisten(state.conn, ref)
+    {:noreply, %{state | channels: Map.delete(state.channels, channel), listens: listens}}
   end
 
   @impl true
@@ -84,18 +136,38 @@ defmodule PgQueue.Notifier do
     {:noreply, state}
   end
 
-  def handle_info({:notification, _pid, _ref, channel, _payload}, state) do
-    with queue when not is_nil(queue) <- Map.get(state.channels, channel),
-         [{pid, _value} | _rest] <- Registry.lookup(PgQueue.Registry, {:producer, queue}) do
-      send(pid, :notify)
-    else
-      _no_producer_or_unknown_channel -> :ok
-    end
+  def handle_info({:notification, _pid, _ref, @queue_created_channel, queue}, state) do
+    PgQueue.Discovery.queue_created(queue)
+    {:noreply, state}
+  end
 
+  def handle_info({:notification, _pid, _ref, channel, _payload}, state) do
+    if queue = Map.get(state.channels, channel), do: nudge(queue)
     {:noreply, state}
   end
 
   def handle_info(_msg, state), do: {:noreply, state}
+
+  # Wakes `queue`'s producer. Also sent once a queue's LISTEN starts (at boot,
+  # or for a queue added later): a job inserted before its insert trigger or
+  # its LISTEN was in place notified nobody, and would otherwise wait for the
+  # next poll.
+  defp nudge(queue) do
+    case Registry.lookup(PgQueue.Registry, {:producer, queue}) do
+      [{pid, _value} | _rest] -> send(pid, :notify)
+      [] -> :ok
+    end
+  rescue
+    # No registry (a notifier started on its own, as in tests).
+    ArgumentError -> :ok
+  end
+
+  defp listen(conn, channel) do
+    case Postgrex.Notifications.listen(conn, channel) do
+      {:ok, ref} -> ref
+      {:eventually, ref} -> ref
+    end
+  end
 
   defp extension_channels(extensions) do
     for extension <- extensions,

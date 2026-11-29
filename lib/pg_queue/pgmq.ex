@@ -10,6 +10,8 @@ defmodule PgQueue.Pgmq do
 
     * `create/1` / `drop/1` — provision a queue (`pgmq.create` / `pgmq.drop_queue`),
       which creates the per-queue tables `pgmq.q_<name>` and `pgmq.a_<name>`;
+      `create/1` also announces the queue on `queue_created_channel/0`;
+    * `list_queues/0` — `pgmq.list_queues`, the names of every queue;
     * `send/3` / `send_batch/3` — `pgmq.send` / `pgmq.send_batch`;
     * `read/3` — `pgmq.read` (claims up to `qty`, hides them for `vt` seconds,
       bumps `read_ct`; best-effort FIFO);
@@ -60,14 +62,44 @@ defmodule PgQueue.Pgmq do
   @status_key "__pgqueue_status"
   @meta_key "__pgqueue_meta"
 
+  # `create/1` announces each queue here, for `PgQueue.Discovery`.
+  @queue_created_channel "pgqueue.queue_created"
+
   # ── Queue provisioning ──
 
-  @doc "Creates `queue` and its archive if absent (idempotent). Wraps `pgmq.create`."
+  @doc """
+  Creates `queue` and its archive if absent (idempotent). Wraps `pgmq.create`.
+
+  It also sends the queue's name on `queue_created_channel/0`, delivered when
+  the transaction commits, so every instance whose config has a matching
+  prefix entry starts reading the queue at once (see `PgQueue.Discovery`).
+  """
   @spec create(queue()) :: :ok
   def create(queue) do
-    query!("SELECT pgmq.create($1)", [to_string(queue)])
+    query!("SELECT pgmq.create($1), pg_notify($2, $1)", [
+      to_string(queue),
+      @queue_created_channel
+    ])
+
     :ok
   end
+
+  @doc "The NOTIFY channel `create/1` sends a new queue's name on."
+  @spec queue_created_channel() :: String.t()
+  def queue_created_channel, do: @queue_created_channel
+
+  @doc "The names of every queue in the database. Wraps `pgmq.list_queues`."
+  @spec list_queues() :: [String.t()]
+  def list_queues do
+    case soft_query("SELECT queue_name FROM pgmq.list_queues()", []) do
+      {:ok, %{rows: rows}} -> Enum.map(rows, fn [name] -> name end)
+      :absent -> []
+    end
+  end
+
+  # Creates the queue a helper below works on, without announcing it: those
+  # helpers run on queues that are already read.
+  defp ensure_created(name), do: query!("SELECT pgmq.create($1)", [name])
 
   @doc "Drops `queue` and its archive table. Wraps `pgmq.drop_queue`."
   @spec drop(queue()) :: :ok
@@ -193,7 +225,7 @@ defmodule PgQueue.Pgmq do
   @spec create_fifo_index(queue()) :: :ok
   def create_fifo_index(queue) do
     name = to_string(queue)
-    :ok = create(name)
+    ensure_created(name)
     query!("SELECT pgmq.create_fifo_index($1)", [name])
     :ok
   end
@@ -296,7 +328,7 @@ defmodule PgQueue.Pgmq do
   @spec enable_notify(queue(), non_neg_integer()) :: :ok
   def enable_notify(queue, throttle_ms \\ 250) do
     name = to_string(queue)
-    :ok = create(name)
+    ensure_created(name)
     query!("SELECT pgmq.enable_notify_insert($1, $2::integer)", [name, throttle_ms])
     :ok
   end
@@ -566,10 +598,18 @@ defmodule PgQueue.Pgmq do
   @spec archive_table(queue()) :: String.t()
   def archive_table(queue), do: "a_" <> safe_name!(queue)
 
+  @doc """
+  Whether pgqueue can use `queue` as a name: a lowercase letter, then lowercase
+  letters, digits and `_`. Other names are rejected wherever a name becomes
+  part of an identifier, and `PgQueue.Discovery` skips them.
+  """
+  @spec valid_name?(queue()) :: boolean()
+  def valid_name?(queue), do: String.match?(to_string(queue), ~r/\A[a-z][a-z0-9_]*\z/)
+
   defp safe_name!(queue) do
     name = to_string(queue)
 
-    if name != "" and String.match?(name, ~r/\A[a-z][a-z0-9_]*\z/) do
+    if valid_name?(name) do
       name
     else
       raise ArgumentError, "invalid pgmq queue name: #{inspect(name)}"

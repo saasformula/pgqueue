@@ -61,8 +61,26 @@ Oban instance with `PgQueue`.
 
    A queue is `name: concurrency`, or `name: [concurrency: n, fifo: true]`
    for strict-FIFO claiming — dedicate `fifo` queues to `PgQueue.Chain`
-   workloads. Other keys: `notify_throttle_ms` (default 250), `extensions`
-   (see below), `testing` (`:inline` / `:manual`).
+   workloads. Any entry may also set `poll_interval`, overriding the global
+   one. Other keys: `notify_throttle_ms` (default 250), `queue_scan_interval`
+   (see below), `extensions` (see below), `testing` (`:inline` / `:manual`).
+
+   **Queues created at runtime.** A key ending in `*` covers every queue
+   whose name starts with the rest of the key, including queues created after
+   boot (one per workflow, tenant or integration):
+
+   ```elixir
+   queues: [default: 10, "wf_*": [concurrency: 5, poll_interval: 30_000], wf_3f9a2c1b: 2]
+   ```
+
+   An exact entry wins over a prefix entry, and the longest prefix wins.
+   `PgQueue.Discovery` starts reading a matching queue within
+   `queue_scan_interval` (default 30 s) of its creation, or at once on every
+   instance with `notify: true` when it was created through
+   `PgQueue.Pgmq.create/1`, and stops when the queue is dropped. pgqueue
+   creates no queue for a prefix entry, and a queue that matches no entry is
+   not read. Every matching queue is polled on every instance, so a long
+   `poll_interval` with `notify: true` keeps many idle queues cheap.
 
 3. Add `PgQueue.child_specs/0` to the supervision tree **after the repo**:
 

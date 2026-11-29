@@ -41,15 +41,33 @@ defmodule PgQueue.Producer do
     GenServer.start_link(__MODULE__, opts)
   end
 
+  @doc false
+  # The queues that have a producer on this instance, configured or started
+  # by `PgQueue.Discovery`; `[]` while `PgQueue.Registry` is not running.
+  @spec running_queues() :: [PgQueue.Pgmq.queue()]
+  def running_queues do
+    Registry.select(PgQueue.Registry, [{{{:producer, :"$1"}, :_, :_}, [], [:"$1"]}])
+  rescue
+    ArgumentError -> []
+  end
+
   @impl true
   def init(opts) do
     queue = Keyword.fetch!(opts, :queue)
-    fifo = Keyword.get(opts, :fifo, false)
 
     # Advertise under the queue key so PgQueue.Notifier can look this producer
     # up and nudge it on a fresh insert. `child_specs/0` starts the registry
-    # ahead of the producers, so it is always up in a running system.
-    _ = Registry.register(PgQueue.Registry, {:producer, queue}, nil)
+    # ahead of the producers, so it is always up in a running system. A queue
+    # runs one producer per instance: when another one holds the key (a queue
+    # PgQueue.Discovery started while its producer was restarting), stand down.
+    case Registry.register(PgQueue.Registry, {:producer, queue}, nil) do
+      {:ok, _owner} -> init_state(queue, opts)
+      {:error, {:already_registered, _pid}} -> :ignore
+    end
+  end
+
+  defp init_state(queue, opts) do
+    fifo = Keyword.get(opts, :fifo, false)
 
     if fifo, do: ensure_fifo_index(queue)
 

@@ -34,11 +34,34 @@ defmodule PgQueue do
   `PgQueue.Chain` workers stamp that group automatically per partition, and
   jobs that set their own group (as `pgmq_workflow` does, one per job) keep it;
   bare `PgQueue.Worker` jobs on a fifo queue share pgmq's default group and so
-  serialize — dedicate fifo queues to chained workloads.
+  serialize — dedicate fifo queues to chained workloads. Any entry may also set
+  `poll_interval`, overriding the global one for its queues.
 
   The host app adds `PgQueue.child_specs/0` to its supervision tree (after its
   repo) to start the producers, pruner and task supervisor. `PgQueue.Migration`
   creates the queue tables in the configured schema.
+
+  ## Queues created at runtime
+
+  A key ending in `*` is a prefix entry: it covers every queue whose name
+  starts with the rest of the key, including queues created after boot (one
+  per workflow, tenant or integration), with the same options as any entry:
+
+      queues: [default: 10, "wf_*": [concurrency: 5, poll_interval: 30_000], wf_3f9a2c1b: 2]
+
+  An exact entry wins over a prefix entry, and the longest prefix wins between
+  prefix entries; a `*` anywhere but at the end raises. `PgQueue.Discovery`
+  starts a producer for each matching queue when it appears: within
+  `queue_scan_interval` (default `:timer.seconds(30)`) of its creation, or at
+  once on every instance with `notify: true` when it was created through
+  `PgQueue.Pgmq.create/1`. It stops the producer when the queue is dropped.
+  Whoever needs such a queue creates it; pgqueue creates no queue for a prefix
+  entry, and a queue that matches no entry is not read.
+
+  Each matching queue is polled on every instance, so many idle queues are
+  cheaper with `notify: true` and a long `poll_interval` on the prefix entry.
+  Total concurrency grows with the number of matching queues, all on one repo
+  pool.
 
   ## Extensions
 
@@ -55,12 +78,14 @@ defmodule PgQueue do
 
   require Logger
 
+  alias PgQueue.Discovery
   alias PgQueue.Initializer
   alias PgQueue.Job
   alias PgQueue.Notifier
   alias PgQueue.Pgmq
   alias PgQueue.Producer
   alias PgQueue.Pruner
+  alias PgQueue.Queues
 
   # Process-dictionary key for the per-process testing-mode override set by
   # `PgQueue.Testing.with_testing_mode/2`. Mirrors Oban.Testing; production
@@ -71,6 +96,7 @@ defmodule PgQueue do
   @default_job_timeout 300
   @default_prune_max_age 60 * 60 * 24 * 7
   @default_prune_interval 60 * 60 * 1_000
+  @default_queue_scan_interval 30_000
 
   # ── Enqueuing ──
 
@@ -501,7 +527,7 @@ defmodule PgQueue do
   Rebuilds the `PgQueue.Job` a claimed pgmq `message` carries (the inverse of
   `encode/1`, plus the claim's `msg_id`, `read_ct` and `enqueued_at`).
   """
-  @spec decode(atom(), Pgmq.message()) :: Job.t()
+  @spec decode(Pgmq.queue(), Pgmq.message()) :: Job.t()
   def decode(queue, %{
         msg_id: msg_id,
         read_ct: read_ct,
@@ -544,9 +570,10 @@ defmodule PgQueue do
   @doc """
   Child specs for the queue subsystem — the task supervisor, plus (unless in
   test mode) the producer registry, one producer per configured queue, the
-  archive pruner, and — with `notify: true` — the `PgQueue.Notifier` that turns
-  polling into LISTEN/NOTIFY push. Add these to the host app's supervision tree
-  after its repo.
+  archive pruner, with `notify: true` the `PgQueue.Notifier` that turns
+  polling into LISTEN/NOTIFY push, and with a prefix entry
+  `PgQueue.QueueSupervisor` and `PgQueue.Discovery` for queues created at
+  runtime. Add these to the host app's supervision tree after its repo.
   """
   @spec child_specs() :: [Supervisor.child_spec() | {module(), keyword()}]
   def child_specs do
@@ -559,32 +586,57 @@ defmodule PgQueue do
     else
       poll_interval = Keyword.get(config(), :poll_interval, @default_poll_interval)
       job_timeout = Keyword.get(config(), :job_timeout, @default_job_timeout)
-      queues = configured_queues()
+      notify = Keyword.get(config(), :notify, false)
+      queues = Queues.parse!(Keyword.get(config(), :queues, []))
+      configured = Enum.map(queues.exact, fn {queue, _opts} -> queue end)
+      discovery = queues.prefixes != []
 
       producers =
-        for {queue, opts} <- queues do
+        for {queue, opts} <- queues.exact do
           {Producer,
            queue: queue,
            concurrency: opts[:concurrency],
            fifo: opts[:fifo],
-           poll_interval: poll_interval,
+           poll_interval: opts[:poll_interval] || poll_interval,
            job_timeout: job_timeout}
         end
 
       pruner =
         {Pruner,
-         queues: Keyword.keys(queues),
+         queues: configured,
          max_age: Keyword.get(config(), :prune_max_age, @default_prune_max_age),
          interval: Keyword.get(config(), :prune_interval, @default_prune_interval),
          extensions: PgQueue.Extension.configured()}
 
       notifier =
-        if Keyword.get(config(), :notify, false) do
+        if notify do
           [
             {Notifier,
-             queues: Keyword.keys(queues),
+             queues: configured,
              throttle_ms: Keyword.get(config(), :notify_throttle_ms, 250),
-             extensions: PgQueue.Extension.configured()}
+             extensions: PgQueue.Extension.configured(),
+             discovery: discovery}
+          ]
+        else
+          []
+        end
+
+      # Prefix entries: queues created at runtime, run by PgQueue.Discovery
+      # after the notifier and pruner it reports them to.
+      discovery_children =
+        if discovery do
+          [
+            Supervisor.child_spec(
+              {DynamicSupervisor, name: PgQueue.QueueSupervisor, strategy: :one_for_one},
+              id: PgQueue.QueueSupervisor
+            ),
+            {Discovery,
+             queues: queues,
+             scan_interval:
+               Keyword.get(config(), :queue_scan_interval, @default_queue_scan_interval),
+             poll_interval: poll_interval,
+             job_timeout: job_timeout,
+             notify: notify}
           ]
         else
           []
@@ -592,26 +644,14 @@ defmodule PgQueue do
 
       # The initializer provisions every configured queue before the producers
       # and notifier read them, so the enqueue path never creates on demand.
-      initializer = {Initializer, queues: Keyword.keys(queues)}
+      # Prefix entries name no queue to create.
+      initializer = {Initializer, queues: configured}
 
       # Extension children start before the notifier that dispatches to them.
       [initializer, {Registry, keys: :unique, name: PgQueue.Registry}] ++
-        PgQueue.Extension.child_specs(config()) ++ [pruner | producers] ++ notifier
+        PgQueue.Extension.child_specs(config()) ++
+        [pruner | producers] ++ notifier ++ discovery_children
     end
-  end
-
-  # A queue configures as `name: concurrency` or `name: [concurrency: n, fifo: bool]`.
-  defp configured_queues do
-    config()
-    |> Keyword.get(:queues, [])
-    |> Enum.map(fn
-      {queue, concurrency} when is_integer(concurrency) ->
-        {queue, [concurrency: concurrency, fifo: false]}
-
-      {queue, opts} when is_list(opts) ->
-        {queue,
-         [concurrency: Keyword.get(opts, :concurrency, 1), fifo: Keyword.get(opts, :fifo, false)]}
-    end)
   end
 
   @doc """

@@ -1,0 +1,342 @@
+defmodule PgQueue.RuntimeQueuesTest.Echo do
+  @moduledoc false
+  use PgQueue.Worker, queue: :default
+
+  @impl true
+  def perform(%PgQueue.Job{queue: queue, args: args}) do
+    send(:pg_queue_runtime_queues_test, {:ran, queue, args})
+    :ok
+  end
+end
+
+defmodule PgQueue.RuntimeQueuesTest do
+  @moduledoc """
+  Covers queues created at runtime (saasformula/pgqueue#16): prefix entries in
+  the `queues:` config, `PgQueue.Discovery` starting and stopping their
+  producers, and the notifier and pruner covering them.
+  """
+  use PgQueue.QueueCase, async: false
+
+  import PgQueue.Testing, only: [with_testing_mode: 2]
+
+  alias PgQueue.Discovery
+  alias PgQueue.Pgmq
+  alias PgQueue.Producer
+  alias PgQueue.Queues
+  alias PgQueue.RuntimeQueuesTest.Echo
+
+  @moduletag :capture_log
+
+  setup do
+    Process.register(self(), :pg_queue_runtime_queues_test)
+    :ok
+  end
+
+  describe "prefix entries" do
+    test "an exact entry wins, then the longest prefix" do
+      queues =
+        Queues.parse!([
+          {:default, 10},
+          {:"rtq_*", 5},
+          {:"rtq_big_*", [concurrency: 8, poll_interval: 30_000]},
+          {"rtq_one", 2}
+        ])
+
+      assert Queues.exact?(queues, "rtq_one")
+      refute Queues.exact?(queues, "rtq_two")
+
+      assert Queues.prefix_match(queues, "rtq_two") == [
+               concurrency: 5,
+               fifo: false,
+               poll_interval: nil
+             ]
+
+      assert Queues.prefix_match(queues, "rtq_big_x") ==
+               [concurrency: 8, fifo: false, poll_interval: 30_000]
+
+      assert Queues.prefix_match(queues, "other") == nil
+    end
+
+    test "a * anywhere but at the end is a config error" do
+      for key <- [:"rtq_*_x", :"rtq_**", :"*rtq"] do
+        assert_raise ArgumentError, ~r/may only end a prefix entry/, fn ->
+          Queues.parse!([{key, 1}])
+        end
+      end
+    end
+
+    test "child_specs/0 starts discovery only with a prefix entry" do
+      with_config([queues: [default: 10], testing: nil], fn ->
+        specs = PgQueue.child_specs()
+        refute Enum.any?(specs, &match?({Discovery, _}, &1))
+        refute Enum.any?(specs, &match?(%{id: PgQueue.QueueSupervisor}, &1))
+      end)
+
+      with_config([queues: [default: 10, "rtq_*": 3], testing: nil], fn ->
+        specs = PgQueue.child_specs()
+
+        # The initializer creates no queue for the prefix entry, and only the
+        # exact entry gets a producer at boot.
+        assert {PgQueue.Initializer, queues: [:default]} in specs
+        assert [:default] == for({Producer, opts} <- specs, do: opts[:queue])
+
+        assert Enum.any?(specs, &match?(%{id: PgQueue.QueueSupervisor}, &1))
+        assert [opts] = for({Discovery, opts} <- specs, do: opts)
+        assert opts[:scan_interval] == 30_000
+      end)
+    end
+
+    test "an entry's poll_interval overrides the global one" do
+      config = [
+        queues: [default: [concurrency: 1, poll_interval: 7_000], mailers: 2],
+        poll_interval: 1_000,
+        testing: nil
+      ]
+
+      with_config(config, fn ->
+        polls =
+          for {Producer, opts} <- PgQueue.child_specs(),
+              into: %{},
+              do: {opts[:queue], opts[:poll_interval]}
+
+        assert polls == %{default: 7_000, mailers: 1_000}
+      end)
+    end
+  end
+
+  describe "PgQueue.Discovery" do
+    setup do
+      start_supervised!({Task.Supervisor, name: PgQueue.TaskSupervisor})
+      start_supervised!({Registry, keys: :unique, name: PgQueue.Registry})
+
+      start_supervised!(
+        Supervisor.child_spec(
+          {DynamicSupervisor, name: PgQueue.QueueSupervisor, strategy: :one_for_one},
+          id: PgQueue.QueueSupervisor
+        )
+      )
+
+      :ok
+    end
+
+    test "starts each matching queue with the longest prefix's options" do
+      Enum.each(~w(rtq_a rtq_big_b other_c), &Pgmq.create/1)
+
+      start_discovery("rtq_*": 3, "rtq_big_*": [concurrency: 7, poll_interval: 45_000])
+
+      assert running() == ["rtq_a", "rtq_big_b"]
+      assert %{concurrency: 3, poll_interval: 60_000} = producer_state("rtq_a")
+      assert %{concurrency: 7, poll_interval: 45_000} = producer_state("rtq_big_b")
+    end
+
+    test "runs the jobs on a queue it started" do
+      Pgmq.create("rtq_jobs")
+      start_discovery("rtq_*": 1)
+
+      with_testing_mode(:manual, fn ->
+        PgQueue.insert(Echo.new(%{"n" => 1}, queue: "rtq_jobs"))
+      end)
+
+      send(producer("rtq_jobs"), :notify)
+      assert_receive {:ran, "rtq_jobs", %{"n" => 1}}, 5_000
+    end
+
+    test "skips queues with an exact entry and names pgqueue cannot use" do
+      Pgmq.create("rtq_exact")
+
+      TestRepo.query!(
+        "INSERT INTO pgmq.meta (queue_name, is_partitioned, is_unlogged) VALUES ('rtq-odd', false, false)"
+      )
+
+      start_discovery(rtq_exact: 1, "rtq*": 1)
+
+      assert running() == []
+    end
+
+    test "stops the producer of a dropped queue and leaves the others running" do
+      Enum.each(~w(rtq_keep rtq_drop), &Pgmq.create/1)
+      discovery = start_discovery("rtq_*": 1)
+      keep = producer("rtq_keep")
+
+      Pgmq.drop("rtq_drop")
+      rescan(discovery)
+
+      assert running() == ["rtq_keep"]
+      assert producer("rtq_keep") == keep
+    end
+
+    test "starts a created queue at once, without waiting for a scan" do
+      discovery = start_discovery("rtq_*": 1)
+      assert running() == []
+
+      Pgmq.create("rtq_new")
+      Discovery.queue_created("rtq_new")
+      Discovery.queue_created("other_new")
+      :sys.get_state(discovery)
+
+      assert running() == ["rtq_new"]
+    end
+
+    test "a restart starts no queue twice" do
+      Pgmq.create("rtq_once")
+      start_discovery("rtq_*": 1)
+      pid = producer("rtq_once")
+
+      stop_supervised!(Discovery)
+      start_discovery("rtq_*": 1)
+
+      assert producer("rtq_once") == pid
+      assert DynamicSupervisor.count_children(PgQueue.QueueSupervisor).active == 1
+    end
+
+    test "a second producer for the same queue stands down" do
+      Pgmq.create("rtq_dup")
+      opts = [queue: "rtq_dup", concurrency: 1, poll_interval: 60_000, job_timeout: 60]
+      start_supervised!({Producer, opts})
+
+      assert Producer.start_link(opts) == :ignore
+    end
+
+    test "with notify, the notifier covers a started queue until it is dropped" do
+      notifier = start_supervised!({PgQueue.Notifier, queues: [], discovery: true})
+      Pgmq.create("rtq_ping")
+      discovery = start_discovery(["rtq_*": 1], notify: true)
+      channel = Pgmq.notify_channel("rtq_ping")
+
+      assert %{channels: %{^channel => "rtq_ping"}, listens: %{^channel => _ref}} =
+               :sys.get_state(notifier)
+
+      # The insert trigger that wakes the producer is on the new queue.
+      assert %{rows: [[1]]} =
+               TestRepo.query!(
+                 "SELECT count(*)::int FROM pg_trigger WHERE tgrelid = 'pgmq.q_rtq_ping'::regclass AND NOT tgisinternal"
+               )
+
+      Pgmq.drop("rtq_ping")
+      rescan(discovery)
+
+      state = :sys.get_state(notifier)
+      refute Map.has_key?(state.channels, channel)
+      refute Map.has_key?(state.listens, channel)
+    end
+
+    # A job sent before the queue's insert trigger and LISTEN were in place
+    # notified nobody; the nudge makes the producer read it now rather than
+    # at its next poll.
+    test "the notifier wakes a queue's producer once it LISTENs on the queue" do
+      Pgmq.create("rtq_nudge")
+      notifier = start_supervised!({PgQueue.Notifier, queues: []})
+      {:ok, _owner} = Registry.register(PgQueue.Registry, {:producer, "rtq_nudge"}, nil)
+
+      PgQueue.Notifier.add_queue("rtq_nudge")
+      :sys.get_state(notifier)
+
+      assert_receive :notify
+    end
+
+    test "the notifier hands a created queue's name to discovery" do
+      notifier = start_supervised!({PgQueue.Notifier, queues: [], discovery: true})
+      discovery = start_discovery("rtq_*": 1)
+
+      Pgmq.create("rtq_told")
+
+      send(
+        notifier,
+        {:notification, self(), make_ref(), Pgmq.queue_created_channel(), "rtq_told"}
+      )
+
+      :sys.get_state(notifier)
+      :sys.get_state(discovery)
+
+      assert running() == ["rtq_told"]
+    end
+
+    test "the pruner trims the archive of a queue discovery started" do
+      Pgmq.create("rtq_old")
+      start_discovery("rtq_*": 1)
+
+      {:ok, msg_id} = Pgmq.send("rtq_old", %{"x" => 1})
+      Pgmq.archive("rtq_old", msg_id, "completed")
+      TestRepo.query!("UPDATE pgmq.a_rtq_old SET archived_at = now() - interval '1 day'")
+
+      pruner =
+        start_supervised!({PgQueue.Pruner, queues: [], max_age: 60, interval: :timer.hours(1)})
+
+      send(pruner, :prune)
+      :sys.get_state(pruner)
+
+      assert Pgmq.archived("rtq_old") == []
+    end
+  end
+
+  describe "PgQueue.Pgmq" do
+    test "list_queues/0 names every queue" do
+      Pgmq.create("rtq_listed")
+      assert "rtq_listed" in Pgmq.list_queues()
+    end
+
+    # Outside the sandbox, since a notification is only delivered on commit.
+    test "create/1 announces the queue when its transaction commits" do
+      channel = Pgmq.queue_created_channel()
+
+      {:ok, conn} =
+        TestRepo.config()
+        |> Keyword.take([:hostname, :port, :database, :username, :password])
+        |> Keyword.put(:sync_connect, true)
+        |> Postgrex.Notifications.start_link()
+
+      {:ok, _ref} = Postgrex.Notifications.listen(conn, channel)
+
+      try do
+        Ecto.Adapters.SQL.Sandbox.unboxed_run(TestRepo, fn -> Pgmq.create("rtq_announced") end)
+        assert_receive {:notification, ^conn, _ref, ^channel, "rtq_announced"}, 5_000
+      after
+        Ecto.Adapters.SQL.Sandbox.unboxed_run(TestRepo, fn -> Pgmq.drop("rtq_announced") end)
+        GenServer.stop(conn)
+      end
+    end
+  end
+
+  # --- helpers ------------------------------------------------------------
+
+  defp start_discovery(entries, opts \\ []) do
+    discovery =
+      start_supervised!(
+        {Discovery,
+         queues: Queues.parse!(entries),
+         scan_interval: :timer.hours(1),
+         poll_interval: 60_000,
+         job_timeout: 60,
+         notify: Keyword.get(opts, :notify, false)}
+      )
+
+    # The first scan runs in handle_continue, before this call is served.
+    :sys.get_state(discovery)
+    discovery
+  end
+
+  defp rescan(discovery) do
+    send(discovery, :scan)
+    :sys.get_state(discovery)
+  end
+
+  defp running, do: Enum.sort(Producer.running_queues())
+
+  defp producer(queue) do
+    [{pid, _value}] = Registry.lookup(PgQueue.Registry, {:producer, queue})
+    pid
+  end
+
+  defp producer_state(queue), do: :sys.get_state(producer(queue))
+
+  defp with_config(overrides, fun) do
+    previous = Application.get_env(:pgqueue, PgQueue, [])
+    Application.put_env(:pgqueue, PgQueue, Keyword.merge(previous, overrides))
+
+    try do
+      fun.()
+    after
+      Application.put_env(:pgqueue, PgQueue, previous)
+    end
+  end
+end
