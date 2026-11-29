@@ -58,12 +58,17 @@ defmodule PgQueue.Notifier do
 
   @impl true
   def init(opts) do
+    configured = Keyword.fetch!(opts, :queues)
+
     queues =
-      (Keyword.fetch!(opts, :queues) ++ PgQueue.Producer.running_queues())
+      (configured ++ PgQueue.Producer.running_queues())
       |> Enum.uniq_by(&to_string/1)
 
     state = %{
       queues: queues,
+      # The queues from the config. The others were started at runtime, and
+      # may be dropped at any time: nothing here may create one of those.
+      configured: MapSet.new(configured, &to_string/1),
       throttle_ms: Keyword.get(opts, :throttle_ms, 250),
       sync_connect: Keyword.get(opts, :sync_connect, false),
       discovery: Keyword.get(opts, :discovery, false),
@@ -80,7 +85,8 @@ defmodule PgQueue.Notifier do
   @impl true
   def handle_continue(:setup, state) do
     Enum.each(state.queues, fn queue ->
-      enable_notify(queue, state.throttle_ms)
+      create? = MapSet.member?(state.configured, to_string(queue))
+      enable_notify(queue, state.throttle_ms, create: create?)
     end)
 
     # `auto_reconnect` makes the notifications connection self-healing: it
@@ -105,19 +111,25 @@ defmodule PgQueue.Notifier do
   def handle_cast({:add_queue, queue}, state) do
     channel = Pgmq.notify_channel(queue)
 
-    if Map.has_key?(state.channels, channel) do
-      {:noreply, state}
-    else
-      enable_notify(queue, state.throttle_ms)
-      ref = listen(state.conn, channel)
-      nudge(queue)
+    cond do
+      Map.has_key?(state.channels, channel) ->
+        {:noreply, state}
 
-      {:noreply,
-       %{
-         state
-         | channels: Map.put(state.channels, channel, queue),
-           listens: Map.put(state.listens, channel, ref)
-       }}
+      # Dropped before this cast was handled: nothing to cover, and the
+      # queue must not be created again.
+      enable_notify(queue, state.throttle_ms, create: false) == :absent ->
+        {:noreply, state}
+
+      true ->
+        ref = listen(state.conn, channel)
+        nudge(queue)
+
+        {:noreply,
+         %{
+           state
+           | channels: Map.put(state.channels, channel, queue),
+             listens: Map.put(state.listens, channel, ref)
+         }}
     end
   end
 
@@ -190,13 +202,15 @@ defmodule PgQueue.Notifier do
   # The trigger DDL can race with another node booting at the same moment;
   # losing that race is harmless (the winner installed the same trigger), and
   # producers poll either way.
-  defp enable_notify(queue, throttle_ms) do
-    Pgmq.enable_notify(queue, throttle_ms)
+  defp enable_notify(queue, throttle_ms, opts) do
+    Pgmq.enable_notify(queue, throttle_ms, opts)
   rescue
     error ->
       Logger.warning(
         "PgQueue.Notifier: could not enable insert notify on #{queue}: #{inspect(error)}"
       )
+
+      :error
   end
 
   # The repo's connection options, for a bare Postgrex connection. A repo

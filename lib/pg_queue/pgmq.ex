@@ -97,9 +97,36 @@ defmodule PgQueue.Pgmq do
     end
   end
 
-  # Creates the queue a helper below works on, without announcing it: those
-  # helpers run on queues that are already read.
-  defp ensure_created(name), do: query!("SELECT pgmq.create($1)", [name])
+  @doc """
+  Whether `queue`'s message table exists. `PgQueue.Discovery` asks before it
+  starts a queue it was only told about.
+  """
+  @spec exists?(queue()) :: boolean()
+  def exists?(queue) do
+    %{rows: [[exists?]]} =
+      query!("SELECT to_regclass($1::text) IS NOT NULL", ["pgmq." <> queue_table(queue)])
+
+    exists?
+  end
+
+  # The helpers below work on a queue that is already read. With `create: true`
+  # (the default, for configured queues) they create it when it is missing,
+  # without announcing it. With `create: false` (queues created at runtime,
+  # which their owner may drop at any moment) a missing queue is `:absent`:
+  # creating it here would bring a dropped queue back for good.
+  defp ensure_exists(name, opts) do
+    cond do
+      exists?(name) ->
+        :ok
+
+      Keyword.get(opts, :create, true) ->
+        query!("SELECT pgmq.create($1)", [name])
+        :ok
+
+      true ->
+        :absent
+    end
+  end
 
   @doc "Drops `queue` and its archive table. Wraps `pgmq.drop_queue`."
   @spec drop(queue()) :: :ok
@@ -221,13 +248,17 @@ defmodule PgQueue.Pgmq do
   @doc """
   Creates pgmq's GIN index on the queue's `headers` column (idempotent),
   recommended before heavy grouped/FIFO reads. Wraps `pgmq.create_fifo_index`.
+  The queue is created when missing, unless `create: false` is given: then a
+  missing queue is left alone and the result is `:absent`.
   """
-  @spec create_fifo_index(queue()) :: :ok
-  def create_fifo_index(queue) do
+  @spec create_fifo_index(queue(), keyword()) :: :ok | :absent
+  def create_fifo_index(queue, opts \\ []) do
     name = to_string(queue)
-    ensure_created(name)
-    query!("SELECT pgmq.create_fifo_index($1)", [name])
-    :ok
+
+    with :ok <- ensure_exists(name, opts) do
+      query!("SELECT pgmq.create_fifo_index($1)", [name])
+      :ok
+    end
   end
 
   @doc "Deletes (acknowledges) a message without archiving it. Wraps `pgmq.delete`."
@@ -323,14 +354,17 @@ defmodule PgQueue.Pgmq do
   Enables pgmq's insert notifications on `queue` (creating it if needed): an
   `AFTER INSERT` trigger fires `pg_notify` on `notify_channel/1`, throttled to
   at most one notification per `throttle_ms`. Wraps `pgmq.enable_notify_insert`.
-  Idempotent (re-running replaces the trigger and throttle).
+  Idempotent (re-running replaces the trigger and throttle). With
+  `create: false` a missing queue is left alone and the result is `:absent`.
   """
-  @spec enable_notify(queue(), non_neg_integer()) :: :ok
-  def enable_notify(queue, throttle_ms \\ 250) do
+  @spec enable_notify(queue(), non_neg_integer(), keyword()) :: :ok | :absent
+  def enable_notify(queue, throttle_ms \\ 250, opts \\ []) do
     name = to_string(queue)
-    ensure_created(name)
-    query!("SELECT pgmq.enable_notify_insert($1, $2::integer)", [name, throttle_ms])
-    :ok
+
+    with :ok <- ensure_exists(name, opts) do
+      query!("SELECT pgmq.enable_notify_insert($1, $2::integer)", [name, throttle_ms])
+      :ok
+    end
   end
 
   @doc """

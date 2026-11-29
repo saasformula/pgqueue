@@ -68,8 +68,11 @@ defmodule PgQueue.Producer do
 
   defp init_state(queue, opts) do
     fifo = Keyword.get(opts, :fifo, false)
+    # A queue PgQueue.Discovery started: its owner may drop it at any time, so
+    # nothing here may create it.
+    runtime = Keyword.get(opts, :runtime, false)
 
-    if fifo, do: ensure_fifo_index(queue)
+    if fifo, do: ensure_fifo_index(queue, create: not runtime)
 
     state = %{
       queue: queue,
@@ -176,8 +179,8 @@ defmodule PgQueue.Producer do
 
   # Losing this DDL race to a concurrently-booting node is harmless — the index
   # is IF NOT EXISTS — and fifo reads work (slower) without it.
-  defp ensure_fifo_index(queue) do
-    Pgmq.create_fifo_index(queue)
+  defp ensure_fifo_index(queue, opts) do
+    Pgmq.create_fifo_index(queue, opts)
   rescue
     error ->
       Logger.warning("PgQueue: could not create fifo index on #{queue}: #{inspect(error)}")

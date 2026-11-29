@@ -188,6 +188,26 @@ defmodule PgQueue.RuntimeQueuesTest do
       assert running() == ["rtq_new"]
     end
 
+    # The notification outlives the queue: created and dropped in one
+    # transaction, it is still delivered at commit.
+    test "a queue dropped before it is started stays dropped" do
+      notifier = start_supervised!({PgQueue.Notifier, queues: [], discovery: true})
+      discovery = start_discovery(["rtq_*": [concurrency: 1, fifo: true]], notify: true)
+
+      Discovery.queue_created("rtq_gone")
+      :sys.get_state(discovery)
+      assert running() == []
+
+      # Dropped between the scan that listed it and the notifier covering it.
+      PgQueue.Notifier.add_queue("rtq_gone")
+      state = :sys.get_state(notifier)
+
+      refute Map.has_key?(state.channels, Pgmq.notify_channel("rtq_gone"))
+      refute Pgmq.exists?("rtq_gone")
+      refute "rtq_gone" in Pgmq.list_queues()
+      assert Pgmq.create_fifo_index("rtq_gone", create: false) == :absent
+    end
+
     test "a restart starts no queue twice" do
       Pgmq.create("rtq_once")
       start_discovery("rtq_*": 1)

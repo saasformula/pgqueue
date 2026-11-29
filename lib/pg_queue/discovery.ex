@@ -84,7 +84,9 @@ defmodule PgQueue.Discovery do
   end
 
   def handle_info({:queue_created, queue}, state) when is_binary(queue) do
-    if wanted?(state, queue) and not Map.has_key?(running(), queue), do: start_queue(state, queue)
+    if wanted?(state, queue) and not Map.has_key?(running(), queue) and exists?(queue),
+      do: start_queue(state, queue)
+
     {:noreply, state}
   end
 
@@ -107,6 +109,15 @@ defmodule PgQueue.Discovery do
     :ok
   rescue
     error -> Logger.warning("PgQueue.Discovery: scan failed: #{Exception.message(error)}")
+  end
+
+  # The notification is not proof: the queue may have been dropped since (in
+  # the same transaction, even), and starting it would only set up a queue
+  # that is gone.
+  defp exists?(queue) do
+    Pgmq.exists?(queue)
+  rescue
+    _error -> false
   end
 
   defp wanted?(state, queue) do
@@ -133,7 +144,8 @@ defmodule PgQueue.Discovery do
        concurrency: opts[:concurrency],
        fifo: opts[:fifo],
        poll_interval: opts[:poll_interval] || state.poll_interval,
-       job_timeout: state.job_timeout}
+       job_timeout: state.job_timeout,
+       runtime: true}
 
     case DynamicSupervisor.start_child(@supervisor, spec) do
       {:ok, _pid} ->
