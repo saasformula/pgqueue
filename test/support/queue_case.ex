@@ -13,8 +13,8 @@ defmodule PgQueue.QueueCase do
   end
 
   setup tags do
-    # A no-op once test_helper.exs has run, unless something in this VM pointed
-    # pgqueue at another repo since.
+    # Re-asserts the repo test_helper.exs set, in case something in this VM
+    # pointed pgqueue at another repo since.
     PgQueue.Testing.put_repo(PgQueue.TestRepo)
 
     pid = Ecto.Adapters.SQL.Sandbox.start_owner!(PgQueue.TestRepo, shared: not tags[:async])

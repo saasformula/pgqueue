@@ -29,19 +29,5 @@ defmodule PgQueue.Config do
   @spec repo() :: module()
   def repo, do: fetch!(:repo)
 
-  # For `PgQueue.Testing.put_repo/1`. Leaves the env untouched when `key`
-  # already holds `value`.
-  @doc false
-  @spec put(atom(), term()) :: :ok
-  def put(key, value) do
-    env = env()
-
-    if Keyword.get(env, key) != value do
-      Application.put_env(:pgqueue, PgQueue, Keyword.put(env, key, value))
-    end
-
-    :ok
-  end
-
   defp env, do: Application.get_env(:pgqueue, PgQueue, [])
 end

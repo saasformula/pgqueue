@@ -77,14 +77,8 @@ defmodule PgQueue.Testing do
   suite asserts its own repo instead of depending on run order.
   """
   def put_repo(repo) when is_atom(repo) do
-    PgQueue.Config.put(:repo, repo)
-
-    # Guarded: `persistent_term.put/2` triggers a global scan, so only pay for
-    # it when the repo actually changes hands.
-    if :persistent_term.get({PgQueue.Pgmq, :repo}, nil) != repo do
-      :persistent_term.put({PgQueue.Pgmq, :repo}, repo)
-    end
-
+    Application.put_env(:pgqueue, PgQueue, Keyword.put(PgQueue.Config.all(), :repo, repo))
+    :persistent_term.put({PgQueue.Pgmq, :repo}, repo)
     :ok
   end
 
