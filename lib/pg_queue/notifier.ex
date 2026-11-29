@@ -216,9 +216,9 @@ defmodule PgQueue.Notifier do
     ArgumentError -> :ok
   end
 
-  defp refresh(state) do
-    for name <- Pgmq.notify_disabled(Map.values(state.channels)),
-        queue = Map.get(state.channels, Pgmq.notify_channel(name)) do
+  defp refresh(%{channels: channels, throttle_ms: throttle_ms}) do
+    for name <- Map.values(channels) |> Pgmq.notify_disabled() do
+      queue = Map.get(channels, Pgmq.notify_channel(name))
       enable_notify(queue, state.throttle_ms, create: false)
       nudge(queue)
     end
