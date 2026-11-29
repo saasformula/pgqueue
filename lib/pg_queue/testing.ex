@@ -12,10 +12,9 @@ defmodule PgQueue.Testing do
         assert_enqueued(worker: MyApp.SomeJob, args: %{id: job.id})
       end)
 
-  These helpers look at jobs still on the queue, so a job's `ack` setting
-  does not change what they see before it runs. After it finishes, a job
-  enqueued with `ack: :delete` is gone from the queue and leaves no row for
-  `PgQueue.Pgmq.archived/1` either — assert on its effects instead.
+  These helpers look at jobs still on the queue. A finished job is in
+  `PgQueue.Pgmq.archived/1` instead — unless it ran with `ack: :delete`, which
+  leaves no row anywhere: assert on its effects.
   """
 
   import ExUnit.Assertions
@@ -70,30 +69,16 @@ defmodule PgQueue.Testing do
   @doc """
   Points pgqueue at `repo` for the rest of the current run.
 
-  `PgQueue.Pgmq` resolves the repo once and memoizes it in `:persistent_term`,
-  which is a sound optimization in production — the repo never changes at
-  runtime — but it means the *first* suite to touch the queue in a VM fixes the
-  repo for every suite after it. Under a single umbrella `mix test`, pgqueue's
-  own suite and each host app's suite share that VM, so whichever ran first won
-  and the others queried a repo they hold no sandbox checkout on
-  (`DBConnection.OwnershipError`).
-
-  Call this from a test case's `setup` so each suite asserts its own repo
-  instead of depending on the order the apps happen to run in.
+  `PgQueue.Pgmq` memoizes the repo on first use — sound in production, where it
+  never changes — so the *first* suite to touch the queue in a VM fixes it for
+  every suite after it. When several apps' suites share one VM (an umbrella
+  `mix test`), the others then query a repo they hold no sandbox checkout on
+  (`DBConnection.OwnershipError`). Call this from a test case's `setup` so each
+  suite asserts its own repo instead of depending on run order.
   """
   def put_repo(repo) when is_atom(repo) do
-    config = Application.get_env(:pgqueue, PgQueue, [])
-
-    if Keyword.get(config, :repo) != repo do
-      Application.put_env(:pgqueue, PgQueue, Keyword.put(config, :repo, repo))
-    end
-
-    # Guarded: `persistent_term.put/2` triggers a global scan, so only pay for
-    # it when the repo actually changes hands.
-    if :persistent_term.get({PgQueue.Pgmq, :repo}, nil) != repo do
-      :persistent_term.put({PgQueue.Pgmq, :repo}, repo)
-    end
-
+    Application.put_env(:pgqueue, PgQueue, Keyword.put(PgQueue.Config.all(), :repo, repo))
+    :persistent_term.put({PgQueue.Pgmq, :repo}, repo)
     :ok
   end
 

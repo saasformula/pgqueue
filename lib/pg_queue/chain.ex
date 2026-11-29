@@ -69,7 +69,7 @@ defmodule PgQueue.Chain do
   that is still queued (or, per the `:hold` policies, archived as
   `cancelled`/`discarded`). If one exists it snoozes until that predecessor
   could next change state (see `PgQueue.Snooze` — never less than `:wait`
-  seconds, default `#{5}`), so a successor behind a job scheduled for tomorrow
+  seconds, default `5`), so a successor behind a job scheduled for tomorrow
   snoozes once, not thousands of times. Because the gate reads the queue
   *table* — not message visibility — the reordering hazards pgmq documents for
   plain reads (retry backoffs, visibility-timeout expiry, delays) cannot let a
@@ -103,6 +103,10 @@ defmodule PgQueue.Chain do
       `:on_discarded`. `:by` accepts `:worker`, `[args: key | keys]`,
       `[meta: key | keys]`, or a combination.
     * `:wait` — floor, in seconds, for the snooze between checks. Default `5`.
+
+  The options are checked once, as the worker compiles: an unknown `:chain`
+  key, `:by` source or policy raises `ArgumentError` there rather than on the
+  first job.
   """
 
   alias PgQueue.Job
@@ -113,137 +117,144 @@ defmodule PgQueue.Chain do
 
   @callback process(job :: Job.t()) :: PgQueue.Worker.result()
 
+  # What `use PgQueue.Chain` boils its options down to, once, as the worker
+  # compiles: the partition as `{source, keys}` pairs in the order given, the
+  # archived statuses that hold the chain, and the snooze floor in seconds.
+  @typep chain :: %{
+           by: [{:args | :meta, [String.t()]}],
+           hold: [String.t()],
+           wait: non_neg_integer()
+         }
+
   @doc false
   defmacro __using__(opts) do
     {chain_opts, worker_opts} = Keyword.split(opts, [:chain, :wait])
-    validate_hold_ack!(chain_opts, worker_opts)
 
     quote location: :keep do
       use PgQueue.Worker, unquote(worker_opts)
 
       @behaviour PgQueue.Chain
 
-      @__chain_opts__ unquote(chain_opts)
+      @__chain__ PgQueue.Chain.__options__(unquote(chain_opts), unquote(worker_opts[:ack]))
 
       # PgQueue.insert/2 stamps this as the message's `x-pgmq-group`, so fifo
       # queues claim the chain strictly in order.
       @doc false
       def __chain_group__(%PgQueue.Job{} = job) do
-        PgQueue.Chain.__group__(__MODULE__, job, @__chain_opts__)
+        PgQueue.Chain.__group__(__MODULE__, job, @__chain__)
       end
 
       @impl PgQueue.Worker
       def perform(%PgQueue.Job{} = job) do
-        PgQueue.Chain.__perform__(__MODULE__, job, @__chain_opts__)
+        PgQueue.Chain.__perform__(__MODULE__, job, @__chain__)
       end
     end
   end
 
-  # A `:hold` policy finds terminal predecessors in the archive, which a
-  # deleted message never reaches — the combination would silently ignore.
-  defp validate_hold_ack!(chain_opts, worker_opts) do
-    if Keyword.get(worker_opts, :ack) == :delete and
-         holding_statuses(Keyword.get(chain_opts, :chain, [])) != [] do
+  @doc false
+  @spec __options__(keyword(), Job.ack() | nil) :: chain()
+  def __options__(opts, ack) do
+    chain =
+      opts
+      |> Keyword.get(:chain, [])
+      |> Keyword.validate!(by: :worker, on_cancelled: :ignore, on_discarded: :ignore)
+
+    hold =
+      for {policy, status} <- [on_cancelled: "cancelled", on_discarded: "discarded"],
+          hold?(policy, chain[policy]),
+          do: status
+
+    # A `:hold` policy finds terminal predecessors in the archive, which a
+    # deleted message never reaches — the combination would silently ignore.
+    if hold != [] and ack == :delete do
       raise ArgumentError,
             "PgQueue.Chain: an :on_cancelled/:on_discarded :hold policy needs archived " <>
               "predecessors, so it cannot be combined with ack: :delete"
     end
+
+    %{by: parse_by(chain[:by]), hold: hold, wait: wait!(Keyword.get(opts, :wait, @default_wait))}
+  end
+
+  defp hold?(_policy, :hold), do: true
+  defp hold?(_policy, :ignore), do: false
+  defp hold?(policy, other), do: invalid!(policy, ":ignore or :hold", other)
+
+  defp wait!(wait) when is_integer(wait) and wait >= 0, do: wait
+  defp wait!(wait), do: invalid!(:wait, "a non-negative integer (seconds)", wait)
+
+  defp parse_by(by) when by in [nil, :worker], do: []
+
+  defp parse_by(by) when is_list(by) do
+    Enum.flat_map(by, fn
+      :worker -> []
+      {source, keys} when source in [:args, :meta] -> [{source, string_keys(keys)}]
+      _other -> invalid_by!(by)
+    end)
+  end
+
+  defp parse_by(by), do: invalid_by!(by)
+
+  defp string_keys(keys), do: keys |> List.wrap() |> Enum.map(&to_string/1)
+
+  defp invalid_by!(by), do: invalid!(:by, ":worker or a list of args:/meta: keys", by)
+
+  defp invalid!(option, expected, value) do
+    raise ArgumentError,
+          "PgQueue.Chain: #{inspect(option)} must be #{expected}, got: #{inspect(value)}"
   end
 
   @doc false
-  @spec __group__(module(), Job.t(), keyword()) :: String.t()
-  def __group__(module, %Job{} = job, opts) do
+  @spec __group__(module(), Job.t(), chain()) :: String.t()
+  def __group__(module, %Job{} = job, %{by: by}) do
     partition_values =
-      opts
-      |> Keyword.get(:chain, [])
-      |> Keyword.get(:by)
-      |> parse_by()
-      |> Enum.flat_map(fn {source, keys} ->
-        Enum.map(keys, fn key ->
-          # Jason-encoded so values serialize stably and types don't collide
-          # (42 vs "42"), matching the containment semantics of the gate.
-          "#{source}.#{key}=#{Jason.encode!(value_at(job, source, key))}"
-        end)
-      end)
+      for {source, keys} <- by, key <- keys do
+        # Jason-encoded so values serialize stably and types don't collide
+        # (42 vs "42"), matching the containment semantics of the gate.
+        "#{source}.#{key}=#{Jason.encode!(value_at(job, source, key))}"
+      end
 
     Enum.join([to_string(module) | partition_values], "|")
   end
 
   @doc false
-  @spec __perform__(module(), Job.t(), keyword()) :: PgQueue.Worker.result()
-  def __perform__(module, %Job{} = job, opts) do
-    chain = Keyword.get(opts, :chain, [])
-    floor = Keyword.get(opts, :wait, @default_wait)
-
-    case block_status(job, chain, floor) do
-      :clear ->
-        module.process(job)
-
-      {:blocked, seconds} ->
-        {:snooze, seconds}
+  @spec __perform__(module(), Job.t(), chain()) :: PgQueue.Worker.result()
+  def __perform__(module, %Job{} = job, chain) do
+    case block_status(job, chain) do
+      :clear -> module.process(job)
+      {:blocked, seconds} -> {:snooze, seconds}
     end
   end
 
   # Returns `:clear`, or `{:blocked, seconds}` where `seconds` snoozes until the
-  # earliest blocking predecessor could next change state — so a successor
-  # behind a far-future job snoozes once rather than every `floor` seconds.
-  defp block_status(%Job{} = job, chain, floor) do
-    match = partition_match(job, Keyword.get(chain, :by))
-
+  # earliest pending predecessor could next change state — so a successor
+  # behind a far-future job snoozes once rather than every `wait` seconds. A
+  # held predecessor never changes state on its own, so with nothing pending
+  # the snooze is the `wait` floor.
+  defp block_status(%Job{} = job, %{by: by, hold: hold, wait: wait}) do
+    match = partition_match(job, by)
     pending = Pgmq.queued_matching(job.queue, match, before: job.id)
-    held = held_predecessors(job, match, chain)
 
-    cond do
-      pending == [] and held == [] -> :clear
-      pending == [] -> {:blocked, floor}
-      true -> {:blocked, Snooze.until_ready(pending, floor)}
+    if pending == [] and held_predecessors(job, match, hold) == [] do
+      :clear
+    else
+      {:blocked, Snooze.until_ready(pending, wait)}
     end
   end
 
-  # Terminal predecessors only block under a `:hold` policy; they will never
-  # change state on their own, so the snooze falls back to the floor.
-  defp held_predecessors(job, match, chain) do
-    case holding_statuses(chain) do
-      [] ->
-        []
+  # Terminal predecessors only block under a `:hold` policy.
+  defp held_predecessors(_job, _match, []), do: []
 
-      statuses ->
-        Pgmq.archived_matching(job.queue, match, before: job.id, status: statuses)
-    end
-  end
-
-  defp holding_statuses(chain) do
-    []
-    |> hold("cancelled", Keyword.get(chain, :on_cancelled, :ignore))
-    |> hold("discarded", Keyword.get(chain, :on_discarded, :ignore))
-  end
-
-  defp hold(statuses, status, :hold), do: [status | statuses]
-  defp hold(statuses, _status, _ignore), do: statuses
-
-  # --- Partitioning -------------------------------------------------------
+  defp held_predecessors(job, match, statuses),
+    do: Pgmq.archived_matching(job.queue, match, before: job.id, status: statuses)
 
   # The jsonb containment fragment identifying this job's chain: same worker,
   # plus the configured args/meta key values taken from the job itself.
   defp partition_match(%Job{} = job, by) do
-    by
-    |> parse_by()
-    |> Enum.reduce(%{"worker" => to_string(job.worker)}, fn {source, keys}, match ->
-      values = Map.new(keys, fn key -> {to_string(key), value_at(job, source, key)} end)
-      Map.update(match, source_key(source), values, &Map.merge(&1, values))
+    Enum.reduce(by, %{"worker" => to_string(job.worker)}, fn {source, keys}, match ->
+      values = Map.new(keys, &{&1, value_at(job, source, &1)})
+      Map.update(match, Atom.to_string(source), values, &Map.merge(&1, values))
     end)
   end
 
-  defp parse_by(nil), do: []
-  defp parse_by(:worker), do: []
-  defp parse_by(spec) when is_list(spec), do: Enum.flat_map(spec, &parse_part/1)
-
-  defp parse_part(:worker), do: []
-  defp parse_part({source, keys}) when source in [:args, :meta], do: [{source, List.wrap(keys)}]
-
-  defp source_key(:args), do: "args"
-  defp source_key(:meta), do: "meta"
-
-  defp value_at(%Job{args: args}, :args, key), do: Map.get(args, to_string(key))
-  defp value_at(%Job{meta: meta}, :meta, key), do: Map.get(meta, to_string(key))
+  defp value_at(%Job{} = job, source, key), do: job |> Map.fetch!(source) |> Map.get(key)
 end

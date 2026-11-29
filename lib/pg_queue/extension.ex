@@ -38,11 +38,7 @@ defmodule PgQueue.Extension do
 
   @doc "The extension modules configured under `config :pgqueue, PgQueue, extensions: [...]`."
   @spec configured() :: [module()]
-  def configured do
-    :pgqueue
-    |> Application.get_env(PgQueue, [])
-    |> Keyword.get(:extensions, [])
-  end
+  def configured, do: PgQueue.Config.fetch!(:extensions)
 
   @doc false
   @spec child_specs(keyword()) :: [Supervisor.child_spec() | {module(), term()}]

@@ -2,7 +2,7 @@ import Config
 
 # The suite's own repo (test/support/test_repo.ex), pointed at a disposable
 # local database that the `mix test` alias creates (`ecto.create`).
-# test/test_helper.exs installs pgmq and the workflow tables on it.
+# test/test_helper.exs installs pgmq on it.
 config :pgqueue, PgQueue.TestRepo,
   username: System.get_env("PGUSER", "postgres"),
   password: System.get_env("PGPASSWORD", "postgres"),

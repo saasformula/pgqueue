@@ -4,27 +4,26 @@ defmodule PgQueue.Producer do
 
   Concurrency is bounded by `:concurrency`: the producer never has more than that
   many jobs running at once. Each job runs — and acknowledges its own outcome —
-  in a monitored task under `PgQueue.TaskSupervisor`
-  (`PgQueue.execute_claimed/2`), so a job crash can never take the producer
-  down, and a job that finishes while its producer is restarting is still
-  archived instead of staying claimed until the visibility timeout re-runs it.
-  The task's completion report is pure capacity bookkeeping; only a task that
-  dies *before* its ack (killed mid-run) is applied by the producer, as a
-  retryable `{:error, _}`, from the `:DOWN` fallback. A single periodic timer
-  drives polling; finishing a job triggers an immediate top-up dispatch without
-  stacking extra timers, and `PgQueue.Notifier` can nudge the producer
-  out-of-band.
+  in a monitored task under `PgQueue.TaskSupervisor` (see
+  `PgQueue.execute_claimed/2`), so a job crash never takes the producer down
+  and a producer restart never loses a finished job's ack. The task's completion
+  report is pure capacity bookkeeping; only a task that dies *before* its ack
+  (killed mid-run) is applied by the producer, as a retryable `{:error, _}`,
+  from the `:DOWN` fallback.
+
+  A single periodic timer drives polling; finishing a job triggers an immediate
+  top-up dispatch without stacking extra timers, and `PgQueue.Notifier` can
+  nudge the producer out-of-band.
 
   With `fifo: true`, claiming goes through `PgQueue.Pgmq.read_grouped_head/3`
-  instead of plain reads: at most one message per `x-pgmq-group` is in flight,
-  and a group whose head is snoozed or backing off holds the whole group — the
-  strict per-group FIFO of pgmq's FIFO queues.
+  instead of plain reads: the strict per-group FIFO described there.
   """
 
   use GenServer
 
   require Logger
 
+  alias PgQueue.Config
   alias PgQueue.Pgmq
 
   @doc false
@@ -79,8 +78,8 @@ defmodule PgQueue.Producer do
       fifo: fifo,
       runtime: runtime,
       concurrency: Keyword.get(opts, :concurrency, 1),
-      poll_interval: Keyword.get(opts, :poll_interval, 1_000),
-      job_timeout: Keyword.get(opts, :job_timeout, 300),
+      poll_interval: Keyword.get(opts, :poll_interval, Config.fetch!(:poll_interval)),
+      job_timeout: Keyword.get(opts, :job_timeout, Config.fetch!(:job_timeout)),
       # task ref => the Job it is running
       running: %{}
     }
@@ -107,9 +106,8 @@ defmodule PgQueue.Producer do
   # another timer — the periodic :poll loop stays the only timer owner.
   def handle_info(:notify, state), do: {:noreply, dispatch(state)}
 
-  # A job task finished. It already applied its own outcome
-  # (`PgQueue.execute_claimed/2`) before replying, so the report is pure
-  # capacity bookkeeping: free the slot and top up — never apply again here.
+  # A job task finished, having already applied its own outcome: free the slot
+  # and top up — never apply again here.
   def handle_info({ref, _outcome}, state) when is_map_key(state.running, ref) do
     Process.demonitor(ref, [:flush])
     {_job, running} = Map.pop(state.running, ref)

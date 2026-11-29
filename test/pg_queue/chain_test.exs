@@ -173,7 +173,10 @@ defmodule PgQueue.ChainTest do
       assert groups[a1.id] == groups[a2.id]
       assert groups[a1.id] != groups[b1.id]
       assert groups[a1.id] != groups[w1.id]
-      assert groups[a1.id] =~ "ChainByArgWorker"
+
+      # The group is stored on the message, so its format must not drift.
+      assert groups[a1.id] == "#{ChainByArgWorker}|args.account_id=1"
+      assert groups[w1.id] == "#{ChainByWorkerWorker}"
     end)
   end
 
@@ -215,7 +218,31 @@ defmodule PgQueue.ChainTest do
     end)
   end
 
+  test "options are checked when the worker compiles" do
+    for {opts, message} <- [
+          {[chain: [by: [payload: :id]]], ~r/:by must be :worker or a list of args:\/meta: keys/},
+          {[chain: [by: :account]], ~r/:by must be :worker or a list of args:\/meta: keys/},
+          {[chain: [on_cancelled: :halt]], ~r/:on_cancelled must be :ignore or :hold/},
+          {[chain: [on_canceled: :hold]], ~r/unknown keys \[:on_canceled\]/},
+          {[wait: 1.5], ~r/:wait must be a non-negative integer/}
+        ] do
+      assert_raise ArgumentError, message, fn -> compile_chain(opts) end
+    end
+  end
+
   # --- helpers ------------------------------------------------------------
+
+  defp compile_chain(opts) do
+    name = Module.concat(__MODULE__, "Invalid#{System.unique_integer([:positive])}")
+
+    Code.compile_quoted(
+      quote do
+        defmodule unquote(name) do
+          use PgQueue.Chain, unquote(opts)
+        end
+      end
+    )
+  end
 
   defp args(run_id, label, opts \\ []) do
     %{"run_id" => run_id, "label" => label}

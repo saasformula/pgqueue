@@ -11,12 +11,8 @@ defmodule PgQueue.Job do
   removed, or only a newer node has it), it stays the raw string and
   `PgQueue.run_job/1` fails the job with `{:error, {:unknown_worker, name}}`.
 
-  `ack` is how the queue acknowledges the job once it is finished (completed,
-  cancelled or discarded): `:archive` (the default) moves the message to the
-  queue's archive, where it stays as the job's record until pruned; `:delete`
-  removes it outright. It travels in the message, so it is read from the
-  claimed job, never from the worker module. See "Acknowledgement" in
-  `PgQueue.Worker`.
+  `ack` is how the queue acknowledges the finished job: `:archive` (the
+  default) or `:delete`. See "Acknowledgement" in `PgQueue.Worker`.
   """
 
   @enforce_keys [:queue, :worker, :args, :max_attempts]

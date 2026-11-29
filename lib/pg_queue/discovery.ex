@@ -34,6 +34,7 @@ defmodule PgQueue.Discovery do
 
   require Logger
 
+  alias PgQueue.Config
   alias PgQueue.Notifier
   alias PgQueue.Pgmq
   alias PgQueue.Producer
@@ -63,10 +64,10 @@ defmodule PgQueue.Discovery do
   def init(opts) do
     state = %{
       queues: Keyword.fetch!(opts, :queues),
-      scan_interval: Keyword.get(opts, :scan_interval, 30_000),
-      poll_interval: Keyword.get(opts, :poll_interval, 1_000),
-      job_timeout: Keyword.get(opts, :job_timeout, 300),
-      notify: Keyword.get(opts, :notify, false)
+      scan_interval: Keyword.get(opts, :scan_interval, Config.fetch!(:queue_scan_interval)),
+      poll_interval: Keyword.get(opts, :poll_interval, Config.fetch!(:poll_interval)),
+      job_timeout: Keyword.get(opts, :job_timeout, Config.fetch!(:job_timeout)),
+      notify: Keyword.get(opts, :notify, Config.fetch!(:notify))
     }
 
     Process.monitor(@supervisor)

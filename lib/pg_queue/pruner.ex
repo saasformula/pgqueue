@@ -15,6 +15,7 @@ defmodule PgQueue.Pruner do
 
   require Logger
 
+  alias PgQueue.Config
   alias PgQueue.Pgmq
 
   def start_link(opts) do
@@ -25,8 +26,8 @@ defmodule PgQueue.Pruner do
   def init(opts) do
     state = %{
       queues: Keyword.get(opts, :queues, []),
-      max_age: Keyword.get(opts, :max_age, 60 * 60 * 24 * 7),
-      interval: Keyword.get(opts, :interval, 60 * 60 * 1_000),
+      max_age: Keyword.get(opts, :max_age, Config.fetch!(:prune_max_age)),
+      interval: Keyword.get(opts, :interval, Config.fetch!(:prune_interval)),
       extensions: Keyword.get(opts, :extensions, [])
     }
 
