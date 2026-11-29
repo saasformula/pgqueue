@@ -84,8 +84,22 @@ defmodule PgQueue.Discovery do
   end
 
   def handle_info({:queue_created, queue}, state) when is_binary(queue) do
-    if wanted?(state, queue) and not Map.has_key?(running(), queue) and exists?(queue),
-      do: start_queue(state, queue)
+    cond do
+      not wanted?(state, queue) ->
+        :ok
+
+      # Created again under a name this instance still runs (dropped and
+      # re-created between two scans): the producer carries on, but the new
+      # table has no insert trigger yet.
+      Map.has_key?(running(), queue) ->
+        if state.notify, do: Notifier.add_queue(queue)
+
+      exists?(queue) ->
+        start_queue(state, queue)
+
+      true ->
+        :ok
+    end
 
     {:noreply, state}
   end

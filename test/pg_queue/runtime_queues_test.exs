@@ -208,6 +208,33 @@ defmodule PgQueue.RuntimeQueuesTest do
       assert Pgmq.create_fifo_index("rtq_gone", create: false) == :absent
     end
 
+    test "a queue dropped and created again gets its insert trigger back" do
+      triggers = fn ->
+        TestRepo.query!(
+          "SELECT count(*)::int FROM pg_trigger WHERE tgrelid = 'pgmq.q_rtq_again'::regclass AND NOT tgisinternal"
+        ).rows
+      end
+
+      notifier = start_supervised!({PgQueue.Notifier, queues: [], discovery: true})
+      Pgmq.create("rtq_again")
+      discovery = start_discovery(["rtq_*": 1], notify: true)
+      :sys.get_state(notifier)
+      pid = producer("rtq_again")
+      assert triggers.() == [[1]]
+
+      # Before any scan sees it gone.
+      Pgmq.drop("rtq_again")
+      Pgmq.create("rtq_again")
+      assert triggers.() == [[0]]
+
+      Discovery.queue_created("rtq_again")
+      :sys.get_state(discovery)
+      :sys.get_state(notifier)
+
+      assert triggers.() == [[1]]
+      assert producer("rtq_again") == pid
+    end
+
     test "a restart starts no queue twice" do
       Pgmq.create("rtq_once")
       start_discovery("rtq_*": 1)

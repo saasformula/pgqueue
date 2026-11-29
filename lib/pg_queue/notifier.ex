@@ -46,8 +46,10 @@ defmodule PgQueue.Notifier do
 
   @doc """
   Turns on `queue`'s insert trigger and LISTENs on its channel, for a queue
-  started after boot. Does nothing for a queue already covered, or when the
-  notifier is not running.
+  started after boot. For a queue already covered it only makes sure the
+  trigger is (still) there, which a queue dropped and created again needs.
+  Does nothing for a queue that no longer exists, or when the notifier is not
+  running.
   """
   @spec add_queue(Pgmq.queue()) :: :ok
   def add_queue(queue), do: GenServer.cast(__MODULE__, {:add_queue, queue})
@@ -111,25 +113,23 @@ defmodule PgQueue.Notifier do
   def handle_cast({:add_queue, queue}, state) do
     channel = Pgmq.notify_channel(queue)
 
-    cond do
-      Map.has_key?(state.channels, channel) ->
-        {:noreply, state}
-
+    # Also for a queue already covered: knowing its channel is no proof that
+    # the trigger is there. A queue dropped and created again has a new table
+    # without one, and an earlier attempt may have failed. It costs one query
+    # when the trigger is in place.
+    case enable_notify(queue, state.throttle_ms, create: false) do
       # Dropped before this cast was handled: nothing to cover, and the
       # queue must not be created again.
-      enable_notify(queue, state.throttle_ms, create: false) == :absent ->
+      :absent ->
         {:noreply, state}
 
-      true ->
-        ref = listen(state.conn, channel)
+      _enabled_or_failed ->
+        listens =
+          Map.put_new_lazy(state.listens, channel, fn -> listen(state.conn, channel) end)
+
         nudge(queue)
 
-        {:noreply,
-         %{
-           state
-           | channels: Map.put(state.channels, channel, queue),
-             listens: Map.put(state.listens, channel, ref)
-         }}
+        {:noreply, %{state | channels: Map.put(state.channels, channel, queue), listens: listens}}
     end
   end
 
