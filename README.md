@@ -82,6 +82,12 @@ Oban instance with `PgQueue`.
    not read. Every matching queue is polled on every instance, so a long
    `poll_interval` with `notify: true` keeps many idle queues cheap.
 
+   Whoever owns such a queue may drop it at any time, and may create it
+   again under the same name: pgqueue never creates one itself
+   (`PgQueue.Pgmq.exists?/1` tells whether it is there), and a job still
+   running from a dropped queue cannot acknowledge a message of its
+   replacement.
+
 3. Add `PgQueue.child_specs/0` to the supervision tree **after the repo**:
 
    ```elixir
@@ -168,6 +174,7 @@ own.
 | `PgQueue.Worker` / `PgQueue.Job` | `Oban.Worker`-style behaviour + job struct. |
 | `PgQueue.Chain` / `PgQueue.Snooze` | FIFO chains, snooze semantics. |
 | `PgQueue.Extension` | Hooks for libraries built on the queue (children, notifier channels, pruning). |
+| `PgQueue.Discovery` | Starts and stops the producers of queues created at runtime that match a prefix entry. |
 | `PgQueue.Producer` / `PgQueue.Pruner` | Per-queue poller + top-up dispatch; archive trimming. |
 | `PgQueue.Notifier` | Opt-in LISTEN/NOTIFY wakes. |
 | `PgQueue.Initializer` | Creates configured queues at boot. |
