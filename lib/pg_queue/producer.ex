@@ -25,6 +25,7 @@ defmodule PgQueue.Producer do
 
   require Logger
 
+  alias PgQueue.Config
   alias PgQueue.Pgmq
 
   @doc false
@@ -57,8 +58,8 @@ defmodule PgQueue.Producer do
       queue: queue,
       fifo: fifo,
       concurrency: Keyword.get(opts, :concurrency, 1),
-      poll_interval: Keyword.get(opts, :poll_interval, 1_000),
-      job_timeout: Keyword.get(opts, :job_timeout, 300),
+      poll_interval: Keyword.get(opts, :poll_interval, Config.fetch!(:poll_interval)),
+      job_timeout: Keyword.get(opts, :job_timeout, Config.fetch!(:job_timeout)),
       # task ref => the Job it is running
       running: %{}
     }

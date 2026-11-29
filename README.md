@@ -146,6 +146,7 @@ own.
 | Module | Responsibility |
 | --- | --- |
 | `PgQueue` | Engine: `insert/1`, job execution, retry/backoff, `drain_queue/2`, `child_specs/0`. |
+| `PgQueue.Config` | The one reader of `config :pgqueue, PgQueue` and the one table of defaults. |
 | `PgQueue.Pgmq` | Thin client over pgmq's `pgmq.*` functions (send/read/delete/archive/set_vt/metrics); adds Oban-style terminal `status`/`meta` and a `snooze`. |
 | `PgQueue.Worker` / `PgQueue.Job` | `Oban.Worker`-style behaviour + job struct. |
 | `PgQueue.Chain` / `PgQueue.Snooze` | FIFO chains, snooze semantics. |

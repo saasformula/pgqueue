@@ -28,6 +28,9 @@ defmodule PgQueue do
         prune_max_age: 60 * 60 * 24 * 7,
         prune_interval: :timer.hours(1)
 
+  Only `:repo` is required; `PgQueue.Config` holds the default of every other
+  key.
+
   A queue is `name: concurrency`, or `name: [concurrency: n, fifo: true]` for
   strict-FIFO claiming: its producer reads with `PgQueue.Pgmq.read_grouped_head/3`
   — at most one in-flight message per `x-pgmq-group` — instead of plain reads.
@@ -55,6 +58,7 @@ defmodule PgQueue do
 
   require Logger
 
+  alias PgQueue.Config
   alias PgQueue.Initializer
   alias PgQueue.Job
   alias PgQueue.Notifier
@@ -66,11 +70,6 @@ defmodule PgQueue do
   # `PgQueue.Testing.with_testing_mode/2`. Mirrors Oban.Testing; production
   # never sets it.
   @testing_mode_key :pg_queue_testing_mode
-
-  @default_poll_interval 1_000
-  @default_job_timeout 300
-  @default_prune_max_age 60 * 60 * 24 * 7
-  @default_prune_interval 60 * 60 * 1_000
 
   # ── Enqueuing ──
 
@@ -513,7 +512,7 @@ defmodule PgQueue do
       queue: queue,
       worker: to_worker(message["worker"]),
       args: message["args"] || %{},
-      max_attempts: message["max_attempts"] || 20,
+      max_attempts: message["max_attempts"] || PgQueue.Worker.default_max_attempts(),
       attempt: read_ct,
       enqueued_at: enqueued_at,
       ack: to_ack(message["ack"]),
@@ -557,9 +556,9 @@ defmodule PgQueue do
     if testing_mode() in [:inline, :manual] do
       []
     else
-      poll_interval = Keyword.get(config(), :poll_interval, @default_poll_interval)
-      job_timeout = Keyword.get(config(), :job_timeout, @default_job_timeout)
-      queues = configured_queues()
+      config = Config.all()
+      queues = configured_queues(config)
+      queue_names = Keyword.keys(queues)
 
       producers =
         for {queue, opts} <- queues do
@@ -567,24 +566,24 @@ defmodule PgQueue do
            queue: queue,
            concurrency: opts[:concurrency],
            fifo: opts[:fifo],
-           poll_interval: poll_interval,
-           job_timeout: job_timeout}
+           poll_interval: config[:poll_interval],
+           job_timeout: config[:job_timeout]}
         end
 
       pruner =
         {Pruner,
-         queues: Keyword.keys(queues),
-         max_age: Keyword.get(config(), :prune_max_age, @default_prune_max_age),
-         interval: Keyword.get(config(), :prune_interval, @default_prune_interval),
-         extensions: PgQueue.Extension.configured()}
+         queues: queue_names,
+         max_age: config[:prune_max_age],
+         interval: config[:prune_interval],
+         extensions: config[:extensions]}
 
       notifier =
-        if Keyword.get(config(), :notify, false) do
+        if config[:notify] do
           [
             {Notifier,
-             queues: Keyword.keys(queues),
-             throttle_ms: Keyword.get(config(), :notify_throttle_ms, 250),
-             extensions: PgQueue.Extension.configured()}
+             queues: queue_names,
+             throttle_ms: config[:notify_throttle_ms],
+             extensions: config[:extensions]}
           ]
         else
           []
@@ -592,19 +591,17 @@ defmodule PgQueue do
 
       # The initializer provisions every configured queue before the producers
       # and notifier read them, so the enqueue path never creates on demand.
-      initializer = {Initializer, queues: Keyword.keys(queues)}
+      initializer = {Initializer, queues: queue_names}
 
       # Extension children start before the notifier that dispatches to them.
       [initializer, {Registry, keys: :unique, name: PgQueue.Registry}] ++
-        PgQueue.Extension.child_specs(config()) ++ [pruner | producers] ++ notifier
+        PgQueue.Extension.child_specs(config) ++ [pruner | producers] ++ notifier
     end
   end
 
   # A queue configures as `name: concurrency` or `name: [concurrency: n, fifo: bool]`.
-  defp configured_queues do
-    config()
-    |> Keyword.get(:queues, [])
-    |> Enum.map(fn
+  defp configured_queues(config) do
+    Enum.map(config[:queues], fn
       {queue, concurrency} when is_integer(concurrency) ->
         {queue, [concurrency: concurrency, fifo: false]}
 
@@ -621,10 +618,8 @@ defmodule PgQueue do
   """
   @spec testing_mode() :: :inline | :manual | nil
   def testing_mode do
-    Process.get(@testing_mode_key) || Keyword.get(config(), :testing)
+    Process.get(@testing_mode_key) || Config.fetch!(:testing)
   end
-
-  defp config, do: Application.get_env(:pgqueue, __MODULE__, [])
 
   # ── Helpers ──
 

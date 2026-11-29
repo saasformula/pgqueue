@@ -21,10 +21,7 @@ defmodule Mix.Tasks.Pgqueue.Install do
 
   @impl Mix.Task
   def run(_args) do
-    repo =
-      :pgqueue
-      |> Application.fetch_env!(PgQueue)
-      |> Keyword.fetch!(:repo)
+    repo = PgQueue.Config.repo()
 
     {:ok, _} = Application.ensure_all_started(:ecto_sql)
     {:ok, _} = repo.start_link(pool_size: 2)

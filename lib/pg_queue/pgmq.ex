@@ -39,6 +39,8 @@ defmodule PgQueue.Pgmq do
   it from the vendored SQL — no `CREATE EXTENSION` involved).
   """
 
+  alias PgQueue.Config
+
   @type queue :: atom() | String.t()
   @type message :: %{
           msg_id: integer(),
@@ -290,11 +292,12 @@ defmodule PgQueue.Pgmq do
   @doc """
   Enables pgmq's insert notifications on `queue` (creating it if needed): an
   `AFTER INSERT` trigger fires `pg_notify` on `notify_channel/1`, throttled to
-  at most one notification per `throttle_ms`. Wraps `pgmq.enable_notify_insert`.
-  Idempotent (re-running replaces the trigger and throttle).
+  at most one notification per `throttle_ms` (by default the configured
+  `notify_throttle_ms`). Wraps `pgmq.enable_notify_insert`. Idempotent
+  (re-running replaces the trigger and throttle).
   """
   @spec enable_notify(queue(), non_neg_integer()) :: :ok
-  def enable_notify(queue, throttle_ms \\ 250) do
+  def enable_notify(queue, throttle_ms \\ Config.fetch!(:notify_throttle_ms)) do
     name = to_string(queue)
     :ok = create(name)
     query!("SELECT pgmq.enable_notify_insert($1, $2::integer)", [name, throttle_ms])
@@ -547,12 +550,9 @@ defmodule PgQueue.Pgmq do
   # every `query!/2`. The one-time write on first use is the only mutation.
   defp repo do
     with nil <- :persistent_term.get({__MODULE__, :repo}, nil) do
-      Keyword.fetch!(config(), :repo)
-      |> tap(&:persistent_term.put({__MODULE__, :repo}, &1))
+      tap(Config.repo(), &:persistent_term.put({__MODULE__, :repo}, &1))
     end
   end
-
-  defp config, do: Application.get_env(:pgqueue, PgQueue, [])
 
   @doc """
   The name of `queue`'s message table in the `pgmq` schema (`q_<name>`), for

@@ -82,11 +82,7 @@ defmodule PgQueue.Testing do
   instead of depending on the order the apps happen to run in.
   """
   def put_repo(repo) when is_atom(repo) do
-    config = Application.get_env(:pgqueue, PgQueue, [])
-
-    if Keyword.get(config, :repo) != repo do
-      Application.put_env(:pgqueue, PgQueue, Keyword.put(config, :repo, repo))
-    end
+    PgQueue.Config.put(:repo, repo)
 
     # Guarded: `persistent_term.put/2` triggers a global scan, so only pay for
     # it when the repo actually changes hands.
