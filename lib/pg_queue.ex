@@ -171,7 +171,7 @@ defmodule PgQueue do
   archived as `discarded`: it could never run anywhere, and leaving it on the
   queue would make every future claim trip over it again.
   """
-  @spec execute(atom(), Pgmq.message()) :: atom()
+  @spec execute(Pgmq.queue(), Pgmq.message()) :: atom()
   def execute(queue, message) do
     case safe_decode(queue, message) do
       {:ok, job} -> apply_result(queue, job, run_job(job))
@@ -180,7 +180,7 @@ defmodule PgQueue do
   end
 
   @doc false
-  @spec safe_decode(atom(), Pgmq.message()) :: {:ok, Job.t()} | {:error, Exception.t()}
+  @spec safe_decode(Pgmq.queue(), Pgmq.message()) :: {:ok, Job.t()} | {:error, Exception.t()}
   def safe_decode(queue, message) do
     {:ok, decode(queue, message)}
   rescue
@@ -191,7 +191,7 @@ defmodule PgQueue do
   # take the claimer down — the message just stays claimed until its visibility
   # timeout and is discarded on a later claim.
   @doc false
-  @spec discard_undecodable(atom(), Pgmq.message(), Exception.t()) :: :discarded
+  @spec discard_undecodable(Pgmq.queue(), Pgmq.message(), Exception.t()) :: :discarded
   def discard_undecodable(queue, %{msg_id: msg_id}, error) do
     Logger.error(
       "PgQueue: discarding undecodable message #{msg_id} on #{queue}: " <>
@@ -229,7 +229,7 @@ defmodule PgQueue do
   timeout re-delivers it exactly as it always re-delivered unacknowledged
   jobs.
   """
-  @spec execute_claimed(atom(), Job.t()) :: atom()
+  @spec execute_claimed(Pgmq.queue(), Job.t()) :: atom()
   def execute_claimed(queue, %Job{} = job) do
     apply_claimed_result(queue, job, run_job(job))
   end
@@ -373,7 +373,7 @@ defmodule PgQueue do
   `max_attempts`. A terminal job's message is archived with its outcome, or
   deleted when the job carries `ack: :delete`.
   """
-  @spec apply_result(atom(), Job.t(), tuple()) :: atom()
+  @spec apply_result(Pgmq.queue(), Job.t(), tuple()) :: atom()
   def apply_result(queue, %Job{} = job, outcome) do
     case outcome do
       {:ok, _value} ->
@@ -457,7 +457,7 @@ defmodule PgQueue do
       queue drains (default `false`)
     * `:max_passes` - upper bound on `with_scheduled: true` passes (default `50`)
   """
-  @spec drain_queue(atom(), keyword()) :: %{optional(atom()) => non_neg_integer()}
+  @spec drain_queue(Pgmq.queue(), keyword()) :: %{optional(atom()) => non_neg_integer()}
   def drain_queue(queue, opts \\ []) do
     vt = Keyword.get(opts, :vt, 60)
     batch = Keyword.get(opts, :batch, 50)
