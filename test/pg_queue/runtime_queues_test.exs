@@ -172,7 +172,8 @@ defmodule PgQueue.RuntimeQueuesTest do
       Pgmq.drop("rtq_drop")
       rescan(discovery)
 
-      assert running() == ["rtq_keep"]
+      # The registry forgets a stopped producer a moment after it is gone.
+      assert eventually(fn -> running() == ["rtq_keep"] end)
       assert producer("rtq_keep") == keep
     end
 
