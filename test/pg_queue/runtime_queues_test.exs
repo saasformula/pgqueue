@@ -420,6 +420,14 @@ defmodule PgQueue.RuntimeQueuesTest do
       assert restored != replaced
     end
 
+    # A longer name would make a notify channel Postgrex refuses to LISTEN on.
+    test "valid_name?/1 stops at pgmq's 47 characters" do
+      assert Pgmq.valid_name?("q" <> String.duplicate("a", 46))
+      refute Pgmq.valid_name?("q" <> String.duplicate("a", 47))
+      refute Pgmq.valid_name?("")
+      refute Pgmq.valid_name?("rtq-odd")
+    end
+
     test "list_queues/0 names every queue" do
       Pgmq.create("rtq_listed")
       assert "rtq_listed" in Pgmq.list_queues()
