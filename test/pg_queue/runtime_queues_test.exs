@@ -301,6 +301,33 @@ defmodule PgQueue.RuntimeQueuesTest do
   end
 
   describe "PgQueue.Pgmq" do
+    # Replacing the trigger takes the table's strongest lock, so a queue that
+    # already has it is left alone.
+    test "enable_notify/2 leaves an enabled queue's trigger in place" do
+      trigger = fn ->
+        TestRepo.query!(
+          "SELECT oid FROM pg_trigger WHERE tgrelid = 'pgmq.q_rtq_enabled'::regclass AND NOT tgisinternal"
+        ).rows
+      end
+
+      Pgmq.create("rtq_enabled")
+      assert Pgmq.enable_notify("rtq_enabled", 250) == :ok
+      assert [[oid]] = trigger.()
+
+      assert Pgmq.enable_notify("rtq_enabled", 250) == :ok
+      assert trigger.() == [[oid]]
+
+      # A changed throttle, or a lost throttle row, installs it again.
+      assert Pgmq.enable_notify("rtq_enabled", 100) == :ok
+      assert [[replaced]] = trigger.()
+      assert replaced != oid
+
+      TestRepo.query!("DELETE FROM pgmq.notify_insert_throttle WHERE queue_name = 'rtq_enabled'")
+      assert Pgmq.enable_notify("rtq_enabled", 100) == :ok
+      assert [[restored]] = trigger.()
+      assert restored != replaced
+    end
+
     test "list_queues/0 names every queue" do
       Pgmq.create("rtq_listed")
       assert "rtq_listed" in Pgmq.list_queues()

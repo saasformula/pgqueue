@@ -354,17 +354,36 @@ defmodule PgQueue.Pgmq do
   Enables pgmq's insert notifications on `queue` (creating it if needed): an
   `AFTER INSERT` trigger fires `pg_notify` on `notify_channel/1`, throttled to
   at most one notification per `throttle_ms`. Wraps `pgmq.enable_notify_insert`.
-  Idempotent (re-running replaces the trigger and throttle). With
-  `create: false` a missing queue is left alone and the result is `:absent`.
+  Idempotent: a queue that already has the trigger with this throttle is left
+  untouched, since replacing the trigger locks the queue's table against every
+  reader and writer, and this runs on queues in use (on every instance, for
+  every queue it covers). With `create: false` a missing queue is left alone
+  and the result is `:absent`.
   """
   @spec enable_notify(queue(), non_neg_integer(), keyword()) :: :ok | :absent
   def enable_notify(queue, throttle_ms \\ 250, opts \\ []) do
     name = to_string(queue)
 
     with :ok <- ensure_exists(name, opts) do
-      query!("SELECT pgmq.enable_notify_insert($1, $2::integer)", [name, throttle_ms])
+      if not notify_enabled?(name, throttle_ms) do
+        query!("SELECT pgmq.enable_notify_insert($1, $2::integer)", [name, throttle_ms])
+      end
+
       :ok
     end
+  end
+
+  # The insert trigger and its throttle row, both: the trigger notifies only
+  # through the row, which lives in an unlogged table.
+  defp notify_enabled?(name, throttle_ms) do
+    sql =
+      "SELECT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid = to_regclass($1::text) " <>
+        "AND tgname = 'trigger_notify_queue_insert_listeners') " <>
+        "AND EXISTS (SELECT 1 FROM pgmq.notify_insert_throttle " <>
+        "WHERE queue_name = $2 AND throttle_interval_ms = $3::integer)"
+
+    %{rows: [[enabled?]]} = query!(sql, ["pgmq." <> queue_table(name), name, throttle_ms])
+    enabled?
   end
 
   @doc """
