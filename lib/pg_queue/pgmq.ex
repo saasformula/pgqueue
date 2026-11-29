@@ -373,6 +373,30 @@ defmodule PgQueue.Pgmq do
     end
   end
 
+  @doc """
+  The queues among `queues` that exist but whose inserts notify nobody: the
+  insert trigger or its throttle row is missing. The throttle rows live in an
+  unlogged table, which a database crash or a failover empties, and a queue
+  created again has a new table without the trigger. One query for them all,
+  for `PgQueue.Notifier`'s periodic check.
+  """
+  @spec notify_disabled([queue()]) :: [String.t()]
+  def notify_disabled([]), do: []
+
+  def notify_disabled(queues) do
+    names = Enum.map(queues, &safe_name!/1)
+
+    sql =
+      "SELECT q FROM unnest($1::text[]) AS q " <>
+        "WHERE to_regclass('pgmq.q_' || q) IS NOT NULL AND NOT (" <>
+        "EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid = to_regclass('pgmq.q_' || q) " <>
+        "AND tgname = 'trigger_notify_queue_insert_listeners') " <>
+        "AND EXISTS (SELECT 1 FROM pgmq.notify_insert_throttle t WHERE t.queue_name = q))"
+
+    %{rows: rows} = query!(sql, [names])
+    Enum.map(rows, fn [name] -> name end)
+  end
+
   # The insert trigger and its throttle row, both: the trigger notifies only
   # through the row, which lives in an unlogged table.
   defp notify_enabled?(name, throttle_ms) do

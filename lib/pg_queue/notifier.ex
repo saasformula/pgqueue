@@ -23,6 +23,11 @@ defmodule PgQueue.Notifier do
   `remove_queue/1` for every queue it stops. On boot it also covers every queue
   that already has a producer, so a restart keeps the queues discovery started.
 
+  Every minute it checks, in one query, that each covered queue still has its
+  insert trigger and throttle row, and enables the ones that lost them: a
+  database crash or a failover empties pgmq's unlogged throttle table, after
+  which no insert would notify.
+
   Notifications are best-effort by design: the connection auto-reconnects, and
   producers keep polling regardless, so a dropped notification only costs the
   usual poll latency — never a lost job.
@@ -39,6 +44,9 @@ defmodule PgQueue.Notifier do
                     socket socket_dir parameters connect_timeout)a
 
   @queue_created_channel Pgmq.queue_created_channel()
+
+  # How often to check that every covered queue still notifies (ms).
+  @refresh_interval 60_000
 
   def start_link(opts) do
     GenServer.start_link(__MODULE__, opts, name: __MODULE__)
@@ -73,6 +81,7 @@ defmodule PgQueue.Notifier do
       configured: MapSet.new(configured, &to_string/1),
       throttle_ms: Keyword.get(opts, :throttle_ms, 250),
       sync_connect: Keyword.get(opts, :sync_connect, false),
+      refresh_interval: Keyword.get(opts, :refresh_interval, @refresh_interval),
       discovery: Keyword.get(opts, :discovery, false),
       channels: Map.new(queues, fn queue -> {Pgmq.notify_channel(queue), queue} end),
       extension_channels: extension_channels(Keyword.get(opts, :extensions, [])),
@@ -108,6 +117,7 @@ defmodule PgQueue.Notifier do
     channels = Map.keys(state.channels) ++ Map.keys(state.extension_channels) ++ created
     listens = Map.new(channels, fn channel -> {channel, listen(conn, channel)} end)
     Enum.each(state.queues, &nudge/1)
+    schedule_refresh(state.refresh_interval)
 
     {:noreply, %{state | conn: conn, listens: listens}}
   end
@@ -169,6 +179,17 @@ defmodule PgQueue.Notifier do
     {:noreply, state}
   end
 
+  # The connection reconnects by itself, so nothing else tells this process
+  # that the database crashed or failed over and took the throttle rows (an
+  # unlogged table) with it, after which no insert notifies. One query finds
+  # the covered queues in that state; each is enabled again and its producer
+  # woken for what it missed.
+  def handle_info(:refresh, state) do
+    refresh(state)
+    schedule_refresh(state.refresh_interval)
+    {:noreply, state}
+  end
+
   def handle_info({:notification, _pid, _ref, @queue_created_channel, queue}, state) do
     PgQueue.Discovery.queue_created(queue)
     {:noreply, state}
@@ -194,6 +215,21 @@ defmodule PgQueue.Notifier do
     # No registry (a notifier started on its own, as in tests).
     ArgumentError -> :ok
   end
+
+  defp refresh(state) do
+    for name <- Pgmq.notify_disabled(Map.values(state.channels)),
+        queue = Map.get(state.channels, Pgmq.notify_channel(name)) do
+      enable_notify(queue, state.throttle_ms, create: false)
+      nudge(queue)
+    end
+
+    :ok
+  rescue
+    error ->
+      Logger.warning("PgQueue.Notifier: refresh failed: #{Exception.message(error)}")
+  end
+
+  defp schedule_refresh(interval), do: Process.send_after(self(), :refresh, interval)
 
   # Drops the LISTENs of the queues that stopped, only while the connection is
   # up. Unlike a listen, Postgrex sends an unlisten whatever the connection's

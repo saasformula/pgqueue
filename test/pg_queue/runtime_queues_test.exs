@@ -344,6 +344,25 @@ defmodule PgQueue.RuntimeQueuesTest do
       assert stale == %{}
     end
 
+    # What a database crash or a failover leaves behind: the triggers, and an
+    # empty (unlogged) throttle table, so no insert notifies.
+    test "the notifier enables a queue again when its throttle row is lost" do
+      Pgmq.create("rtq_lost")
+      notifier = start_supervised!({PgQueue.Notifier, queues: ["rtq_lost"]})
+      :sys.get_state(notifier)
+      assert Pgmq.notify_disabled(["rtq_lost", "rtq_missing"]) == []
+
+      TestRepo.query!("DELETE FROM pgmq.notify_insert_throttle")
+      assert Pgmq.notify_disabled(["rtq_lost", "rtq_missing"]) == ["rtq_lost"]
+
+      {:ok, _owner} = Registry.register(PgQueue.Registry, {:producer, "rtq_lost"}, nil)
+      send(notifier, :refresh)
+      :sys.get_state(notifier)
+
+      assert Pgmq.notify_disabled(["rtq_lost"]) == []
+      assert_receive :notify
+    end
+
     # A job sent before the queue's insert trigger and LISTEN were in place
     # notified nobody; the nudge makes the producer read it now rather than
     # at its next poll.
