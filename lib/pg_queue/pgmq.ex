@@ -94,10 +94,7 @@ defmodule PgQueue.Pgmq do
   @doc "The names of every queue in the database. Wraps `pgmq.list_queues`."
   @spec list_queues() :: [String.t()]
   def list_queues do
-    case soft_query("SELECT queue_name FROM pgmq.list_queues()", []) do
-      {:ok, %{rows: rows}} -> Enum.map(rows, fn [name] -> name end)
-      :absent -> []
-    end
+    Enum.map(soft_query("SELECT queue_name FROM pgmq.list_queues()").rows, fn [name] -> name end)
   end
 
   @doc """
