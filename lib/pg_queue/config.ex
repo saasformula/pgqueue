@@ -11,6 +11,7 @@ defmodule PgQueue.Config do
     notify: false,
     notify_throttle_ms: 250,
     poll_interval: 1_000,
+    queue_scan_interval: 30_000,
     job_timeout: 300,
     prune_max_age: 60 * 60 * 24 * 7,
     prune_interval: 60 * 60 * 1_000,

@@ -9,6 +9,8 @@ defmodule PgQueue.Pgmq do
 
     * `create/1` / `drop/1` — provision a queue (`pgmq.create` / `pgmq.drop_queue`),
       which creates the per-queue tables `pgmq.q_<name>` and `pgmq.a_<name>`;
+      `create/1` also announces the queue on `queue_created_channel/0`;
+    * `list_queues/0` — `pgmq.list_queues`, the names of every queue;
     * `send/3` / `send_batch/3` — `pgmq.send` / `pgmq.send_batch`;
     * `read/3` — `pgmq.read` (claims up to `qty`, hides them for `vt` seconds,
       bumps `read_ct`; best-effort FIFO);
@@ -60,17 +62,71 @@ defmodule PgQueue.Pgmq do
   @status_key "__pgqueue_status"
   @meta_key "__pgqueue_meta"
 
+  # `create/1` announces each queue here, for `PgQueue.Discovery`.
+  @queue_created_channel "pgqueue.queue_created"
   # What `row_to_message/1` and `row_to_archived/1` decode, in column order.
   @message_columns "msg_id, read_ct, enqueued_at, vt, message, headers"
   @archive_columns "msg_id, read_ct, message, archived_at"
 
   # ── Queue provisioning ──
 
-  @doc "Creates `queue` and its archive if absent (idempotent). Wraps `pgmq.create`."
+  @doc """
+  Creates `queue` and its archive if absent (idempotent). Wraps `pgmq.create`.
+
+  It also sends the queue's name on `queue_created_channel/0`, delivered when
+  the transaction commits, so every instance whose config has a matching
+  prefix entry starts reading the queue at once (see `PgQueue.Discovery`).
+  """
   @spec create(queue()) :: :ok
   def create(queue) do
-    query!("SELECT pgmq.create($1)", [to_string(queue)])
+    query!("SELECT pgmq.create($1), pg_notify($2, $1)", [
+      to_string(queue),
+      @queue_created_channel
+    ])
+
     :ok
+  end
+
+  @doc "The NOTIFY channel `create/1` sends a new queue's name on."
+  @spec queue_created_channel() :: String.t()
+  def queue_created_channel, do: @queue_created_channel
+
+  @doc "The names of every queue in the database. Wraps `pgmq.list_queues`."
+  @spec list_queues() :: [String.t()]
+  def list_queues do
+    soft_query("SELECT queue_name FROM pgmq.list_queues()").rows
+    |> Enum.map(fn [name] -> name end)
+  end
+
+  @doc """
+  Whether `queue`'s message table exists. `PgQueue.Discovery` asks before it
+  starts a queue it was only told about.
+  """
+  @spec exists?(queue()) :: boolean()
+  def exists?(queue) do
+    %{rows: [[exists?]]} =
+      query!("SELECT to_regclass($1::text) IS NOT NULL", ["pgmq." <> queue_table(queue)])
+
+    exists?
+  end
+
+  # The helpers below work on a queue that is already read. With `create: true`
+  # (the default, for configured queues) they create it when it is missing,
+  # without announcing it. With `create: false` (queues created at runtime,
+  # which their owner may drop at any moment) a missing queue is `:absent`:
+  # creating it here would bring a dropped queue back for good.
+  defp ensure_exists(name, opts) do
+    cond do
+      exists?(name) ->
+        :ok
+
+      Keyword.get(opts, :create, true) ->
+        query!("SELECT pgmq.create($1)", [name])
+        :ok
+
+      true ->
+        :absent
+    end
   end
 
   @doc "Drops `queue` and its archive table. Wraps `pgmq.drop_queue`."
@@ -181,19 +237,36 @@ defmodule PgQueue.Pgmq do
   @doc """
   Creates pgmq's GIN index on the queue's `headers` column (idempotent),
   recommended before heavy grouped/FIFO reads. Wraps `pgmq.create_fifo_index`.
+  The queue is created when missing, unless `create: false` is given: then a
+  missing queue is left alone and the result is `:absent`.
   """
-  @spec create_fifo_index(queue()) :: :ok
-  def create_fifo_index(queue) do
+  @spec create_fifo_index(queue(), keyword()) :: :ok | :absent
+  def create_fifo_index(queue, opts \\ []) do
     name = to_string(queue)
-    :ok = create(name)
-    query!("SELECT pgmq.create_fifo_index($1)", [name])
-    :ok
+
+    with :ok <- ensure_exists(name, opts) do
+      query!("SELECT pgmq.create_fifo_index($1)", [name])
+      :ok
+    end
   end
 
-  @doc "Deletes (acknowledges) a message without archiving it. Wraps `pgmq.delete`."
-  @spec delete(queue(), integer()) :: :ok
-  def delete(queue, msg_id) do
-    query!("SELECT pgmq.delete($1, $2::bigint)", [to_string(queue), msg_id])
+  @doc """
+  Deletes (acknowledges) a message without archiving it. Wraps `pgmq.delete`.
+
+  ## Options
+
+  `delete/3`, `archive/5`, `set_vt/4` and `snooze/4` all take:
+
+    * `:enqueued_at` - the claimed message's `enqueued_at`. The call then only
+      touches the message that has both this `msg_id` and this timestamp. A
+      queue that was dropped and created again under the same name numbers
+      its messages from 1 again, so a job still running from the old queue
+      would otherwise acknowledge whichever new message has its `msg_id`.
+  """
+  @spec delete(queue(), integer(), keyword()) :: :ok
+  def delete(queue, msg_id, opts \\ []) do
+    name = to_string(queue)
+    on_message(name, "pgmq.delete($1, $2::bigint)", [name, msg_id], opts)
     :ok
   end
 
@@ -207,32 +280,40 @@ defmodule PgQueue.Pgmq do
   wins. So when a job is archived externally (e.g. an extension cancelling a
   whole workflow) while it is executing, the job's own late outcome cannot
   overwrite the cancellation. Returns whether *this* call moved the message to
-  the archive (`false` when it was already gone).
+  the archive (`false` when it was already gone). Takes `:enqueued_at` (see
+  `delete/3`).
   """
-  @spec archive(queue(), integer(), String.t(), map()) :: boolean()
-  def archive(queue, msg_id, status, meta \\ %{}) do
+  @spec archive(queue(), integer(), String.t(), map(), keyword()) :: boolean()
+  def archive(queue, msg_id, status, meta \\ %{}, opts \\ []) do
     name = to_string(queue)
-    %{rows: [[archived_now?]]} = query!("SELECT pgmq.archive($1, $2::bigint)", [name, msg_id])
+    result = on_message(name, "pgmq.archive($1, $2::bigint)", [name, msg_id], opts)
 
     stamp = %{@status_key => status, @meta_key => meta}
+    {same_message, params} = same_message(opts, [msg_id, stamp])
 
     query!(
       "UPDATE pgmq.#{archive_table(name)} SET message = message || $2::jsonb " <>
-        "WHERE msg_id = $1 AND NOT (message ? '#{@status_key}')",
-      [msg_id, stamp]
+        "WHERE msg_id = $1 AND NOT (message ? '#{@status_key}')#{same_message}",
+      params
     )
 
-    archived_now?
+    match?(%{rows: [[true]]}, result)
   end
 
-  @doc "Reschedules a message to become visible `vt_seconds` from now. Wraps `pgmq.set_vt`."
-  @spec set_vt(queue(), integer(), number()) :: :ok
-  def set_vt(queue, msg_id, vt_seconds) do
-    query!("SELECT pgmq.set_vt($1, $2::bigint, $3::integer)", [
-      to_string(queue),
-      msg_id,
-      to_int(vt_seconds)
-    ])
+  @doc """
+  Reschedules a message to become visible `vt_seconds` from now. Wraps
+  `pgmq.set_vt`. Takes `:enqueued_at` (see `delete/3`).
+  """
+  @spec set_vt(queue(), integer(), number(), keyword()) :: :ok
+  def set_vt(queue, msg_id, vt_seconds, opts \\ []) do
+    name = to_string(queue)
+
+    on_message(
+      name,
+      "pgmq.set_vt($1, $2::bigint, $3::integer)",
+      [name, msg_id, to_int(vt_seconds)],
+      opts
+    )
 
     :ok
   end
@@ -242,18 +323,44 @@ defmodule PgQueue.Pgmq do
   bump the current claim added, so a snooze does not consume a retry attempt.
 
   pgmq has no snooze primitive, so this is `pgmq.set_vt` plus a `read_ct`
-  decrement on the queue table.
+  decrement on the queue table. Takes `:enqueued_at` (see `delete/3`).
   """
-  @spec snooze(queue(), integer(), number()) :: :ok
-  def snooze(queue, msg_id, vt_seconds) do
-    :ok = set_vt(queue, msg_id, vt_seconds)
+  @spec snooze(queue(), integer(), number(), keyword()) :: :ok
+  def snooze(queue, msg_id, vt_seconds, opts \\ []) do
+    :ok = set_vt(queue, msg_id, vt_seconds, opts)
+    {same_message, params} = same_message(opts, [msg_id])
 
     query!(
-      "UPDATE pgmq.#{queue_table(queue)} SET read_ct = GREATEST(read_ct - 1, 0) WHERE msg_id = $1",
-      [msg_id]
+      "UPDATE pgmq.#{queue_table(queue)} SET read_ct = GREATEST(read_ct - 1, 0) " <>
+        "WHERE msg_id = $1#{same_message}",
+      params
     )
 
     :ok
+  end
+
+  # Runs a pgmq function on message $2 of queue $1: on that `msg_id` alone, or,
+  # given `:enqueued_at`, only when the message is also the one enqueued then.
+  defp on_message(name, call, params, opts) do
+    case Keyword.get(opts, :enqueued_at) do
+      nil ->
+        query!("SELECT " <> call, params)
+
+      %DateTime{} = enqueued_at ->
+        query!(
+          "SELECT #{call} FROM pgmq.#{queue_table(name)} " <>
+            "WHERE msg_id = $2::bigint AND enqueued_at = $#{length(params) + 1}",
+          params ++ [enqueued_at]
+        )
+    end
+  end
+
+  # The same check for a statement on the queue's or archive's table.
+  defp same_message(opts, params) do
+    case Keyword.get(opts, :enqueued_at) do
+      nil -> {"", params}
+      %DateTime{} = at -> {" AND enqueued_at = $#{length(params) + 1}", params ++ [at]}
+    end
   end
 
   @doc """
@@ -276,15 +383,61 @@ defmodule PgQueue.Pgmq do
   Enables pgmq's insert notifications on `queue` (creating it if needed): an
   `AFTER INSERT` trigger fires `pg_notify` on `notify_channel/1`, throttled to
   at most one notification per `throttle_ms` (by default the configured
-  `notify_throttle_ms`). Wraps `pgmq.enable_notify_insert`. Idempotent
-  (re-running replaces the trigger and throttle).
+  `notify_throttle_ms`). Wraps `pgmq.enable_notify_insert`. Idempotent: a queue
+  that already has the trigger with this throttle is left untouched, since
+  replacing the trigger locks the queue's table against every reader and
+  writer, and this runs on queues in use (on every instance, for every queue
+  it covers). With `create: false` a missing queue is left alone and the
+  result is `:absent`.
   """
-  @spec enable_notify(queue(), non_neg_integer()) :: :ok
-  def enable_notify(queue, throttle_ms \\ Config.fetch!(:notify_throttle_ms)) do
+  @spec enable_notify(queue(), non_neg_integer(), keyword()) :: :ok | :absent
+  def enable_notify(queue, throttle_ms \\ Config.fetch!(:notify_throttle_ms), opts \\ []) do
     name = to_string(queue)
-    :ok = create(name)
-    query!("SELECT pgmq.enable_notify_insert($1, $2::integer)", [name, throttle_ms])
-    :ok
+
+    with :ok <- ensure_exists(name, opts) do
+      if not notify_enabled?(name, throttle_ms) do
+        query!("SELECT pgmq.enable_notify_insert($1, $2::integer)", [name, throttle_ms])
+      end
+
+      :ok
+    end
+  end
+
+  @doc """
+  The queues among `queues` that exist but whose inserts notify nobody: the
+  insert trigger or its throttle row is missing. The throttle rows live in an
+  unlogged table, which a database crash or a failover empties, and a queue
+  created again has a new table without the trigger. One query for them all,
+  for `PgQueue.Notifier`'s periodic check.
+  """
+  @spec notify_disabled([queue()]) :: [String.t()]
+  def notify_disabled([]), do: []
+
+  def notify_disabled(queues) do
+    names = Enum.map(queues, &safe_name!/1)
+
+    sql =
+      "SELECT q FROM unnest($1::text[]) AS q " <>
+        "WHERE to_regclass('pgmq.q_' || q) IS NOT NULL AND NOT (" <>
+        "EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid = to_regclass('pgmq.q_' || q) " <>
+        "AND tgname = 'trigger_notify_queue_insert_listeners') " <>
+        "AND EXISTS (SELECT 1 FROM pgmq.notify_insert_throttle t WHERE t.queue_name = q))"
+
+    %{rows: rows} = query!(sql, [names])
+    Enum.map(rows, fn [name] -> name end)
+  end
+
+  # The insert trigger and its throttle row, both: the trigger notifies only
+  # through the row, which lives in an unlogged table.
+  defp notify_enabled?(name, throttle_ms) do
+    sql =
+      "SELECT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid = to_regclass($1::text) " <>
+        "AND tgname = 'trigger_notify_queue_insert_listeners') " <>
+        "AND EXISTS (SELECT 1 FROM pgmq.notify_insert_throttle " <>
+        "WHERE queue_name = $2 AND throttle_interval_ms = $3::integer)"
+
+    %{rows: [[enabled?]]} = query!(sql, ["pgmq." <> queue_table(name), name, throttle_ms])
+    enabled?
   end
 
   @doc """
@@ -532,10 +685,20 @@ defmodule PgQueue.Pgmq do
   @spec archive_table(queue()) :: String.t()
   def archive_table(queue), do: "a_" <> safe_name!(queue)
 
+  @doc """
+  Whether pgqueue can use `queue` as a name: a lowercase letter, then lowercase
+  letters, digits and `_`, 47 characters at most (pgmq's own limit, which
+  also keeps the queue's notify channel within Postgres's 63 bytes). Other
+  names are rejected wherever a name becomes part of an identifier, and
+  `PgQueue.Discovery` skips them.
+  """
+  @spec valid_name?(queue()) :: boolean()
+  def valid_name?(queue), do: String.match?(to_string(queue), ~r/\A[a-z][a-z0-9_]{0,46}\z/)
+
   defp safe_name!(queue) do
     name = to_string(queue)
 
-    if name != "" and String.match?(name, ~r/\A[a-z][a-z0-9_]*\z/) do
+    if valid_name?(name) do
       name
     else
       raise ArgumentError, "invalid pgmq queue name: #{inspect(name)}"

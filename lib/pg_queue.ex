@@ -42,6 +42,33 @@ defmodule PgQueue do
   repo. `PgQueue.Migration` installs pgmq, which keeps every queue's tables in
   its own `pgmq` schema.
 
+  ## Queues created at runtime
+
+  An entry with a `:prefix` option is a prefix entry: it covers every queue
+  whose name starts with that string, including queues created after boot (one
+  per workflow, tenant or integration), with the same options as any entry.
+  Its key only names the group:
+
+      queues: [
+        default: 10,
+        workflows: [prefix: "wf_", concurrency: 5, poll_interval: 30_000],
+        wf_3f9a2c1b: 2
+      ]
+
+  An exact entry wins over a prefix entry, and the longest prefix wins between
+  prefix entries; two entries with the same prefix raise. `PgQueue.Discovery`
+  starts a producer for each matching queue when it appears: within
+  `queue_scan_interval` (default `:timer.seconds(30)`) of its creation, or at
+  once on every instance with `notify: true` when it was created through
+  `PgQueue.Pgmq.create/1`. It stops the producer when the queue is dropped.
+  Whoever needs such a queue creates it; pgqueue creates no queue for a prefix
+  entry, and a queue that matches no entry is not read.
+
+  Each matching queue is polled on every instance, so many idle queues are
+  cheaper with `notify: true` and a long `poll_interval` on the prefix entry.
+  Total concurrency grows with the number of matching queues, all on one repo
+  pool.
+
   ## Extensions
 
   Libraries built on the queue — the workflow engine in
@@ -53,12 +80,14 @@ defmodule PgQueue do
   require Logger
 
   alias PgQueue.Config
+  alias PgQueue.Discovery
   alias PgQueue.Initializer
   alias PgQueue.Job
   alias PgQueue.Notifier
   alias PgQueue.Pgmq
   alias PgQueue.Producer
   alias PgQueue.Pruner
+  alias PgQueue.Queues
 
   # Process-dictionary key for the per-process testing-mode override set by
   # `PgQueue.Testing.with_testing_mode/2`. Mirrors Oban.Testing; production
@@ -136,7 +165,7 @@ defmodule PgQueue do
   archived as `discarded`: it could never run anywhere, and leaving it on the
   queue would make every future claim trip over it again.
   """
-  @spec execute(atom(), Pgmq.message()) :: atom()
+  @spec execute(Pgmq.queue(), Pgmq.message()) :: atom()
   def execute(queue, message) do
     case safe_decode(queue, message) do
       {:ok, job} -> apply_result(queue, job, run_job(job))
@@ -145,7 +174,7 @@ defmodule PgQueue do
   end
 
   @doc false
-  @spec safe_decode(atom(), Pgmq.message()) :: {:ok, Job.t()} | {:error, Exception.t()}
+  @spec safe_decode(Pgmq.queue(), Pgmq.message()) :: {:ok, Job.t()} | {:error, Exception.t()}
   def safe_decode(queue, message) do
     {:ok, decode(queue, message)}
   rescue
@@ -156,16 +185,20 @@ defmodule PgQueue do
   # take the claimer down — the message just stays claimed until its visibility
   # timeout and is discarded on a later claim.
   @doc false
-  @spec discard_undecodable(atom(), Pgmq.message(), Exception.t()) :: :discarded
-  def discard_undecodable(queue, %{msg_id: msg_id}, error) do
+  @spec discard_undecodable(Pgmq.queue(), Pgmq.message(), Exception.t()) :: :discarded
+  def discard_undecodable(queue, %{msg_id: msg_id} = message, error) do
     Logger.error(
       "PgQueue: discarding undecodable message #{msg_id} on #{queue}: " <>
         Exception.message(error)
     )
 
-    Pgmq.archive(queue, msg_id, "discarded", %{
-      reason: "undecodable: " <> Exception.message(error)
-    })
+    Pgmq.archive(
+      queue,
+      msg_id,
+      "discarded",
+      %{reason: "undecodable: " <> Exception.message(error)},
+      same_message(message[:enqueued_at])
+    )
 
     :discarded
   rescue
@@ -194,7 +227,7 @@ defmodule PgQueue do
   timeout re-delivers it exactly as it always re-delivered unacknowledged
   jobs.
   """
-  @spec execute_claimed(atom(), Job.t()) :: atom()
+  @spec execute_claimed(Pgmq.queue(), Job.t()) :: atom()
   def execute_claimed(queue, %Job{} = job) do
     apply_claimed_result(queue, job, run_job(job))
   end
@@ -338,7 +371,7 @@ defmodule PgQueue do
   `max_attempts`. A terminal job's message is archived with its outcome, or
   deleted when the job carries `ack: :delete`.
   """
-  @spec apply_result(atom(), Job.t(), tuple()) :: atom()
+  @spec apply_result(Pgmq.queue(), Job.t(), tuple()) :: atom()
   def apply_result(queue, %Job{} = job, outcome) do
     case outcome do
       {:ok, _value} ->
@@ -354,7 +387,7 @@ defmodule PgQueue do
         :discarded
 
       {:snooze, seconds} ->
-        Pgmq.snooze(queue, job.id, seconds)
+        Pgmq.snooze(queue, job.id, seconds, same_message(job.enqueued_at))
         :snoozed
 
       {:error, reason} ->
@@ -385,7 +418,7 @@ defmodule PgQueue do
         "failed, retrying in #{backoff}s: #{inspect(reason)}"
     )
 
-    Pgmq.set_vt(queue, job.id, backoff)
+    Pgmq.set_vt(queue, job.id, backoff, same_message(job.enqueued_at))
     :retried
   end
 
@@ -395,10 +428,17 @@ defmodule PgQueue do
   # externally, or the producer's :DOWN fallback re-applies an outcome), so
   # the first acknowledgement stands either way.
   defp acknowledge(queue, %Job{ack: :delete} = job, _status, _meta),
-    do: Pgmq.delete(queue, job.id)
+    do: Pgmq.delete(queue, job.id, same_message(job.enqueued_at))
 
   defp acknowledge(queue, %Job{} = job, status, meta),
-    do: Pgmq.archive(queue, job.id, status, meta)
+    do: Pgmq.archive(queue, job.id, status, meta, same_message(job.enqueued_at))
+
+  # An outcome is applied to the message that was claimed, told by its
+  # `enqueued_at` as well as its `msg_id`: a queue dropped and created again
+  # under the same name numbers its messages from 1 again, and a job still
+  # running from the old queue must not acknowledge a new one.
+  defp same_message(%DateTime{} = enqueued_at), do: [enqueued_at: enqueued_at]
+  defp same_message(_unknown), do: []
 
   # ── Draining (synchronous processing; used by tests and maintenance) ──
 
@@ -422,7 +462,7 @@ defmodule PgQueue do
       queue drains (default `false`)
     * `:max_passes` - upper bound on `with_scheduled: true` passes (default `50`)
   """
-  @spec drain_queue(atom(), keyword()) :: %{optional(atom()) => non_neg_integer()}
+  @spec drain_queue(Pgmq.queue(), keyword()) :: %{optional(atom()) => non_neg_integer()}
   def drain_queue(queue, opts \\ []) do
     vt = Keyword.get(opts, :vt, 60)
     batch = Keyword.get(opts, :batch, 50)
@@ -492,7 +532,7 @@ defmodule PgQueue do
   Rebuilds the `PgQueue.Job` a claimed pgmq `message` carries (the inverse of
   `encode/1`, plus the claim's `msg_id`, `read_ct` and `enqueued_at`).
   """
-  @spec decode(atom(), Pgmq.message()) :: Job.t()
+  @spec decode(Pgmq.queue(), Pgmq.message()) :: Job.t()
   def decode(queue, %{
         msg_id: msg_id,
         read_ct: read_ct,
@@ -535,8 +575,10 @@ defmodule PgQueue do
   Child specs for the queue subsystem: the task supervisor, plus — outside the
   `:inline` / `:manual` testing modes — the queue initializer, the producer
   registry, each extension's children, the archive pruner, one producer per
-  configured queue and, with `notify: true`, the `PgQueue.Notifier`. Add them
-  to the host app's supervision tree after its repo.
+  configured queue, with `notify: true` the `PgQueue.Notifier`, and with a
+  prefix entry `PgQueue.QueueSupervisor` and `PgQueue.Discovery` for queues
+  created at runtime. Add them to the host app's supervision tree after its
+  repo.
   """
   @spec child_specs() :: [Supervisor.child_spec() | {module(), keyword()}]
   def child_specs do
@@ -548,16 +590,17 @@ defmodule PgQueue do
       []
     else
       config = Config.all()
-      queues = configured_queues(config)
-      queue_names = Keyword.keys(queues)
+      queues = Queues.parse!(config[:queues])
+      queue_names = Enum.map(queues.exact, fn {queue, _opts} -> queue end)
+      discovery = queues.prefixes != []
 
       producers =
-        for {queue, opts} <- queues do
+        for {queue, opts} <- queues.exact do
           {Producer,
            queue: queue,
            concurrency: opts[:concurrency],
            fifo: opts[:fifo],
-           poll_interval: config[:poll_interval],
+           poll_interval: opts[:poll_interval] || config[:poll_interval],
            job_timeout: config[:job_timeout]}
         end
 
@@ -574,7 +617,28 @@ defmodule PgQueue do
             {Notifier,
              queues: queue_names,
              throttle_ms: config[:notify_throttle_ms],
-             extensions: config[:extensions]}
+             extensions: config[:extensions],
+             discovery: discovery}
+          ]
+        else
+          []
+        end
+
+      # Prefix entries: queues created at runtime, run by PgQueue.Discovery
+      # after the notifier and pruner it reports them to.
+      discovery_children =
+        if discovery do
+          [
+            Supervisor.child_spec(
+              {DynamicSupervisor, name: PgQueue.QueueSupervisor, strategy: :one_for_one},
+              id: PgQueue.QueueSupervisor
+            ),
+            {Discovery,
+             queues: queues,
+             scan_interval: config[:queue_scan_interval],
+             poll_interval: config[:poll_interval],
+             job_timeout: config[:job_timeout],
+             notify: config[:notify]}
           ]
         else
           []
@@ -582,24 +646,14 @@ defmodule PgQueue do
 
       # The initializer provisions every configured queue before the producers
       # and notifier read them, so the enqueue path never creates on demand.
+      # Prefix entries name no queue to create.
       initializer = {Initializer, queues: queue_names}
 
       # Extension children start before the notifier that dispatches to them.
       [initializer, {Registry, keys: :unique, name: PgQueue.Registry}] ++
-        PgQueue.Extension.child_specs(config) ++ [pruner | producers] ++ notifier
+        PgQueue.Extension.child_specs(config) ++
+        [pruner | producers] ++ notifier ++ discovery_children
     end
-  end
-
-  # A queue configures as `name: concurrency` or `name: [concurrency: n, fifo: bool]`.
-  defp configured_queues(config) do
-    Enum.map(config[:queues], fn
-      {queue, concurrency} when is_integer(concurrency) ->
-        {queue, [concurrency: concurrency, fifo: false]}
-
-      {queue, opts} when is_list(opts) ->
-        {queue,
-         [concurrency: Keyword.get(opts, :concurrency, 1), fifo: Keyword.get(opts, :fifo, false)]}
-    end)
   end
 
   @doc """

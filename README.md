@@ -60,8 +60,37 @@ First adopter: `helpdesk`, which replaced its Oban instance with `PgQueue`.
 
    A queue is `name: concurrency`, or `name: [concurrency: n, fifo: true]`
    for strict-FIFO claiming — dedicate `fifo` queues to `PgQueue.Chain`
-   workloads. Other keys: `notify_throttle_ms` (default 250), `extensions`
-   (see below), `testing` (`:inline` / `:manual`).
+   workloads. Any entry may also set `poll_interval`, overriding the global
+   one. Other keys: `notify_throttle_ms` (default 250), `queue_scan_interval`
+   (see below), `extensions` (see below), `testing` (`:inline` / `:manual`).
+
+   **Queues created at runtime.** An entry with a `:prefix` option covers
+   every queue whose name starts with that string, including queues created
+   after boot (one per workflow, tenant or integration). Its key only names
+   the group:
+
+   ```elixir
+   queues: [
+     default: 10,
+     workflows: [prefix: "wf_", concurrency: 5, poll_interval: 30_000],
+     wf_3f9a2c1b: 2
+   ]
+   ```
+
+   An exact entry wins over a prefix entry, and the longest prefix wins.
+   `PgQueue.Discovery` starts reading a matching queue within
+   `queue_scan_interval` (default 30 s) of its creation, or at once on every
+   instance with `notify: true` when it was created through
+   `PgQueue.Pgmq.create/1`, and stops when the queue is dropped. pgqueue
+   creates no queue for a prefix entry, and a queue that matches no entry is
+   not read. Every matching queue is polled on every instance, so a long
+   `poll_interval` with `notify: true` keeps many idle queues cheap.
+
+   Whoever owns such a queue may drop it at any time, and may create it
+   again under the same name: pgqueue never creates one itself
+   (`PgQueue.Pgmq.exists?/1` tells whether it is there), and a job still
+   running from a dropped queue cannot acknowledge a message of its
+   replacement.
 
 3. Add `PgQueue.child_specs/0` to the supervision tree **after the repo**:
 
@@ -148,6 +177,7 @@ own.
 | `PgQueue.Worker` / `PgQueue.Job` | `Oban.Worker`-style behaviour + job struct. |
 | `PgQueue.Chain` / `PgQueue.Snooze` | FIFO chains, snooze semantics. |
 | `PgQueue.Extension` | Hooks for libraries built on the queue (children, notifier channels, pruning). |
+| `PgQueue.Discovery` | Starts and stops the producers of queues created at runtime that match a prefix entry. |
 | `PgQueue.Producer` / `PgQueue.Pruner` | Per-queue poller + top-up dispatch; archive trimming. |
 | `PgQueue.Notifier` | Opt-in LISTEN/NOTIFY wakes. |
 | `PgQueue.Initializer` | Creates configured queues at boot. |

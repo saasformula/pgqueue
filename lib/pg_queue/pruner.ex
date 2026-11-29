@@ -4,7 +4,8 @@ defmodule PgQueue.Pruner do
   `Oban.Plugins.Pruner`, and runs each `PgQueue.Extension`'s `prune/1` with the
   same age. Live (in-flight) jobs are untouched — the pruner only trims each
   queue's `pgmq.a_<name>` archive — so terminal history does not grow without
-  bound.
+  bound. It trims the configured `:queues` plus every queue that has a
+  producer, which covers the ones `PgQueue.Discovery` started at runtime.
 
   (Oban's `Lifeline` plugin has no explicit counterpart: a job whose runner dies
   mid-flight is rescued automatically once its pgmq visibility timeout elapses.)
@@ -37,9 +38,9 @@ defmodule PgQueue.Pruner do
   @impl true
   def handle_info(:prune, state) do
     pruned =
-      Enum.reduce(state.queues, 0, fn queue, acc ->
-        acc + Pgmq.prune_archive(queue, state.max_age)
-      end)
+      (state.queues ++ PgQueue.Producer.running_queues())
+      |> Enum.uniq_by(&to_string/1)
+      |> Enum.reduce(0, fn queue, acc -> acc + Pgmq.prune_archive(queue, state.max_age) end)
 
     pruned_by_extensions =
       for extension <- state.extensions,
