@@ -41,6 +41,9 @@ defmodule PgQueue.Discovery do
 
   @supervisor PgQueue.QueueSupervisor
 
+  # How long after the supervisor went down to look for it again (ms).
+  @rescan_delay 100
+
   def start_link(opts) do
     GenServer.start_link(__MODULE__, opts, name: __MODULE__)
   end
@@ -66,6 +69,7 @@ defmodule PgQueue.Discovery do
       notify: Keyword.get(opts, :notify, false)
     }
 
+    Process.monitor(@supervisor)
     {:ok, state, {:continue, :scan}}
   end
 
@@ -83,7 +87,27 @@ defmodule PgQueue.Discovery do
     {:noreply, state}
   end
 
+  # The supervisor went down and took every producer with it. It comes back
+  # empty: scan as soon as it is up rather than at the next interval.
+  def handle_info({:DOWN, _ref, :process, {@supervisor, _node}, _reason}, state) do
+    Process.send_after(self(), :supervisor_restarted, @rescan_delay)
+    {:noreply, state}
+  end
+
+  def handle_info(:supervisor_restarted, state) do
+    Process.monitor(@supervisor)
+    if Process.whereis(@supervisor), do: scan(state)
+    {:noreply, state}
+  end
+
   def handle_info({:queue_created, queue}, state) when is_binary(queue) do
+    created(state, queue)
+    {:noreply, state}
+  end
+
+  def handle_info(_msg, state), do: {:noreply, state}
+
+  defp created(state, queue) do
     cond do
       not wanted?(state, queue) ->
         :ok
@@ -100,13 +124,13 @@ defmodule PgQueue.Discovery do
       true ->
         :ok
     end
-
-    {:noreply, state}
+  catch
+    # The supervisor is restarting; the scan that follows finds the queue.
+    :exit, _reason -> :ok
   end
 
-  def handle_info(_msg, state), do: {:noreply, state}
-
-  # A failed scan (the database is down, say) changes nothing: the producers
+  # A failed scan (the database is down, say, or the supervisor restarting:
+  # a call to it exits rather than raises) changes nothing: the producers
   # keep running and the next scan tries again.
   defp scan(state) do
     listed = MapSet.new(Pgmq.list_queues())
@@ -123,6 +147,8 @@ defmodule PgQueue.Discovery do
     :ok
   rescue
     error -> Logger.warning("PgQueue.Discovery: scan failed: #{Exception.message(error)}")
+  catch
+    :exit, reason -> Logger.warning("PgQueue.Discovery: scan failed: #{inspect(reason)}")
   end
 
   # The notification is not proof: the queue may have been dropped since (in

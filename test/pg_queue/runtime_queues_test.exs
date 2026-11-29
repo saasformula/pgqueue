@@ -235,6 +235,34 @@ defmodule PgQueue.RuntimeQueuesTest do
       assert producer("rtq_again") == pid
     end
 
+    test "starts its queues again as soon as the supervisor is back" do
+      Enum.each(~w(rtq_one rtq_two), &Pgmq.create/1)
+      start_discovery("rtq_*": 1)
+      old = producer("rtq_one")
+
+      # Idle first: a producer killed in the middle of a read would take the
+      # sandbox connection with it.
+      Enum.each(~w(rtq_one rtq_two), &producer_state/1)
+      Process.exit(Process.whereis(PgQueue.QueueSupervisor), :kill)
+
+      # Well before the next scan, which is an hour away.
+      assert eventually(fn ->
+               running() == ["rtq_one", "rtq_two"] and producer("rtq_one") != old
+             end)
+    end
+
+    # They share a supervisor: one that crashed on every read would take the
+    # others down with it.
+    test "a producer it started outlives a failing read" do
+      opts = [queue: "rtq$unreadable", concurrency: 1, poll_interval: 60_000, job_timeout: 60]
+      producer = start_supervised!({Producer, [runtime: true] ++ opts})
+
+      send(producer, :notify)
+      assert %{running: running} = :sys.get_state(producer)
+      assert running == %{}
+      assert Process.alive?(producer)
+    end
+
     test "a restart starts no queue twice" do
       Pgmq.create("rtq_once")
       start_discovery("rtq_*": 1)
@@ -443,6 +471,14 @@ defmodule PgQueue.RuntimeQueuesTest do
   end
 
   defp running, do: Enum.sort(Producer.running_queues())
+
+  defp eventually(fun, attempts \\ 100) do
+    cond do
+      fun.() -> true
+      attempts == 0 -> false
+      true -> Process.sleep(20) && eventually(fun, attempts - 1)
+    end
+  end
 
   defp producer(queue) do
     [{pid, _value}] = Registry.lookup(PgQueue.Registry, {:producer, queue})

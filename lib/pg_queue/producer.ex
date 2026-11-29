@@ -77,6 +77,7 @@ defmodule PgQueue.Producer do
     state = %{
       queue: queue,
       fifo: fifo,
+      runtime: runtime,
       concurrency: Keyword.get(opts, :concurrency, 1),
       poll_interval: Keyword.get(opts, :poll_interval, 1_000),
       job_timeout: Keyword.get(opts, :job_timeout, 300),
@@ -138,7 +139,7 @@ defmodule PgQueue.Producer do
     if capacity > 0 do
       {running, discarded?} =
         state
-        |> claim(capacity)
+        |> safe_claim(capacity)
         |> Enum.reduce({state.running, false}, fn message, {acc, discarded?} ->
           case PgQueue.safe_decode(state.queue, message) do
             {:ok, job} ->
@@ -171,6 +172,20 @@ defmodule PgQueue.Producer do
       state
     end
   end
+
+  # The producers of the queues started at runtime share one supervisor and
+  # its restart budget, so one of them crashing on every read (a queue it may
+  # not read, or any of them while the database is away) would stop them all.
+  # A failed read is an empty one here: the next poll tries again.
+  defp safe_claim(%{runtime: true} = state, capacity) do
+    claim(state, capacity)
+  rescue
+    error ->
+      Logger.warning("PgQueue: could not read #{state.queue}: #{Exception.message(error)}")
+      []
+  end
+
+  defp safe_claim(state, capacity), do: claim(state, capacity)
 
   defp claim(%{fifo: true} = state, capacity),
     do: Pgmq.read_grouped_head(state.queue, state.job_timeout, capacity)
