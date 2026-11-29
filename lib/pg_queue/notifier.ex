@@ -3,9 +3,9 @@ defmodule PgQueue.Notifier do
   LISTENs on each configured queue's pgmq notify channel and nudges that
   queue's `PgQueue.Producer` to dispatch immediately — so a fresh job (or one
   an extension just made visible) starts in milliseconds instead of waiting
-  out the next poll tick. With notifications doing the
-  heavy lifting, `:poll_interval` can be raised to a lazy rescue cadence and
-  idle polling all but disappears.
+  out the next poll tick. With notifications doing the heavy lifting,
+  `:poll_interval` can be raised to a lazy rescue cadence and idle polling all
+  but disappears.
 
   Enabled by `config :pgqueue, PgQueue, notify: true` (see
   `PgQueue.child_specs/0`). On boot it turns on pgmq's per-queue insert trigger

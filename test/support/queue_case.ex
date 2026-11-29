@@ -13,8 +13,8 @@ defmodule PgQueue.QueueCase do
   end
 
   setup tags do
-    # A host app's suite may have claimed the memoized repo when both run in
-    # one umbrella `mix test`. Claim it back rather than depend on run order.
+    # A no-op once test_helper.exs has run, unless something in this VM pointed
+    # pgqueue at another repo since.
     PgQueue.Testing.put_repo(PgQueue.TestRepo)
 
     pid = Ecto.Adapters.SQL.Sandbox.start_owner!(PgQueue.TestRepo, shared: not tags[:async])

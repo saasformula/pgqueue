@@ -5,16 +5,15 @@ A reusable, dependency-light background-job library backed by
 implementation. Workflows (LangGraph-style graphs of jobs) live in their own
 library built on it: [pgmq_workflow](https://github.com/saasformula/pgmq_workflow).
 
-Reach for it when an umbrella app needs durable background jobs but you don't
-want to pull in Oban. `PgQueue` is a **pure library**: it has no OTP
+Reach for it when an app needs durable background jobs but you don't want to
+pull in Oban. `PgQueue` is a **pure library**: it has no OTP
 `mod:`, no repo of its own, and **no compile dependency on the host** (the
 repo is a runtime atom). The host supplies its own Ecto repo and adds
 `PgQueue.child_specs/0` to its supervision tree. It depends only on
 `:ecto_sql`, `:postgrex`, and `:jason`, and runs on **stock PostgreSQL** —
 pgmq is vendored as a pure-SQL install (100% pl/pgSQL, no `CREATE EXTENSION`).
 
-First adopter: [`apps/helpdesk`](../helpdesk/README.md), which replaced its
-Oban instance with `PgQueue`.
+First adopter: `helpdesk`, which replaced its Oban instance with `PgQueue`.
 
 ## Features
 
@@ -41,7 +40,7 @@ Oban instance with `PgQueue`.
 1. Add the dependency:
 
    ```elixir
-   {:pgqueue, in_umbrella: true}
+   {:pgqueue, git: "https://github.com/saasformula/pgqueue.git"}
    ```
 
 2. Configure it against the host's repo — **via app env, not repo
@@ -82,8 +81,8 @@ Oban instance with `PgQueue`.
 
    Listing queues in the migration is optional — any configured queue is
    otherwise created at boot by `PgQueue.Initializer`. For prod installs
-   outside a migration, `PgQueue.install/…` also runs from a release `eval`,
-   IEx, or `mix pgqueue.install`.
+   outside a migration, `PgQueue.Migration.install_pgmq/1` also runs from a
+   release `eval`, IEx, or `mix pgqueue.install`.
 
 ## Defining and enqueuing a worker
 
@@ -114,11 +113,9 @@ end
 - **Archive or delete** — a finished job (completed, cancelled or discarded)
   is archived with its outcome by default and kept for `prune_max_age`.
   `use PgQueue.Worker, ack: :delete`, or `MyWorker.new(args, ack: :delete)`
-  per job (overriding the worker either way), deletes its message instead —
-  for jobs whose record lives elsewhere or whose payload should not be kept.
-  The setting travels in the message; retries and snoozes are unchanged,
-  `on_discard/2` still runs first, and undecodable messages are always
-  archived. Deleted jobs never show up in `PgQueue.Pgmq.archived/1`.
+  per job, deletes its message instead — for jobs whose record lives elsewhere
+  or whose payload should not be kept. See "Acknowledgement" in
+  `PgQueue.Worker`.
 - **`PgQueue.Chain`** — strict per-partition FIFO
   (`chain: [by: [args: :key]]`, with `:hold` policies). Jobs are stamped with
   pgmq's `x-pgmq-group` header per partition; on a `fifo: true` queue the
@@ -161,11 +158,21 @@ own.
 ## Testing
 
 The library ships its own suite against a test-only repo (it has no repo of
-its own):
+its own). It needs a local Postgres — `PGHOST`, `PGUSER` and `PGPASSWORD`
+override the defaults in `config/test.exs` — and creates its `pgqueue_test`
+database on first run:
 
 ```sh
-# from the umbrella root
-mix test apps/pgqueue/test
+mix test
+```
+
+Two scripts cover what the sandboxed suite cannot — committed transactions,
+real clocks, a live producer and notifier — against the same database unless
+`DATABASE_URL` names another:
+
+```sh
+mix run --no-start scripts/real_pgmq_smoke.exs
+mix run --no-start scripts/real_producer_e2e.exs
 ```
 
 In host apps, set `config :pgqueue, PgQueue, testing: :inline` to run jobs

@@ -1,5 +1,5 @@
-# Validates PgQueue against a REAL Postgres connection running the **pgmq
-# extension** — no Ecto SQL sandbox.
+# Validates PgQueue against a REAL Postgres connection running pgmq — no Ecto
+# SQL sandbox.
 #
 # Exercises the live `PgQueue.Producer` over real wall-clock time, covering the
 # behaviors the sandboxed test suite fundamentally cannot (the sandbox pins
@@ -11,24 +11,23 @@
 #   * visibility-timeout reclaim of a job whose "worker" died without acking
 #   * cancellation
 #   * LISTEN/NOTIFY pickup (PgQueue.Notifier) beating a deliberately slow poll
-#   * a PgQueue.Workflow DAG (fan-out/fan-in) completing event-driven — wakes +
-#     notifications, under the poll interval — with recorded outputs intact
 #   * a PgQueue.Chain on a `fifo: true` queue: pgmq grouped-head claiming keeps
 #     each partition strictly in insertion order despite producer concurrency
 #
 # Runs on STOCK Postgres: installs pgmq from the vendored pure-SQL file
 # (`PgQueue.Migration.install_pgmq/1`), so no `CREATE EXTENSION` is required. Run
-# from the umbrella root:
+# from the repo root, against the suite's `pgqueue_test` database unless
+# DATABASE_URL names another:
 #
-#     mix run --no-start apps/pgqueue/priv/scripts/real_producer_e2e.exs
-#     DATABASE_URL=ecto://user:pass@host/db mix run --no-start apps/pgqueue/priv/scripts/real_producer_e2e.exs
+#     mix run --no-start scripts/real_producer_e2e.exs
+#     DATABASE_URL=ecto://user:pass@host/db mix run --no-start scripts/real_producer_e2e.exs
 #
 # It creates throwaway pgmq queues, runs, drops them, and exits non-zero if any
 # check fails. Takes ~15-25s (the retry case waits out a real backoff).
 
 {:ok, _} = Application.ensure_all_started(:ecto_sql)
 
-url = System.get_env("DATABASE_URL") || "ecto://postgres:postgres@localhost/crm_dev"
+url = System.get_env("DATABASE_URL") || "ecto://postgres:postgres@localhost/pgqueue_test"
 
 defmodule PgQueueValidation.Repo do
   use Ecto.Repo, otp_app: :pgqueue, adapter: Ecto.Adapters.Postgres
@@ -71,21 +70,6 @@ defmodule PgQueueValidation.Worker do
   end
 end
 
-defmodule PgQueueValidation.FlowWorker do
-  @moduledoc false
-  # The engine wakes dependents on completion; wait: 1 only shortens the
-  # backstop snooze if a gate check ever runs while a dependency is pending.
-  use PgQueue.Workflow, queue: :val_workflow, wait: 1
-
-  @impl PgQueue.Workflow
-  def process(%PgQueue.Job{args: %{"label" => label}} = job) do
-    Agent.update(PgQueueValidation.FlowLog, &[label | &1])
-
-    ancestors = job |> PgQueue.Workflow.all_recorded(scope: :ancestors) |> Map.keys()
-    {:ok, Enum.sort(ancestors)}
-  end
-end
-
 defmodule PgQueueValidation.ChainWorker do
   @moduledoc false
   use PgQueue.Chain, queue: :val_chain, wait: 1, chain: [by: [args: :key]]
@@ -100,9 +84,7 @@ defmodule PgQueueValidation.ChainWorker do
 end
 
 alias PgQueue.Pgmq
-alias PgQueue.Workflow
 alias PgQueueValidation.ChainWorker
-alias PgQueueValidation.FlowWorker
 alias PgQueueValidation.Repo
 alias PgQueueValidation.Worker
 
@@ -113,7 +95,6 @@ queues = [
   :val_reclaim,
   :val_cancel,
   :val_notify,
-  :val_workflow,
   :val_chain
 ]
 
@@ -125,17 +106,10 @@ Application.put_env(:pgqueue, PgQueueValidation.Repo, url: url, pool_size: 8, lo
 Application.put_env(:pgqueue, PgQueue, repo: Repo)
 
 PgQueue.Migration.install_pgmq(Repo)
-PgQueue.Migration.install_workflow_tables(Repo)
 
-# Start from a clean slate in case a previous run was interrupted. Validation
-# workflows go with their queues, which are re-provisioned right after.
+# Start from a clean slate in case a previous run was interrupted; the queues
+# are re-provisioned right after.
 cleanup = fn ->
-  Repo.query(
-    "DELETE FROM pgqueue.workflows w WHERE EXISTS (SELECT 1 FROM pgqueue.workflow_jobs j " <>
-      "WHERE j.workflow_id = w.id AND j.queue LIKE 'val\\_%')",
-    []
-  )
-
   for q <- queues, do: Repo.query("SELECT pgmq.drop_queue($1)", [to_string(q)])
 end
 
@@ -149,12 +123,12 @@ cleanup.()
 {:ok, _} = Registry.start_link(keys: :unique, name: PgQueue.Registry)
 {:ok, _} = Agent.start_link(fn -> {0, 0} end, name: PgQueueValidation.Results)
 
-# LISTEN on the notify-validation queues before anything is inserted on them;
+# LISTEN on the notify-validation queue before anything is inserted on it;
 # throttle 0 = a notification per insert. sync_connect + get_state make the
 # subscription provably live before the sections below rely on it.
 {:ok, notifier} =
   PgQueue.Notifier.start_link(
-    queues: [:val_notify, :val_workflow],
+    queues: [:val_notify],
     throttle_ms: 0,
     sync_connect: true
   )
@@ -196,7 +170,7 @@ with_producer = fn queue, opts, fun ->
   end
 end
 
-IO.puts("\n== PgQueue live-producer validation (real connection, pgmq extension) ==\n")
+IO.puts("\n== PgQueue live-producer validation (real connection) ==\n")
 
 try do
   # 1. Basic throughput: producer drains a batch to completion.
@@ -302,47 +276,7 @@ try do
     )
   end)
 
-  # 7. Workflow engine: a fan-out/fan-in DAG completing entirely event-driven —
-  # suspended dependents, wakes on completion, notifications on wake. The 10s
-  # poll interval means a single poll-gated step would blow the deadline.
-  IO.puts("-- workflow DAG, event-driven under a 10s poll interval --")
-  q = :val_workflow
-  {:ok, _} = Agent.start_link(fn -> [] end, name: PgQueueValidation.FlowLog)
-
-  with_producer.(q, [concurrency: 3, poll_interval: 10_000], fn ->
-    t0 = System.monotonic_time(:millisecond)
-
-    flow_jobs =
-      Workflow.new()
-      |> Workflow.add(:head, FlowWorker.new(%{"label" => "head"}))
-      |> Workflow.add(:left, FlowWorker.new(%{"label" => "left"}), deps: [:head])
-      |> Workflow.add(:right, FlowWorker.new(%{"label" => "right"}), deps: [:head])
-      |> Workflow.add(:join, FlowWorker.new(%{"label" => "join"}), deps: [:left, :right])
-      |> Workflow.insert()
-
-    wait_until.(fn -> count.(q, "completed") == 4 end, 15_000)
-    elapsed = System.monotonic_time(:millisecond) - t0
-
-    flow_order = PgQueueValidation.FlowLog |> Agent.get(& &1) |> Enum.reverse()
-
-    check.(
-      "all 4 workflow jobs completed in #{elapsed}ms — under the 10s poll interval",
-      count.(q, "completed") == 4 and elapsed < 8_000
-    )
-
-    check.(
-      "head ran first, join ran last",
-      List.first(flow_order) == "head" and List.last(flow_order) == "join"
-    )
-
-    check.(
-      "join saw its whole ancestry's recorded outputs",
-      Workflow.get_recorded(hd(flow_jobs), :join) == ["head", "left", "right"] and
-        match?(%{state: :completed}, Workflow.status(hd(flow_jobs)))
-    )
-  end)
-
-  # 8. Chain on a fifo queue: the producer claims via pgmq's grouped-head
+  # 7. Chain on a fifo queue: the producer claims via pgmq's grouped-head
   # reads (one in-flight message per partition group), so the 4 same-key jobs
   # run strictly serially while the second group runs alongside — even at
   # concurrency 3 with 150ms of overlap potential per job.

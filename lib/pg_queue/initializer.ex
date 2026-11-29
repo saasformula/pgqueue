@@ -2,17 +2,14 @@ defmodule PgQueue.Initializer do
   @moduledoc """
   One-shot supervision-tree step that provisions every configured pgmq queue at
   boot, so the enqueue path (`PgQueue.Pgmq.send/3`) never has to create a queue
-  on demand. Placed first in `PgQueue.child_specs/0`, ahead of the producers and
+  on demand. `PgQueue.child_specs/0` places it ahead of the producers and
   notifier that read those queues.
 
   It is a `GenServer` purely to slot into a child spec: `init/1` creates the
-  queues and returns `:ignore`, so no process lingers — the supervisor treats the
-  child as started, keeps no pid for it, and moves on to the next child. Because
-  `init/1` runs synchronously before `:ignore` is returned, every queue exists by
-  the time any later child (producer, notifier) boots.
-
-  Provisioning is idempotent (`pgmq.create` is a no-op when the queue already
-  exists), so a supervisor restart re-running the initializer is harmless.
+  queues and returns `:ignore`, so no process lingers, and because `init/1` runs
+  synchronously every queue exists before any later child boots. Provisioning
+  is idempotent (`pgmq.create` is a no-op on an existing queue), so re-running
+  it on a supervisor restart is harmless.
   """
   use GenServer
 

@@ -4,17 +4,18 @@
 #
 # Runs on STOCK Postgres: the script installs pgmq from the vendored pure-SQL file
 # (`PgQueue.Migration.install_pgmq/1`), so no `CREATE EXTENSION` / extension files
-# are required. Run from the umbrella root:
+# are required. Run from the repo root, against the suite's `pgqueue_test`
+# database unless DATABASE_URL names another:
 #
-#     mix run --no-start apps/pgqueue/priv/scripts/real_pgmq_smoke.exs
-#     DATABASE_URL=ecto://user:pass@host/db mix run --no-start apps/pgqueue/priv/scripts/real_pgmq_smoke.exs
+#     mix run --no-start scripts/real_pgmq_smoke.exs
+#     DATABASE_URL=ecto://user:pass@host/db mix run --no-start scripts/real_pgmq_smoke.exs
 #
 # It creates a handful of throwaway pgmq queues, runs, drops them, and exits
 # non-zero if any check fails. Runs in ~1s.
 
 {:ok, _} = Application.ensure_all_started(:ecto_sql)
 
-url = System.get_env("DATABASE_URL") || "ecto://postgres:postgres@localhost/crm_dev"
+url = System.get_env("DATABASE_URL") || "ecto://postgres:postgres@localhost/pgqueue_test"
 
 defmodule PgQueueSmoke.Repo do
   use Ecto.Repo, otp_app: :pgqueue, adapter: Ecto.Adapters.Postgres
@@ -59,8 +60,11 @@ Application.put_env(:pgqueue, PgQueueSmoke.Repo, url: url, pool_size: 4, log: fa
 Application.put_env(:pgqueue, PgQueue, repo: Repo)
 
 PgQueue.Migration.install_pgmq(Repo)
-# Start from a clean slate in case a previous run was interrupted.
+# Start from a clean slate in case a previous run was interrupted, then
+# provision every queue up front, as `PgQueue.Initializer` does at boot in a
+# host app — the enqueue path does not create queues on demand.
 for q <- queues, do: Repo.query("SELECT pgmq.drop_queue($1)", [to_string(q)])
+for q <- queues, do: :ok = Pgmq.create(q)
 
 {:ok, _} = Agent.start_link(fn -> {0, 0} end, name: PgQueueSmoke.Results)
 
@@ -69,7 +73,7 @@ check = fn label, ok? ->
   IO.puts(if(ok?, do: "  \e[32m✓\e[0m ", else: "  \e[31m✗ FAIL:\e[0m ") <> label)
 end
 
-IO.puts("\n== PgQueue.Pgmq (pgmq extension) + engine validation (real connection) ==\n")
+IO.puts("\n== PgQueue.Pgmq + engine validation (real connection) ==\n")
 
 try do
   # ── pgmq client primitives ──

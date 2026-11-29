@@ -1,12 +1,11 @@
 defmodule PgQueue.Pgmq do
   @moduledoc """
-  Thin client over the **pgmq Postgres extension**
-  ([pgmq.github.io/pgmq](https://pgmq.github.io/pgmq/)).
+  Thin client over [pgmq](https://pgmq.github.io/pgmq/).
 
   Every queue operation calls a `pgmq.*` SQL function — nothing here reimplements
-  the queue. The extension owns claiming (`FOR UPDATE SKIP LOCKED`), the
-  visibility timeout, the `read_ct` retry counter, `clock_timestamp()` arithmetic
-  and the archive:
+  the queue. pgmq owns claiming (`FOR UPDATE SKIP LOCKED`), the visibility
+  timeout, the `read_ct` retry counter, `clock_timestamp()` arithmetic and the
+  archive:
 
     * `create/1` / `drop/1` — provision a queue (`pgmq.create` / `pgmq.drop_queue`),
       which creates the per-queue tables `pgmq.q_<name>` and `pgmq.a_<name>`;
@@ -29,14 +28,13 @@ defmodule PgQueue.Pgmq do
       the same channel, listened to by `PgQueue.Notifier`.
 
   Introspection helpers (`list/1`, `archived/1`, `queued_matching/3`,
-  `archived_matching/3`, `prune_archive/2`, …) read the extension's per-queue
-  tables directly, since pgmq exposes no function for them.
+  `archived_matching/3`, `prune_archive/2`, …) read pgmq's per-queue tables
+  directly, since pgmq exposes no function for them.
 
-  The repo comes from `config :pgqueue, PgQueue, repo:`. Queues are provisioned
-  once at boot by `PgQueue.Initializer` (which calls `create/1` for every
-  configured queue), so the `send/3` hot path never creates on demand; pgmq
-  itself must already be installed on the database (`PgQueue.Migration` installs
-  it from the vendored SQL — no `CREATE EXTENSION` involved).
+  The repo comes from `config :pgqueue, PgQueue, repo:`. pgmq must already be
+  installed on its database (`PgQueue.Migration`), and a queue must exist before
+  anything is sent to it (`PgQueue.Initializer` creates the configured ones at
+  boot).
   """
 
   alias PgQueue.Config
@@ -86,9 +84,7 @@ defmodule PgQueue.Pgmq do
 
   @doc """
   Enqueues `payload` (a map) on `queue`, returning the new `msg_id`. Wraps
-  `pgmq.send`. The queue must already exist — `PgQueue.Initializer` provisions
-  every configured queue at boot, so this stays a single round-trip on the hot
-  path.
+  `pgmq.send`. The queue must already exist.
 
   ## Options
     * `:delay` - seconds to keep the message invisible before it can be read
@@ -124,8 +120,7 @@ defmodule PgQueue.Pgmq do
 
   @doc """
   Enqueues many `payloads` on `queue` in one call, returning the new `msg_id`s in
-  order. Wraps `pgmq.send_batch`. The queue must already exist (provisioned by
-  `PgQueue.Initializer` at boot).
+  order. Wraps `pgmq.send_batch`. The queue must already exist.
   """
   @spec send_batch(queue(), [map()], keyword()) :: {:ok, [integer()]}
   def send_batch(queue, payloads, opts \\ [])
@@ -356,10 +351,8 @@ defmodule PgQueue.Pgmq do
   end
 
   @doc """
-  Archived (terminal) messages on `queue`, most-recently-archived first.
-
-  Jobs enqueued with `ack: :delete` never appear here: their message is
-  deleted when they finish, leaving no archive row.
+  Archived (terminal) messages on `queue`, most-recently-archived first. A job
+  that ran with `ack: :delete` never appears here.
   """
   @spec archived(queue()) :: [map()]
   def archived(queue) do

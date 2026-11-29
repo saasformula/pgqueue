@@ -24,8 +24,7 @@ defmodule PgQueue.Worker do
   ## Retries and timeouts
 
   A failed attempt is retried after `backoff/1` seconds — exponential with
-  jitter, shaped by the `:backoff` option (LangGraph's `RetryPolicy`
-  intervals):
+  jitter, shaped by the `:backoff` option:
 
       use PgQueue.Worker, backoff: [initial: 1, factor: 2, max: 60, jitter: false]
 

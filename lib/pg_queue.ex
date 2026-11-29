@@ -1,7 +1,8 @@
 defmodule PgQueue do
   @moduledoc """
-  A lightweight background-job system backed by a pgmq-style Postgres queue
-  (`PgQueue.Pgmq`), in the spirit of Oban but self-contained and dependency-light.
+  A lightweight background-job system backed by
+  [pgmq](https://github.com/pgmq/pgmq) (through `PgQueue.Pgmq`), in the spirit
+  of Oban but self-contained and dependency-light.
 
   It provides the behaviors most job systems need:
 
@@ -32,28 +33,21 @@ defmodule PgQueue do
   key.
 
   A queue is `name: concurrency`, or `name: [concurrency: n, fifo: true]` for
-  strict-FIFO claiming: its producer reads with `PgQueue.Pgmq.read_grouped_head/3`
-  — at most one in-flight message per `x-pgmq-group` — instead of plain reads.
-  `PgQueue.Chain` workers stamp that group automatically per partition, and
-  jobs that set their own group (as `pgmq_workflow` does, one per job) keep it;
-  bare `PgQueue.Worker` jobs on a fifo queue share pgmq's default group and so
-  serialize — dedicate fifo queues to chained workloads.
+  strict-FIFO claiming: at most one in-flight message per `x-pgmq-group` (see
+  "FIFO queues" in `PgQueue.Chain`, whose workers stamp that group per
+  partition). Bare `PgQueue.Worker` jobs on a fifo queue share pgmq's default
+  group and so serialize — dedicate fifo queues to chained workloads.
 
-  The host app adds `PgQueue.child_specs/0` to its supervision tree (after its
-  repo) to start the producers, pruner and task supervisor. `PgQueue.Migration`
-  creates the queue tables in the configured schema.
+  The host app adds `PgQueue.child_specs/0` to its supervision tree, after its
+  repo. `PgQueue.Migration` installs pgmq, which keeps every queue's tables in
+  its own `pgmq` schema.
 
   ## Extensions
 
   Libraries built on the queue — the workflow engine in
   [pgmq_workflow](https://github.com/saasformula/pgmq_workflow) is one — plug
-  in through `PgQueue.Extension` instead of the queue knowing about them:
-
-      config :pgqueue, PgQueue, extensions: [PgWorkflow.Extension]
-
-  An extension can contribute supervised children, LISTEN channels the
-  `PgQueue.Notifier` dispatches to it, and pruning work; its workers can react
-  to final discards with `c:PgQueue.Worker.on_discard/2`.
+  in through `PgQueue.Extension` (`extensions: [PgWorkflow.Extension]`) instead
+  of the queue knowing about them.
   """
 
   require Logger
@@ -99,8 +93,6 @@ defmodule PgQueue do
     end
   end
 
-  # Round-trip through JSON so nested atom keys/values become the strings the
-  # enqueued-then-decoded path would produce.
   defp json_normalize(map) when is_map(map), do: Jason.decode!(Jason.encode!(map))
 
   defp insert_enqueue(%Job{} = job, opts) do
@@ -528,10 +520,9 @@ defmodule PgQueue do
 
   # Workers are compiled modules, so their atoms already exist —
   # `to_existing_atom` avoids the unbounded-atom risk of `to_atom` on stored
-  # data. A name with no live atom (the worker was renamed or removed, or only
-  # a newer node has it mid-rolling-deploy) stays a string: the job still
-  # decodes, and `run_job/1` fails it through the ordinary retry/discard path
-  # instead of the decode raising inside whatever process claimed the message.
+  # data. A name with no live atom stays a string, so the job still decodes and
+  # `run_job/1` fails it through the ordinary retry/discard path (see
+  # `PgQueue.Job`) instead of the decode raising in whatever process claimed it.
   defp to_worker(worker) when is_binary(worker) do
     String.to_existing_atom(worker)
   rescue
@@ -541,11 +532,11 @@ defmodule PgQueue do
   # ── Supervision / config ──
 
   @doc """
-  Child specs for the queue subsystem — the task supervisor, plus (unless in
-  test mode) the producer registry, one producer per configured queue, the
-  archive pruner, and — with `notify: true` — the `PgQueue.Notifier` that turns
-  polling into LISTEN/NOTIFY push. Add these to the host app's supervision tree
-  after its repo.
+  Child specs for the queue subsystem: the task supervisor, plus — outside the
+  `:inline` / `:manual` testing modes — the queue initializer, the producer
+  registry, each extension's children, the archive pruner, one producer per
+  configured queue and, with `notify: true`, the `PgQueue.Notifier`. Add them
+  to the host app's supervision tree after its repo.
   """
   @spec child_specs() :: [Supervisor.child_spec() | {module(), keyword()}]
   def child_specs do
