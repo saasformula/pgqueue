@@ -256,7 +256,10 @@ defmodule PgQueue.RuntimeQueuesTest do
     end
 
     test "with notify, the notifier covers a started queue until it is dropped" do
-      notifier = start_supervised!({PgQueue.Notifier, queues: [], discovery: true})
+      # Connected before anything else, so the UNLISTEN below is really sent.
+      notifier =
+        start_supervised!({PgQueue.Notifier, queues: [], discovery: true, sync_connect: true})
+
       Pgmq.create("rtq_ping")
       discovery = start_discovery(["rtq_*": 1], notify: true)
       channel = Pgmq.notify_channel("rtq_ping")
@@ -276,6 +279,40 @@ defmodule PgQueue.RuntimeQueuesTest do
       state = :sys.get_state(notifier)
       refute Map.has_key?(state.channels, channel)
       refute Map.has_key?(state.listens, channel)
+      assert state.stale == %{}
+    end
+
+    # Postgrex sends an UNLISTEN even while it is reconnecting, which kills
+    # the connection and the notifier linked to it.
+    test "the notifier survives a queue stopping while its connection is down" do
+      config = Application.get_env(:pgqueue, TestRepo)
+      Application.put_env(:pgqueue, TestRepo, Keyword.put(config, :port, 1))
+
+      notifier =
+        try do
+          notifier = start_supervised!({PgQueue.Notifier, queues: []})
+          :sys.get_state(notifier)
+          notifier
+        after
+          Application.put_env(:pgqueue, TestRepo, config)
+        end
+
+      Pgmq.create("rtq_down")
+      channel = Pgmq.notify_channel("rtq_down")
+      PgQueue.Notifier.add_queue("rtq_down")
+      assert %{listens: %{^channel => ref}} = :sys.get_state(notifier)
+
+      PgQueue.Notifier.remove_queue("rtq_down")
+      state = :sys.get_state(notifier)
+
+      assert Process.alive?(state.conn)
+      assert state.stale == %{channel => ref}
+      refute Map.has_key?(state.channels, channel)
+
+      # The queue comes back: its LISTEN is taken up again, not doubled.
+      PgQueue.Notifier.add_queue("rtq_down")
+      assert %{listens: %{^channel => ^ref}, stale: stale} = :sys.get_state(notifier)
+      assert stale == %{}
     end
 
     # A job sent before the queue's insert trigger and LISTEN were in place

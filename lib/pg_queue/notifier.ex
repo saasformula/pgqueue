@@ -78,7 +78,10 @@ defmodule PgQueue.Notifier do
       extension_channels: extension_channels(Keyword.get(opts, :extensions, [])),
       conn: nil,
       # channel => the LISTEN's ref, to UNLISTEN a queue that stops
-      listens: %{}
+      listens: %{},
+      # channel => the ref of a LISTEN that could not be dropped yet, because
+      # the connection was down (see unlisten_stale/1)
+      stale: %{}
     }
 
     {:ok, state, {:continue, :setup}}
@@ -124,20 +127,38 @@ defmodule PgQueue.Notifier do
         {:noreply, state}
 
       _enabled_or_failed ->
+        # A LISTEN still waiting to be dropped is this queue's again.
+        {kept, stale} = Map.pop(state.stale, channel)
+
         listens =
-          Map.put_new_lazy(state.listens, channel, fn -> listen(state.conn, channel) end)
+          Map.put_new_lazy(state.listens, channel, fn -> kept || listen(state.conn, channel) end)
 
         nudge(queue)
 
-        {:noreply, %{state | channels: Map.put(state.channels, channel, queue), listens: listens}}
+        state = %{
+          state
+          | channels: Map.put(state.channels, channel, queue),
+            listens: listens,
+            stale: stale
+        }
+
+        {:noreply, unlisten_stale(state)}
     end
   end
 
   def handle_cast({:remove_queue, queue}, state) do
     channel = Pgmq.notify_channel(queue)
     {ref, listens} = Map.pop(state.listens, channel)
-    if ref, do: Postgrex.Notifications.unlisten(state.conn, ref)
-    {:noreply, %{state | channels: Map.delete(state.channels, channel), listens: listens}}
+    stale = if ref, do: Map.put(state.stale, channel, ref), else: state.stale
+
+    state = %{
+      state
+      | channels: Map.delete(state.channels, channel),
+        listens: listens,
+        stale: stale
+    }
+
+    {:noreply, unlisten_stale(state)}
   end
 
   @impl true
@@ -172,6 +193,33 @@ defmodule PgQueue.Notifier do
   rescue
     # No registry (a notifier started on its own, as in tests).
     ArgumentError -> :ok
+  end
+
+  # Drops the LISTENs of the queues that stopped, only while the connection is
+  # up. Unlike a listen, Postgrex sends an unlisten whatever the connection's
+  # state, and one sent during a reconnect kills the connection process, and
+  # this one with it. Until it is back they wait here (a notification on a
+  # channel no queue has is ignored) for the next queue added or removed.
+  defp unlisten_stale(%{stale: stale} = state) when map_size(stale) == 0, do: state
+
+  defp unlisten_stale(state) do
+    if connected?(state.conn) do
+      Enum.each(state.stale, fn {_channel, ref} ->
+        Postgrex.Notifications.unlisten(state.conn, ref)
+      end)
+
+      %{state | stale: %{}}
+    else
+      state
+    end
+  end
+
+  # Postgrex has no call for this: read it off the connection process, and
+  # take anything unexpected (a busy process, another state shape) as down.
+  defp connected?(conn) do
+    match?({_statem_state, %{state: {_mod, %{connected: true}}}}, :sys.get_state(conn, 1_000))
+  catch
+    :exit, _reason -> false
   end
 
   defp listen(conn, channel) do
