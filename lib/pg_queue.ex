@@ -2,7 +2,7 @@ defmodule PgQueue do
   @moduledoc """
   A lightweight background-job system backed by
   [pgmq](https://github.com/pgmq/pgmq) (through `PgQueue.Pgmq`), in the spirit
-  of Oban but self-contained and dependency-light.
+  of Oban but focused on scalability.
 
   It provides the behaviors most job systems need:
 
