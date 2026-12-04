@@ -722,6 +722,13 @@ defmodule PgQueue do
           do: [{Cron, crontab: config[:crontab], timezone: config[:timezone]}],
           else: []
 
+      # worker_logs' partition upkeep, on a scheduler of its own (UTC).
+      cron =
+        case PgQueue.WorkerLog.Maintenance.crontab(config) do
+          [] -> cron
+          entries -> cron ++ [{Cron, name: PgQueue.WorkerLog.Cron, crontab: entries}]
+        end
+
       # The initializer provisions every configured queue before the producers
       # and notifier read them, so the enqueue path never creates on demand.
       # Prefix entries name no queue to create.

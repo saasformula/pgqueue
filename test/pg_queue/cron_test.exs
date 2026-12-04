@@ -151,11 +151,40 @@ defmodule PgQueue.CronTest do
   describe "child_specs/0" do
     test "starts a scheduler for the configured crontab" do
       without_testing_mode()
+      put_config(db_worker_logs: false)
       refute Enum.any?(PgQueue.child_specs(), &match?({Cron, _}, &1))
 
       put_config(crontab: [{"* * * * *", Tick}])
 
       assert {Cron, crontab: [{"* * * * *", Tick}], timezone: "Etc/UTC"} in PgQueue.child_specs()
+    end
+  end
+
+  describe "worker_logs upkeep" do
+    test "is scheduled on the 14th on a scheduler of its own unless worker_logs is off" do
+      without_testing_mode()
+      put_config(worker_logs_queue: :maint)
+
+      assert {Cron,
+              name: PgQueue.WorkerLog.Cron,
+              crontab: [{"0 3 14 * *", PgQueue.WorkerLog.Maintenance, queue: :maint}]} in PgQueue.child_specs()
+
+      put_config(db_worker_logs: false)
+
+      refute Enum.any?(
+               PgQueue.child_specs(),
+               &match?({Cron, [{:name, PgQueue.WorkerLog.Cron} | _]}, &1)
+             )
+    end
+
+    test "drops past months and keeps this and next year's partitions" do
+      alias PgQueue.WorkerLog
+      WorkerLog.create_monthly_partitions(TestRepo, 2031, [1])
+      dropped = WorkerLog.Maintenance.run(~D[2032-02-14], TestRepo)
+      assert "worker_logs_2031_01" in dropped
+      parts = WorkerLog.partitions(TestRepo)
+      refute Enum.any?(parts, &(&1 < "worker_logs_2032_02"))
+      assert "worker_logs_2032_02" in parts and "worker_logs_2033_12" in parts
     end
   end
 

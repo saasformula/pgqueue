@@ -153,6 +153,10 @@ job rolled back cannot erase it. The table is partitioned by month on
 year's and next year's partitions (`years:` to choose);
 `PgQueue.WorkerLog.create_monthly_partitions/3` adds a year's later, and
 `PgQueue.WorkerLog.drop_partitions_before/2` drops past months.
+While `db_worker_logs` is on, `PgQueue.WorkerLog.Maintenance` runs at 03:00
+UTC on the 14th of each month (its own `PgQueue.Cron` instance, on the
+`worker_logs_queue` queue, default `:default` — some node must run it): it
+drops every earlier month and creates this and next year's partitions.
 Turn the table off with `db_worker_logs: false`; telemetry stays on.
 
 ## Defining and enqueuing a worker
