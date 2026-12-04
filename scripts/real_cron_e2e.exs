@@ -54,8 +54,7 @@ PgQueue.Pgmq.create(queue)
 cleanup = fn ->
   PgQueue.Pgmq.drop(queue)
 
-  if Repo.query!("SELECT to_regclass('cron_logs') IS NOT NULL").rows == [[true]],
-    do: Repo.query!("DELETE FROM cron_logs WHERE name LIKE $1", ["#{inspect(Worker)} %"])
+  Repo.query!("DELETE FROM cron_logs WHERE name LIKE $1", ["#{inspect(Worker)} %"])
 end
 
 cleanup.()

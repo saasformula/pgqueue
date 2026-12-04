@@ -13,8 +13,8 @@ defmodule PgQueue.Cron.Worker do
   running. The claim commits before the entry runs; the entry's result is
   this job's result, so retries, snoozes and discards follow it.
 
-  `cron_logs` is created on first use (under an advisory lock, so nodes
-  starting together don't race), so it needs no migration.
+  `cron_logs` is created by `PgQueue.Migration.install_pgmq/1` (so by
+  `PgQueue.Migration.up/1` and `mix pgqueue.install` too).
   """
   use PgQueue.Worker, queue: :default
 
@@ -59,8 +59,6 @@ defmodule PgQueue.Cron.Worker do
   # nodes' jobs for the same minute: the first moves the row forward, the
   # others, once it commits, find it taken by another claimant.
   defp claim?(repo, name, tick, claimant) do
-    ensure_table!(repo)
-
     %{num_rows: rows} =
       repo.query!(
         """
@@ -78,23 +76,10 @@ defmodule PgQueue.Cron.Worker do
   end
 
   @doc false
-  # Creates `cron_logs` when it is missing.
-  @spec ensure_table!(module()) :: :ok
-  def ensure_table!(repo) do
-    %{rows: [[exists?]]} = repo.query!("SELECT to_regclass($1) IS NOT NULL", [@table])
-
-    unless exists? do
-      {:ok, _} =
-        repo.transaction(fn ->
-          repo.query!("SELECT pg_advisory_xact_lock(hashtext($1))", [@table])
-
-          repo.query!(
-            "CREATE TABLE IF NOT EXISTS #{@table} " <>
-              "(name text PRIMARY KEY, fired_at timestamptz NOT NULL, claimed_by text NOT NULL)"
-          )
-        end)
-    end
-
-    :ok
+  # The DDL `PgQueue.Migration.install_pgmq/1` runs (idempotent).
+  @spec create_sql() :: String.t()
+  def create_sql do
+    "CREATE TABLE IF NOT EXISTS #{@table} " <>
+      "(name text PRIMARY KEY, fired_at timestamptz NOT NULL, claimed_by text NOT NULL)"
   end
 end

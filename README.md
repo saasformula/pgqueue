@@ -222,7 +222,7 @@ and `cron_expr` in its meta.
 Every node runs the scheduler and, for each due entry, enqueues a builtin
 `PgQueue.Cron.Worker` job (on the entry's queue, with its options). That job
 claims the minute in the `cron_logs` table (one row per entry name, created
-on first use, no migration needed) and runs the entry's `perform/1` inline
+by `PgQueue.Migration.install_pgmq/1`, so by `up/1` and `mix pgqueue.install`) and runs the entry's `perform/1` inline
 only if it wins, so the entry runs once per minute however many nodes there
 are; a retry of the winning job runs it again. A minute when no node runs is
 skipped, not caught up.
