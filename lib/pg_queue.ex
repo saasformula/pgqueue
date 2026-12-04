@@ -294,13 +294,7 @@ defmodule PgQueue do
   # result in `worker_logs` once perform/1 has returned.
   defp perform(%Job{worker: worker} = job) do
     meta = %{job: job, worker: worker, queue: job.queue, attempt: job.attempt}
-    start = System.monotonic_time()
-
-    :telemetry.execute(
-      [:pgqueue, :job, :start],
-      %{system_time: System.system_time(), monotonic_time: start},
-      meta
-    )
+    start = emit_start(meta)
 
     {raw, outcome} =
       try do
@@ -314,22 +308,34 @@ defmodule PgQueue do
           job_exception(meta, start, kind, reason, __STACKTRACE__)
       end
 
-    case raw do
-      {:exception, _kind, _reason} ->
-        :ok
-
-      _ ->
-        stop = System.monotonic_time()
-
-        :telemetry.execute(
-          [:pgqueue, :job, :stop],
-          %{duration: stop - start, monotonic_time: stop},
-          Map.merge(meta, %{result_kind: elem(outcome, 0), result: raw, state: state_of(outcome)})
-        )
-    end
-
+    emit_stop(meta, start, raw, outcome)
     WorkerLog.record(job, raw)
     outcome
+  end
+
+  defp emit_start(meta) do
+    start = System.monotonic_time()
+
+    :telemetry.execute(
+      [:pgqueue, :job, :start],
+      %{system_time: System.system_time(), monotonic_time: start},
+      meta
+    )
+
+    start
+  end
+
+  # A raise / exit / throw already emitted `:exception` (job_exception/5).
+  defp emit_stop(_meta, _start, {:exception, _kind, _reason}, _outcome), do: :ok
+
+  defp emit_stop(meta, start, raw, outcome) do
+    stop = System.monotonic_time()
+
+    :telemetry.execute(
+      [:pgqueue, :job, :stop],
+      %{duration: stop - start, monotonic_time: stop},
+      Map.merge(meta, %{result_kind: elem(outcome, 0), result: raw, state: state_of(outcome)})
+    )
   end
 
   defp job_exception(meta, start, kind, reason, stacktrace) do
