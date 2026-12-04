@@ -7,6 +7,8 @@ defmodule PgQueue.Config do
 
   @defaults [
     queues: [],
+    crontab: [],
+    timezone: "Etc/UTC",
     extensions: [],
     notify: false,
     notify_throttle_ms: 250,
@@ -16,6 +18,7 @@ defmodule PgQueue.Config do
     prune_max_age: 60 * 60 * 24 * 7,
     prune_interval: 60 * 60 * 1_000,
     db_worker_logs: true,
+    worker_logs_queue: :default,
     testing: nil
   ]
 
