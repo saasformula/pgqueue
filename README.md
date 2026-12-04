@@ -28,6 +28,8 @@ First adopter: `helpdesk`, which replaced its Oban instance with `PgQueue`.
   mid-rolling-deploy), and an undecodable message is archived `discarded` at
   claim time — neither can crash a producer.
 - **Chains** — strict per-partition FIFO ordering via `PgQueue.Chain`.
+- **Scheduled jobs** — a `crontab:` of cron expressions, like Oban's Cron
+  plugin, enqueued once per minute however many nodes run it.
 - Opt-in **LISTEN/NOTIFY** wakes so jobs start in milliseconds instead of on
   the next poll tick; polling remains the self-healing fallback.
 - **Extensions** — libraries built on the queue (`pgmq_workflow`) plug in
@@ -62,8 +64,10 @@ First adopter: `helpdesk`, which replaced its Oban instance with `PgQueue`.
    for strict-FIFO claiming — dedicate `fifo` queues to `PgQueue.Chain`
    workloads. Any entry may also set `poll_interval`, overriding the global
    one. Other keys: `notify_throttle_ms` (default 250), `queue_scan_interval`
-   (see below), `extensions` (see below), `testing` (`:inline` / `:manual`),
-   `db_worker_logs` (default `true`, see "Telemetry and worker_logs").
+   (see below), `crontab` and `timezone` (see "Scheduled jobs"), `extensions`
+   (see below), `testing` (`:inline` / `:manual`),
+   `db_worker_logs` (default `true`, see "Telemetry and worker_logs") and
+   `worker_logs_queue` (default `:default`).
 
    **Queues created at runtime.** An entry with a `:prefix` option covers
    every queue whose name starts with that string, including queues created
@@ -188,6 +192,41 @@ end
   pgmq's `x-pgmq-group` header per partition; on a `fifo: true` queue the
   producer claims one in-flight message per group.
 
+## Scheduled jobs
+
+`crontab:` enqueues jobs on a schedule, the way `Oban.Plugins.Cron` does:
+
+```elixir
+config :pgqueue, PgQueue,
+  crontab: [
+    {"* * * * *", MyApp.MinuteWorker},
+    {"0 * * * *", MyApp.HourlyWorker, args: %{report: "usage"}},
+    {"0 3 * * MON-FRI", MyApp.NightlyWorker, queue: :maintenance, max_attempts: 1},
+    {"@daily", MyApp.DailyWorker}
+  ],
+  timezone: "America/Sao_Paulo"
+```
+
+An entry is `{expression, worker}` or `{expression, worker, opts}`, where
+`opts` takes `:args` plus the worker's `new/2` options (`:queue`,
+`:max_attempts`, `:meta`, `:ack`). Expressions have crontab(5)'s five fields
+(names, ranges, steps and lists, and the `@hourly`-style nicknames; see
+`PgQueue.Cron.Expression`) and are read in `timezone` (default `"Etc/UTC"`;
+any other zone needs a time zone database). Each job carries `cron: true`
+and `cron_expr` in its meta.
+
+Every node runs the scheduler, and a minute is enqueued once: a node first
+records it as the entry's last run in `pgmq.pgqueue_cron` (created on the
+first run, no migration needed), in the transaction that enqueues the job.
+A minute when no node runs is skipped, not caught up.
+
+A library can start a scheduler of its own instead of adding to the host's
+crontab, for jobs it turns on at runtime:
+
+```elixir
+children = [{PgQueue.Cron, name: MyLib.Cron, crontab: [{"*/5 * * * *", MyLib.SyncWorker}]}]
+```
+
 ## Extensions
 
 A library built on the queue plugs in without the queue knowing about it:
@@ -215,6 +254,7 @@ own.
 | `PgQueue.Worker` / `PgQueue.Job` | `Oban.Worker`-style behaviour + job struct. |
 | `PgQueue.Chain` / `PgQueue.Snooze` | FIFO chains, snooze semantics. |
 | `PgQueue.Extension` | Hooks for libraries built on the queue (children, notifier channels, pruning). |
+| `PgQueue.Cron` / `PgQueue.Cron.Expression` | Enqueues a crontab's jobs once per minute across nodes; cron expressions. |
 | `PgQueue.Discovery` | Starts and stops the producers of queues created at runtime that match a prefix entry. |
 | `PgQueue.Producer` / `PgQueue.Pruner` | Per-queue poller + top-up dispatch; archive trimming. |
 | `PgQueue.Notifier` | Opt-in LISTEN/NOTIFY wakes. |
@@ -235,13 +275,14 @@ database on first run:
 mix test
 ```
 
-Two scripts cover what the sandboxed suite cannot — committed transactions,
-real clocks, a live producer and notifier — against the same database unless
-`DATABASE_URL` names another:
+Three scripts cover what the sandboxed suite cannot — committed transactions,
+real clocks, a live producer and notifier, schedulers racing for a minute —
+against the same database unless `DATABASE_URL` names another:
 
 ```sh
 mix run --no-start scripts/real_pgmq_smoke.exs
 mix run --no-start scripts/real_producer_e2e.exs
+mix run --no-start scripts/real_cron_e2e.exs
 ```
 
 In host apps, set `config :pgqueue, PgQueue, testing: :inline` to run jobs

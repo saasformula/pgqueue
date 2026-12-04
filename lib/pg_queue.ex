@@ -27,7 +27,8 @@ defmodule PgQueue do
         poll_interval: :timer.seconds(1),
         job_timeout: 300,
         prune_max_age: 60 * 60 * 24 * 7,
-        prune_interval: :timer.hours(1)
+        prune_interval: :timer.hours(1),
+        crontab: [{"0 * * * *", MyApp.HourlyWorker}]
 
   Only `:repo` is required; `PgQueue.Config` holds the default of every other
   key.
@@ -69,6 +70,12 @@ defmodule PgQueue do
   Total concurrency grows with the number of matching queues, all on one repo
   pool.
 
+  ## Scheduled jobs
+
+  `crontab:` enqueues jobs on a schedule, like `Oban.Plugins.Cron`, once per
+  minute whatever the number of nodes; `timezone:` (default `"Etc/UTC"`) is
+  the zone its expressions are read in. See `PgQueue.Cron`.
+
   ## Extensions
 
   Libraries built on the queue — the workflow engine in
@@ -80,6 +87,7 @@ defmodule PgQueue do
   require Logger
 
   alias PgQueue.Config
+  alias PgQueue.Cron
   alias PgQueue.Discovery
   alias PgQueue.Initializer
   alias PgQueue.Job
@@ -640,10 +648,10 @@ defmodule PgQueue do
   Child specs for the queue subsystem: the task supervisor, plus — outside the
   `:inline` / `:manual` testing modes — the queue initializer, the producer
   registry, each extension's children, the archive pruner, one producer per
-  configured queue, with `notify: true` the `PgQueue.Notifier`, and with a
+  configured queue, with `notify: true` the `PgQueue.Notifier`, with a
   prefix entry `PgQueue.QueueSupervisor` and `PgQueue.Discovery` for queues
-  created at runtime. Add them to the host app's supervision tree after its
-  repo.
+  created at runtime, and with a `crontab` the `PgQueue.Cron` scheduler. Add
+  them to the host app's supervision tree after its repo.
   """
   @spec child_specs() :: [Supervisor.child_spec() | {module(), keyword()}]
   def child_specs do
@@ -709,6 +717,11 @@ defmodule PgQueue do
           []
         end
 
+      cron =
+        if config[:crontab] != [],
+          do: [{Cron, crontab: config[:crontab], timezone: config[:timezone]}],
+          else: []
+
       # The initializer provisions every configured queue before the producers
       # and notifier read them, so the enqueue path never creates on demand.
       # Prefix entries name no queue to create.
@@ -717,7 +730,7 @@ defmodule PgQueue do
       # Extension children start before the notifier that dispatches to them.
       [initializer, {Registry, keys: :unique, name: PgQueue.Registry}] ++
         PgQueue.Extension.child_specs(config) ++
-        [pruner | producers] ++ notifier ++ discovery_children
+        [pruner | producers] ++ notifier ++ discovery_children ++ cron
     end
   end
 

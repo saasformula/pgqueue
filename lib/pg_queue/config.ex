@@ -7,6 +7,8 @@ defmodule PgQueue.Config do
 
   @defaults [
     queues: [],
+    crontab: [],
+    timezone: "Etc/UTC",
     extensions: [],
     notify: false,
     notify_throttle_ms: 250,
