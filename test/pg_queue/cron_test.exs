@@ -3,7 +3,10 @@ defmodule PgQueue.CronTest.Tick do
   use PgQueue.Worker, queue: :cron_ticks
 
   @impl true
-  def perform(_job), do: :ok
+  def perform(job) do
+    if pid = Process.whereis(:pgqueue_cron_test), do: send(pid, {:ran, job.args})
+    if job.args["result"] == "error", do: {:error, :boom}, else: :ok
+  end
 end
 
 defmodule PgQueue.CronTest do
@@ -21,6 +24,7 @@ defmodule PgQueue.CronTest do
 
   alias PgQueue.Config
   alias PgQueue.Cron
+  alias PgQueue.Cron.Worker, as: CronWorker
   alias PgQueue.CronTest.Tick
   alias PgQueue.Pgmq
 
@@ -35,13 +39,20 @@ defmodule PgQueue.CronTest do
   defp fire(tick, crontab),
     do: with_testing_mode(:manual, fn -> Cron.fire(tick, crontab: crontab) end)
 
+  defp drain(queue \\ @queue), do: PgQueue.drain_queue(queue)
+
   describe "a minute" do
-    test "enqueues the entries due then, marked as cron jobs" do
-      assert [%PgQueue.Job{worker: Tick, queue: @queue} = job] =
+    test "enqueues a builtin job for each entry due then, marked as cron jobs" do
+      assert [%PgQueue.Job{worker: CronWorker, queue: @queue} = job] =
                fire(@tick, [{"*/5 * * * *", Tick}, {"0 * * * *", Tick}])
 
       assert job.meta == %{"cron" => true, "cron_expr" => "*/5 * * * *"}
-      assert [%PgQueue.Job{worker: Tick}] = all_enqueued(@queue)
+
+      assert %{"name" => "PgQueue.CronTest.Tick */5 * * * *", "worker" => "PgQueue.CronTest.Tick"} =
+               job.args
+
+      assert job.args["tick"] == DateTime.to_iso8601(@tick)
+      assert [%PgQueue.Job{worker: CronWorker}] = all_enqueued(@queue)
     end
 
     test "enqueues nothing when no entry is due" do
@@ -49,7 +60,7 @@ defmodule PgQueue.CronTest do
       assert all_enqueued(@queue) == []
     end
 
-    test "builds the job from the entry's args and options" do
+    test "shapes the builtin job from the entry's args and options" do
       Pgmq.create(:cron_other)
 
       entry =
@@ -57,9 +68,9 @@ defmodule PgQueue.CronTest do
          args: %{n: 1}, queue: :cron_other, max_attempts: 3, meta: %{source: "test"}, ack: :delete}
 
       assert [job] = fire(@tick, [entry])
-      assert %{queue: :cron_other, args: %{"n" => 1}, max_attempts: 3, ack: :delete} = job
+      assert %{queue: :cron_other, max_attempts: 3, ack: :delete} = job
+      assert job.args["args"] == %{"n" => 1}
       assert job.meta == %{"cron" => true, "cron_expr" => "* * * * *", "source" => "test"}
-      assert [%{args: %{"n" => 1}}] = all_enqueued(:cron_other)
     end
 
     test "reads the expressions in the configured time zone" do
@@ -69,42 +80,69 @@ defmodule PgQueue.CronTest do
                  Cron.fire(@tick, crontab: [{"5 12 * * *", Tick}], timezone: "Etc/UTC")
                end)
     end
+
+    test "the builtin job runs the entry's worker with the entry's args" do
+      Process.register(self(), :pgqueue_cron_test)
+      fire(@tick, [{"* * * * *", Tick, args: %{n: 1}}])
+      drain()
+      assert_received {:ran, %{"n" => 1}}
+    end
   end
 
   describe "once per minute" do
-    test "a minute already enqueued is not enqueued again" do
+    setup do
+      Process.register(self(), :pgqueue_cron_test)
+      :ok
+    end
+
+    test "jobs enqueued by several nodes for one minute run the entry once" do
       crontab = [{"* * * * *", Tick}]
 
-      assert [_job] = fire(@tick, crontab)
-      assert fire(@tick, crontab) == []
-      assert length(all_enqueued(@queue)) == 1
+      # three nodes' schedulers
+      for _ <- 1..3, do: assert([_job] = fire(@tick, crontab))
+      drain()
+      assert_received {:ran, _}
+      refute_received {:ran, _}
 
-      assert [_job] = fire(DateTime.add(@tick, 60), crontab)
-      assert length(all_enqueued(@queue)) == 2
+      fire(DateTime.add(@tick, 60), crontab)
+      drain()
+      assert_received {:ran, _}
     end
 
-    test "a scheduler whose clock is behind does not enqueue an earlier minute" do
+    test "a job for an earlier minute does not run once a later one has" do
       crontab = [{"* * * * *", Tick}]
+      fire(@tick, crontab)
+      drain()
+      assert_received {:ran, _}
 
-      assert [_job] = fire(@tick, crontab)
-      assert fire(DateTime.add(@tick, -60), crontab) == []
+      fire(DateTime.add(@tick, -60), crontab)
+      drain()
+      refute_received {:ran, _}
     end
 
-    test "entries that differ in their args are enqueued apart" do
-      assert [_one, _other] =
-               fire(@tick, [
-                 {"* * * * *", Tick, args: %{n: 1}},
-                 {"* * * * *", Tick, args: %{n: 2}}
-               ])
+    test "a retry of the job that won the minute runs the entry again" do
+      [job] = fire(@tick, [{"* * * * *", Tick, args: %{result: "error"}}])
+      job = %{job | id: 1}
+      other = %{job | id: 2}
+
+      assert {:error, _} = PgQueue.run_job(job)
+      assert_received {:ran, _}
+      assert {:ok, :ok} = PgQueue.run_job(other)
+      refute_received {:ran, _}
+      assert {:error, _} = PgQueue.run_job(job)
+      assert_received {:ran, _}
     end
 
-    test "a failed enqueue leaves its minute to be claimed again, and the others go ahead" do
-      crontab = [{"* * * * *", Tick, queue: :cron_later}, {"* * * * *", Tick, args: %{n: 2}}]
+    test "entries that differ in their args run apart" do
+      fire(@tick, [{"* * * * *", Tick, args: %{n: 1}}, {"* * * * *", Tick, args: %{n: 2}}])
+      drain()
+      assert_received {:ran, %{"n" => 1}}
+      assert_received {:ran, %{"n" => 2}}
+    end
 
+    test "a failed enqueue does not stop the other entries" do
+      crontab = [{"* * * * *", Tick, queue: :cron_missing}, {"* * * * *", Tick, args: %{n: 2}}]
       assert [%{queue: @queue}] = fire(@tick, crontab)
-
-      Pgmq.create(:cron_later)
-      assert [%{queue: :cron_later}] = fire(@tick, crontab)
     end
   end
 

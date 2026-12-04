@@ -14,7 +14,7 @@
 #
 #     mix run --no-start scripts/real_cron_e2e.exs
 #
-# It creates a throwaway queue, drops it (and its rows in pgmq.pgqueue_cron),
+# It creates a throwaway queue, drops it (and its rows in cron_logs),
 # and exits non-zero if any check fails. Takes up to ~65s.
 
 {:ok, _} = Application.ensure_all_started(:ecto_sql)
@@ -31,10 +31,16 @@ defmodule PgQueueCronValidation.Worker do
   use PgQueue.Worker, queue: :pgqueue_cron_validation
 
   @impl true
-  def perform(_job), do: :ok
+  def perform(_job) do
+    :counters.add(:persistent_term.get(__MODULE__), 1, 1)
+    :ok
+  end
 end
 
 alias PgQueueCronValidation.{Repo, Worker}
+
+:persistent_term.put(Worker, :counters.new(1, []))
+ran_once? = fn -> :counters.get(:persistent_term.get(Worker), 1) == 1 end
 
 queue = :pgqueue_cron_validation
 Application.put_env(:pgqueue, PgQueueCronValidation.Repo, url: url, pool_size: 5)
@@ -48,8 +54,8 @@ PgQueue.Pgmq.create(queue)
 cleanup = fn ->
   PgQueue.Pgmq.drop(queue)
 
-  if Repo.query!("SELECT to_regclass('pgmq.pgqueue_cron') IS NOT NULL").rows == [[true]],
-    do: Repo.query!("DELETE FROM pgmq.pgqueue_cron WHERE name LIKE $1", ["#{inspect(Worker)} %"])
+  if Repo.query!("SELECT to_regclass('cron_logs') IS NOT NULL").rows == [[true]],
+    do: Repo.query!("DELETE FROM cron_logs WHERE name LIKE $1", ["#{inspect(Worker)} %"])
 end
 
 cleanup.()
@@ -67,31 +73,36 @@ IO.puts("Three schedulers started; waiting for #{next} (#{DateTime.diff(next, no
 Process.sleep(DateTime.diff(next, now, :millisecond) + 3_000)
 
 checks = [
-  {"the minute was enqueued once by three schedulers",
+  {"each of the three schedulers enqueued the builtin job for the minute",
    fn ->
      case PgQueue.Pgmq.list(queue) do
-       [%{message: %{"meta" => %{"cron_expr" => "* * * * *"}}}] -> true
-       other -> {false, other}
+       [_, _, _] = msgs ->
+         Enum.all?(msgs, &match?(%{message: %{"meta" => %{"cron_expr" => "* * * * *"}}}, &1)) ||
+           {false, msgs}
+
+       other ->
+         {false, other}
      end
+   end},
+  {"the jobs run, and the entry ran once",
+   fn ->
+     PgQueue.drain_queue(queue) == %{
+       completed: 3,
+       cancelled: 0,
+       discarded: 0,
+       retried: 0,
+       snoozed: 0
+     } and
+       ran_once?.()
    end},
   {"the minute was recorded as the entry's last run",
    fn ->
-     case Repo.query!("SELECT fired_at FROM pgmq.pgqueue_cron WHERE name = $1", [
+     case Repo.query!("SELECT fired_at FROM cron_logs WHERE name = $1", [
             "#{inspect(Worker)} * * * * *"
           ]).rows do
        [[fired_at]] -> DateTime.compare(fired_at, next) == :eq || {false, fired_at}
        other -> {false, other}
      end
-   end},
-  {"the job runs and completes",
-   fn ->
-     PgQueue.drain_queue(queue) == %{
-       completed: 1,
-       cancelled: 0,
-       discarded: 0,
-       retried: 0,
-       snoozed: 0
-     }
    end}
 ]
 

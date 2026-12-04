@@ -17,8 +17,9 @@ defmodule PgQueue.Cron do
   An entry is `{expression, worker}` or `{expression, worker, opts}`: a cron
   expression (see `PgQueue.Cron.Expression` for the syntax) and a
   `PgQueue.Worker`. `opts` takes `:args` (a map, default `%{}`) plus the
-  `new/2` options `:queue`, `:max_attempts`, `:meta` and `:ack`. Each job
-  enqueued carries `cron: true` and `cron_expr: expression` in its meta.
+  `new/2` options `:queue`, `:max_attempts`, `:meta` and `:ack`, which shape
+  the builtin job (see below). Each job carries `cron: true` and
+  `cron_expr: expression` in its meta.
 
   `timezone` (default `"Etc/UTC"`) is the zone the expressions are read in.
   Any other zone needs a time zone database (`config :elixir,
@@ -26,15 +27,16 @@ defmodule PgQueue.Cron do
 
   ## Once per minute, on any number of nodes
 
-  Every node runs the scheduler. At the start of each minute it enqueues the
-  entries due then, and a node enqueues an entry only after recording that
-  minute as the entry's last run in `pgmq.pgqueue_cron`, in the transaction
-  that enqueues the job: whichever node gets there first enqueues it, the
-  others find the minute taken, and nodes whose clocks differ by a few seconds
-  still agree. A minute when no node runs (a deploy, the database down) is
-  skipped, not caught up; so is a minute the scheduler wakes for over a minute
-  late. The scheduler creates that table on its first run (pgmq must be
-  installed), so it needs no migration.
+  Every node runs the scheduler. At the start of each minute it enqueues,
+  for every entry due then, a builtin `PgQueue.Cron.Worker` job — on the
+  entry's queue, with its `max_attempts`, meta and ack — carrying the entry's
+  name, worker, args and the minute. That job claims the minute in the
+  `cron_logs` table (one row per entry name) and runs the entry's
+  `perform/1` inline only when it wins: one node's job runs it, the others'
+  return `:ok`, and nodes whose clocks differ by a few seconds still agree.
+  A minute when no node runs (a deploy, the database down) is skipped, not
+  caught up; so is a minute the scheduler wakes for over a minute late.
+  `cron_logs` is created on first use, so it needs no migration.
 
   An entry is identified by its worker, expression and args, so a changed
   schedule starts afresh, and two entries with the same three raise. The
@@ -60,9 +62,6 @@ defmodule PgQueue.Cron do
   alias PgQueue.Config
   alias PgQueue.Cron.Expression
   alias PgQueue.Job
-
-  # One row per entry: the minute it last enqueued for.
-  @table "pgmq.pgqueue_cron"
 
   # The `new/2` options an entry may set besides `:args`.
   @job_opts [:queue, :max_attempts, :meta, :ack]
@@ -151,37 +150,28 @@ defmodule PgQueue.Cron do
         {[], state}
 
       due ->
-        case ensure_table(state) do
-          {:ok, state} ->
-            results = Enum.map(due, &enqueue_once(&1, tick))
-            jobs = for {:ok, job} <- results, job != nil, do: job
-
-            # A failure may be the table gone with a re-installed pgmq
-            # schema: look for it again next time.
-            {jobs, %{state | table?: :error not in results}}
-
-          :error ->
-            {[], state}
-        end
+        {Enum.flat_map(due, &enqueue(&1, tick)), state}
     end
   end
 
   defp local_time(tick, "Etc/UTC"), do: tick
   defp local_time(tick, timezone), do: DateTime.shift_zone!(tick, timezone)
 
-  # Records `tick` as the entry's last run, and enqueues its job when no
-  # other node had: one transaction, so a failed enqueue leaves the minute to
-  # be claimed again. `{:ok, nil}` when another node had. A failure is logged
-  # and never stops the other entries.
-  defp enqueue_once(entry, tick) do
-    repo = Config.repo()
+  # Enqueues the builtin job that runs the entry once for `tick`, shaped by
+  # the entry's worker and options. A failure is logged and never stops the
+  # other entries.
+  defp enqueue(entry, tick) do
+    target = entry.worker.new(entry.args, entry.opts)
 
-    repo.transaction(fn ->
-      if claim?(repo, entry.key, tick) do
-        {:ok, job} = PgQueue.insert(entry.worker.new(entry.args, entry.opts))
-        job
-      end
-    end)
+    args = %{
+      "name" => entry.key,
+      "worker" => inspect(entry.worker),
+      "args" => target.args,
+      "tick" => DateTime.to_iso8601(tick)
+    }
+
+    {:ok, job} = PgQueue.insert(%{target | worker: PgQueue.Cron.Worker, args: args})
+    [job]
   rescue
     error ->
       Logger.error(
@@ -189,53 +179,7 @@ defmodule PgQueue.Cron do
           Exception.message(error)
       )
 
-      :error
-  end
-
-  # Whether this node claimed the entry's `tick`. The row's lock queues up
-  # the nodes claiming the same minute: the first inserts the row or moves it
-  # forward, and the others, once it commits, find it no longer behind.
-  defp claim?(repo, key, tick) do
-    %{num_rows: rows} =
-      repo.query!(
-        """
-        INSERT INTO #{@table} AS cron (name, fired_at) VALUES ($1, $2)
-        ON CONFLICT (name) DO UPDATE SET fired_at = excluded.fired_at
-        WHERE cron.fired_at < excluded.fired_at
-        RETURNING 1
-        """,
-        [key, tick]
-      )
-
-    rows == 1
-  end
-
-  # Created on the first run, under a lock so nodes booting together don't
-  # race to create it.
-  defp ensure_table(%{table?: true} = state), do: {:ok, state}
-
-  defp ensure_table(state) do
-    repo = Config.repo()
-
-    %{rows: [[exists?]]} = repo.query!("SELECT to_regclass($1) IS NOT NULL", [@table])
-
-    unless exists? do
-      {:ok, _} =
-        repo.transaction(fn ->
-          repo.query!("SELECT pg_advisory_xact_lock(hashtext($1))", [@table])
-
-          repo.query!(
-            "CREATE TABLE IF NOT EXISTS #{@table} " <>
-              "(name text PRIMARY KEY, fired_at timestamptz NOT NULL)"
-          )
-        end)
-    end
-
-    {:ok, %{state | table?: true}}
-  rescue
-    error ->
-      Logger.error("PgQueue.Cron: could not create #{@table}: " <> Exception.message(error))
-      :error
+      []
   end
 
   # ── Options ──
@@ -249,7 +193,6 @@ defmodule PgQueue.Cron do
     %{
       entries: entries,
       timezone: timezone!(Keyword.get_lazy(opts, :timezone, fn -> Config.fetch!(:timezone) end)),
-      table?: false,
       next_tick: nil
     }
   end

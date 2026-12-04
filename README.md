@@ -219,10 +219,13 @@ An entry is `{expression, worker}` or `{expression, worker, opts}`, where
 any other zone needs a time zone database). Each job carries `cron: true`
 and `cron_expr` in its meta.
 
-Every node runs the scheduler, and a minute is enqueued once: a node first
-records it as the entry's last run in `pgmq.pgqueue_cron` (created on the
-first run, no migration needed), in the transaction that enqueues the job.
-A minute when no node runs is skipped, not caught up.
+Every node runs the scheduler and, for each due entry, enqueues a builtin
+`PgQueue.Cron.Worker` job (on the entry's queue, with its options). That job
+claims the minute in the `cron_logs` table (one row per entry name, created
+on first use, no migration needed) and runs the entry's `perform/1` inline
+only if it wins, so the entry runs once per minute however many nodes there
+are; a retry of the winning job runs it again. A minute when no node runs is
+skipped, not caught up.
 
 A library can start a scheduler of its own instead of adding to the host's
 crontab, for jobs it turns on at runtime:
