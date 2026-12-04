@@ -62,7 +62,8 @@ First adopter: `helpdesk`, which replaced its Oban instance with `PgQueue`.
    for strict-FIFO claiming — dedicate `fifo` queues to `PgQueue.Chain`
    workloads. Any entry may also set `poll_interval`, overriding the global
    one. Other keys: `notify_throttle_ms` (default 250), `queue_scan_interval`
-   (see below), `extensions` (see below), `testing` (`:inline` / `:manual`).
+   (see below), `extensions` (see below), `testing` (`:inline` / `:manual`),
+   `db_worker_logs` (default `true`, see "Telemetry and worker_logs").
 
    **Queues created at runtime.** An entry with a `:prefix` option covers
    every queue whose name starts with that string, including queues created
@@ -112,6 +113,43 @@ First adopter: `helpdesk`, which replaced its Oban instance with `PgQueue`.
    otherwise created at boot by `PgQueue.Initializer`. For prod installs
    outside a migration, `PgQueue.Migration.install_pgmq/1` also runs from a
    release `eval`, IEx, or `mix pgqueue.install`.
+
+   Create the `worker_logs` table too (unless you set `db_worker_logs: false`):
+
+   ```elixir
+   defmodule MyApp.Repo.Migrations.AddPgQueueWorkerLogs do
+     use Ecto.Migration
+     def up,   do: PgQueue.Migration.up_worker_logs()
+     def down, do: PgQueue.Migration.down_worker_logs()
+   end
+   ```
+
+## Telemetry and worker_logs
+
+Every run of `perform/1` emits, in the job's own process (`:telemetry.span/3`
+semantics, mirroring Oban's `[:oban, :job, ...]`):
+
+| Event | Measurements | Metadata |
+| --- | --- | --- |
+| `[:pgqueue, :job, :start]` | `system_time`, `monotonic_time` | `job` (`%PgQueue.Job{}`), `worker`, `queue`, `attempt` |
+| `[:pgqueue, :job, :stop]` | `duration`, `monotonic_time` | the above + `result_kind` (`:ok` / `:error` / `:cancel` / `:discard` / `:snooze`), `result` (raw return), `state` (`:success` / `:failure` / `:cancelled` / `:discard` / `:snoozed`) |
+| `[:pgqueue, :job, :exception]` | `duration`, `monotonic_time` | the above + `kind`, `reason`, `stacktrace`, `result_kind: :exception` |
+
+A raise, exit or throw emits `:exception` instead of `:stop`. A job killed by its
+`timeout/1` emits `:start` only.
+
+`worker_logs` gets one row whenever `perform/1` returns anything but `:ok` /
+`{:ok, _}` or raises: `msg_id`, `worker`, `queue`, `attempt`, `result_kind`,
+`error_kind` (an exception's module, or the atom / leading tuple atom of the
+reason — never a message), `tenant_code` (from the args, when present) and
+`inserted_at`. Error messages and args are never stored. The row is written
+after `perform/1` returns, through the configured repo, so a transaction the
+job rolled back cannot erase it. The table is partitioned by month on
+`inserted_at` (UTC, `worker_logs_YYYY_MM`). `up_worker_logs/1` creates this
+year's and next year's partitions (`years:` to choose);
+`PgQueue.WorkerLog.create_monthly_partitions/3` adds a year's later, and
+`PgQueue.WorkerLog.drop_partitions_before/2` drops past months.
+Turn the table off with `db_worker_logs: false`; telemetry stays on.
 
 ## Defining and enqueuing a worker
 
@@ -181,7 +219,8 @@ own.
 | `PgQueue.Producer` / `PgQueue.Pruner` | Per-queue poller + top-up dispatch; archive trimming. |
 | `PgQueue.Notifier` | Opt-in LISTEN/NOTIFY wakes. |
 | `PgQueue.Initializer` | Creates configured queues at boot. |
-| `PgQueue.Migration` | Installs vendored pgmq; creates/drops queues. |
+| `PgQueue.Migration` | Installs vendored pgmq; creates/drops queues; `up_worker_logs/0` / `down_worker_logs/0`. |
+| `PgQueue.WorkerLog` | The `worker_logs` failure table: write, monthly partitions, DDL. |
 | `PgQueue.Testing` | `with_testing_mode/2`, `assert_enqueued/1`, `refute_enqueued/1`, `all_enqueued/1`. |
 | `mix pgqueue.install` | Standalone pgmq install task. |
 

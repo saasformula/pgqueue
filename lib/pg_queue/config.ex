@@ -15,6 +15,7 @@ defmodule PgQueue.Config do
     job_timeout: 300,
     prune_max_age: 60 * 60 * 24 * 7,
     prune_interval: 60 * 60 * 1_000,
+    db_worker_logs: true,
     testing: nil
   ]
 

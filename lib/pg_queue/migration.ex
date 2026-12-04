@@ -71,6 +71,31 @@ defmodule PgQueue.Migration do
   end
 
   @doc """
+  Creates the `worker_logs` table (see `PgQueue.WorkerLog`) from a host
+  migration. Idempotent:
+
+      def up, do: PgQueue.Migration.up_worker_logs()
+      def down, do: PgQueue.Migration.down_worker_logs()
+
+  The table is partitioned by month; `:years` (default this year and next)
+  says which years' monthly partitions to create.
+  """
+  def up_worker_logs(opts \\ []) do
+    repo = Ecto.Migration.repo()
+
+    case Keyword.fetch(opts, :years) do
+      {:ok, years} -> PgQueue.WorkerLog.install(repo, years)
+      :error -> PgQueue.WorkerLog.install(repo)
+    end
+  end
+
+  @doc "Drops the `worker_logs` table."
+  def down_worker_logs do
+    Ecto.Migration.repo().query!("DROP TABLE IF EXISTS #{PgQueue.WorkerLog.table()}")
+    :ok
+  end
+
+  @doc """
   Installs the vendored pgmq SQL into `repo`'s database, in its own `pgmq`
   schema. Runs in a transaction: a no-op when pgmq is already installed, an
   all-or-nothing install when it is absent — so calling it repeatedly is safe.

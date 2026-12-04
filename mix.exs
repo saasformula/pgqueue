@@ -41,7 +41,8 @@ defmodule PgQueue.MixProject do
       # Postgres-only by nature (pgmq): postgrex is optional for ecto_sql but
       # required here — `PgQueue.Pgmq` matches `%Postgrex.Error{}` directly.
       {:postgrex, "~> 0.22"},
-      {:jason, "~> 1.4"}
+      {:jason, "~> 1.4"},
+      {:telemetry, "~> 1.0"}
     ]
   end
 end
