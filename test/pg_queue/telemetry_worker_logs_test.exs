@@ -177,12 +177,33 @@ defmodule PgQueue.TelemetryWorkerLogsTest do
       assert_receive {:event, [:pgqueue, :job, :exception], _, _}
     end
 
-    test "prune deletes rows older than the retention" do
-      run("error")
-      TestRepo.query!("UPDATE worker_logs SET inserted_at = now() - interval '40 days'")
-      run("error")
-      assert PgQueue.WorkerLog.prune(30, TestRepo) == 1
-      assert length(rows()) == 1
+    test "maintain keeps monthly partitions and drops past ones from the drop day" do
+      alias PgQueue.WorkerLog
+      WorkerLog.maintain(~D[2031-01-05], 14, TestRepo)
+      WorkerLog.maintain(~D[2031-02-05], 14, TestRepo)
+      parts = WorkerLog.partitions(TestRepo)
+
+      assert Enum.all?(
+               ~w(worker_logs_2031_01 worker_logs_2031_02 worker_logs_2031_03),
+               &(&1 in parts)
+             )
+
+      TestRepo.query!(
+        "INSERT INTO worker_logs (worker, queue, result_kind, inserted_at) " <>
+          "VALUES ('W', 'q', 'error', '2031-01-20 10:00:00+00')"
+      )
+
+      # before the drop day: nothing dropped
+      assert WorkerLog.maintain(~D[2031-02-13], 14, TestRepo) == []
+      assert "worker_logs_2031_01" in WorkerLog.partitions(TestRepo)
+
+      # on the drop day: every earlier month goes, current and next stay
+      dropped = WorkerLog.maintain(~D[2031-02-14], 14, TestRepo)
+      assert "worker_logs_2031_01" in dropped
+      parts = WorkerLog.partitions(TestRepo)
+      refute Enum.any?(parts, &(&1 < "worker_logs_2031_02"))
+      assert "worker_logs_2031_02" in parts and "worker_logs_2031_03" in parts
+      assert rows() == []
     end
   end
 end

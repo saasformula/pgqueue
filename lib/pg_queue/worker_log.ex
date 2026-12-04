@@ -20,8 +20,12 @@ defmodule PgQueue.WorkerLog do
   savepoint when a caller's transaction is open), and a failed write is
   logged, never raised: logging a failure must not fail the job.
 
-  `prune/1` deletes rows older than a number of days; `PgQueue.Pruner` calls
-  it with `:worker_logs_max_age_days` (default 30) every prune tick.
+  The table is partitioned by month on `inserted_at` (UTC), one partition
+  `worker_logs_YYYY_MM` per month. `maintain/2` creates this month's and next
+  month's partitions and, from day `:worker_logs_drop_day` (default 14) of a
+  month on, drops every partition older than the current month — so a
+  month's rows live until the 14th of the month after. `PgQueue.Pruner` runs
+  it on every prune tick; repeated runs are no-ops.
   """
 
   require Logger
@@ -133,26 +137,71 @@ defmodule PgQueue.WorkerLog do
 
   defp tenant_code(_args), do: nil
 
-  @doc "Deletes rows older than `days` days. Returns how many it deleted."
-  @spec prune(pos_integer(), module()) :: non_neg_integer()
-  def prune(days, repo \\ Config.repo()) when is_integer(days) and days > 0 do
-    %{num_rows: n} =
-      repo.query!(
-        "DELETE FROM #{@table} WHERE inserted_at < now() - make_interval(days => $1)",
-        [days]
-      )
+  @doc """
+  Creates the partitions for `today`'s month and the next one, and — when
+  `today.day >= drop_day` — drops every partition of an earlier month.
+  Returns the names of the partitions it dropped.
+  """
+  @spec maintain(Date.t(), pos_integer(), module()) :: [String.t()]
+  def maintain(
+        today \\ Date.utc_today(),
+        drop_day \\ Config.fetch!(:worker_logs_drop_day),
+        repo \\ Config.repo()
+      ) do
+    month = Date.beginning_of_month(today)
+    next = Date.shift(month, month: 1)
+    create_partition(repo, month)
+    create_partition(repo, next)
 
-    n
+    if today.day >= drop_day do
+      current = partition_name(month)
+
+      for name <- partitions(repo), name < current do
+        repo.query!(~s(DROP TABLE IF EXISTS "#{name}"))
+        name
+      end
+    else
+      []
+    end
   end
 
+  @doc "The names of the table's partitions, oldest first."
+  @spec partitions(module()) :: [String.t()]
+  def partitions(repo \\ Config.repo()) do
+    %{rows: rows} =
+      repo.query!(
+        "SELECT c.relname FROM pg_inherits i " <>
+          "JOIN pg_class c ON c.oid = i.inhrelid " <>
+          "JOIN pg_class p ON p.oid = i.inhparent " <>
+          "WHERE p.relname = $1 AND p.relnamespace = to_regnamespace(current_schema()) " <>
+          "ORDER BY c.relname",
+        [@table]
+      )
+
+    Enum.map(rows, &hd/1)
+  end
+
+  defp create_partition(repo, %Date{} = month) do
+    from = Date.beginning_of_month(month)
+    to = Date.shift(from, month: 1)
+
+    repo.query!(
+      ~s(CREATE TABLE IF NOT EXISTS "#{partition_name(from)}" PARTITION OF #{@table} ) <>
+        "FOR VALUES FROM ('#{from} 00:00:00+00') TO ('#{to} 00:00:00+00')"
+    )
+  end
+
+  defp partition_name(%Date{year: y, month: m}),
+    do: "#{@table}_#{y}_#{String.pad_leading(Integer.to_string(m), 2, "0")}"
+
   @doc false
-  # The DDL, shared by the migration helpers and `install/1`.
+  # The DDL of the partitioned parent table.
   @spec create_sql() :: [String.t()]
   def create_sql do
     [
       """
       CREATE TABLE IF NOT EXISTS #{@table} (
-        id bigserial PRIMARY KEY,
+        id bigserial,
         msg_id bigint,
         worker text NOT NULL,
         queue text NOT NULL,
@@ -160,18 +209,24 @@ defmodule PgQueue.WorkerLog do
         result_kind text NOT NULL,
         error_kind text,
         tenant_code text,
-        inserted_at timestamptz NOT NULL DEFAULT now()
-      )
+        inserted_at timestamptz NOT NULL DEFAULT now(),
+        PRIMARY KEY (id, inserted_at)
+      ) PARTITION BY RANGE (inserted_at)
       """,
-      "CREATE INDEX IF NOT EXISTS #{@table}_inserted_at_index ON #{@table} (inserted_at)",
       "CREATE INDEX IF NOT EXISTS #{@table}_worker_index ON #{@table} (worker, inserted_at)"
     ]
   end
 
-  @doc "Creates the table in `repo`'s database if it is missing (idempotent)."
+  @doc """
+  Creates the partitioned table and the partitions for this month and the
+  next in `repo`'s database if they are missing (idempotent).
+  """
   @spec install(module()) :: :ok
   def install(repo) do
     Enum.each(create_sql(), &repo.query!/1)
+    month = Date.beginning_of_month(Date.utc_today())
+    create_partition(repo, month)
+    create_partition(repo, Date.shift(month, month: 1))
     :ok
   end
 end

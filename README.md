@@ -64,7 +64,7 @@ First adopter: `helpdesk`, which replaced its Oban instance with `PgQueue`.
    one. Other keys: `notify_throttle_ms` (default 250), `queue_scan_interval`
    (see below), `extensions` (see below), `testing` (`:inline` / `:manual`),
    `db_worker_logs` (default `true`, see "Telemetry and worker_logs") and
-   `worker_logs_max_age_days` (default 30).
+   `worker_logs_drop_day` (default 14).
 
    **Queues created at runtime.** An entry with a `:prefix` option covers
    every queue whose name starts with that string, including queues created
@@ -145,8 +145,12 @@ A raise, exit or throw emits `:exception` instead of `:stop`. A job killed by it
 reason — never a message), `tenant_code` (from the args, when present) and
 `inserted_at`. Error messages and args are never stored. The row is written
 after `perform/1` returns, through the configured repo, so a transaction the
-job rolled back cannot erase it. `PgQueue.Pruner` deletes rows older than
-`worker_logs_max_age_days`; `PgQueue.WorkerLog.prune/1` does it on demand.
+job rolled back cannot erase it. The table is partitioned by month on
+`inserted_at` (UTC, `worker_logs_YYYY_MM`): on each tick `PgQueue.Pruner`
+creates this and next month's partitions and, from day `worker_logs_drop_day`
+(default 14) of the month on, drops every earlier month's partition, so a
+month's rows live until the 14th of the next one. `PgQueue.WorkerLog.maintain/0`
+does the same on demand.
 Turn the table off with `db_worker_logs: false`; telemetry stays on.
 
 ## Defining and enqueuing a worker
@@ -218,7 +222,7 @@ own.
 | `PgQueue.Notifier` | Opt-in LISTEN/NOTIFY wakes. |
 | `PgQueue.Initializer` | Creates configured queues at boot. |
 | `PgQueue.Migration` | Installs vendored pgmq; creates/drops queues; `up_worker_logs/0` / `down_worker_logs/0`. |
-| `PgQueue.WorkerLog` | The `worker_logs` failure table: write, prune, DDL. |
+| `PgQueue.WorkerLog` | The `worker_logs` failure table: write, monthly partitions, DDL. |
 | `PgQueue.Testing` | `with_testing_mode/2`, `assert_enqueued/1`, `refute_enqueued/1`, `all_enqueued/1`. |
 | `mix pgqueue.install` | Standalone pgmq install task. |
 
