@@ -88,6 +88,7 @@ defmodule PgQueue do
   alias PgQueue.Producer
   alias PgQueue.Pruner
   alias PgQueue.Queues
+  alias PgQueue.WorkerLog
 
   # Process-dictionary key for the per-process testing-mode override set by
   # `PgQueue.Testing.with_testing_mode/2`. Mirrors Oban.Testing; production
@@ -287,15 +288,73 @@ defmodule PgQueue do
     end
   end
 
+  # Runs perform/1 in this (the job's own) process inside a
+  # `[:pgqueue, :job, ...]` telemetry span — `:telemetry.span/3` semantics,
+  # mirroring Oban's `[:oban, :job, ...]` events — and records a non-ok
+  # result in `worker_logs` once perform/1 has returned.
   defp perform(%Job{worker: worker} = job) do
-    resolve_perform(worker.perform(job), worker)
-  rescue
-    exception ->
-      {:error, crash(worker, :error, exception, __STACKTRACE__)}
-  catch
-    kind, reason ->
-      {:error, crash(worker, kind, reason, __STACKTRACE__)}
+    meta = %{job: job, worker: worker, queue: job.queue, attempt: job.attempt}
+    start = System.monotonic_time()
+
+    :telemetry.execute(
+      [:pgqueue, :job, :start],
+      %{system_time: System.system_time(), monotonic_time: start},
+      meta
+    )
+
+    {raw, outcome} =
+      try do
+        result = worker.perform(job)
+        {result, resolve_perform(result, worker)}
+      rescue
+        exception ->
+          job_exception(meta, start, :error, exception, __STACKTRACE__)
+      catch
+        kind, reason ->
+          job_exception(meta, start, kind, reason, __STACKTRACE__)
+      end
+
+    case raw do
+      {:exception, _kind, _reason} ->
+        :ok
+
+      _ ->
+        stop = System.monotonic_time()
+
+        :telemetry.execute(
+          [:pgqueue, :job, :stop],
+          %{duration: stop - start, monotonic_time: stop},
+          Map.merge(meta, %{result_kind: elem(outcome, 0), result: raw, state: state_of(outcome)})
+        )
+    end
+
+    WorkerLog.record(job, raw)
+    outcome
   end
+
+  defp job_exception(meta, start, kind, reason, stacktrace) do
+    stop = System.monotonic_time()
+
+    :telemetry.execute(
+      [:pgqueue, :job, :exception],
+      %{duration: stop - start, monotonic_time: stop},
+      Map.merge(meta, %{
+        kind: kind,
+        reason: reason,
+        stacktrace: stacktrace,
+        result_kind: :exception
+      })
+    )
+
+    {{:exception, kind, reason}, {:error, crash(meta.worker, kind, reason, stacktrace)}}
+  end
+
+  # Oban-style job state the outcome leads to (before retry bookkeeping).
+  defp state_of({:ok, _}), do: :success
+  defp state_of({:cancel, _}), do: :cancelled
+  defp state_of({:discard, _}), do: :discard
+  defp state_of({:snooze, _}), do: :snoozed
+  defp state_of({:error, _}), do: :failure
 
   defp run_timeout(worker, job) do
     if Code.ensure_loaded?(worker) and function_exported?(worker, :timeout, 1),
