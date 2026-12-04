@@ -21,11 +21,10 @@ defmodule PgQueue.WorkerLog do
   logged, never raised: logging a failure must not fail the job.
 
   The table is partitioned by month on `inserted_at` (UTC), one partition
-  `worker_logs_YYYY_MM` per month. `maintain/2` creates this month's and next
-  month's partitions and, from day `:worker_logs_drop_day` (default 14) of a
-  month on, drops every partition older than the current month — so a
-  month's rows live until the 14th of the month after. `PgQueue.Pruner` runs
-  it on every prune tick; repeated runs are no-ops.
+  `worker_logs_YYYY_MM` per month. The migration creates this year's and
+  next year's; `create_monthly_partitions/3` adds more (run it before a year
+  without partitions starts, or inserts fail and are only logged), and
+  `drop_partitions_before/2` drops past months.
   """
 
   require Logger
@@ -138,30 +137,26 @@ defmodule PgQueue.WorkerLog do
   defp tenant_code(_args), do: nil
 
   @doc """
-  Creates the partitions for `today`'s month and the next one, and — when
-  `today.day >= drop_day` — drops every partition of an earlier month.
-  Returns the names of the partitions it dropped.
+  Creates the monthly partitions `worker_logs_YYYY_MM` of `year` for each of
+  `months` (default all twelve), like a host's
+  `create_monthly_partitions(repo, table, year, months)` helper. Idempotent.
   """
-  @spec maintain(Date.t(), pos_integer(), module()) :: [String.t()]
-  def maintain(
-        today \\ Date.utc_today(),
-        drop_day \\ Config.fetch!(:worker_logs_drop_day),
-        repo \\ Config.repo()
-      ) do
-    month = Date.beginning_of_month(today)
-    next = Date.shift(month, month: 1)
-    create_partition(repo, month)
-    create_partition(repo, next)
+  @spec create_monthly_partitions(module(), pos_integer(), Enumerable.t()) :: :ok
+  def create_monthly_partitions(repo, year, months \\ 1..12) do
+    Enum.each(months, &create_partition(repo, Date.new!(year, &1, 1)))
+  end
 
-    if today.day >= drop_day do
-      current = partition_name(month)
+  @doc """
+  Drops every partition of a month earlier than `date`'s month. Returns the
+  names it dropped. Meant to run on a schedule (e.g. the 14th of each month).
+  """
+  @spec drop_partitions_before(module(), Date.t()) :: [String.t()]
+  def drop_partitions_before(repo \\ Config.repo(), %Date{} = date) do
+    current = partition_name(Date.beginning_of_month(date))
 
-      for name <- partitions(repo), name < current do
-        repo.query!(~s(DROP TABLE IF EXISTS "#{name}"))
-        name
-      end
-    else
-      []
+    for name <- partitions(repo), name < current do
+      repo.query!(~s(DROP TABLE IF EXISTS "#{name}"))
+      name
     end
   end
 
@@ -218,15 +213,17 @@ defmodule PgQueue.WorkerLog do
   end
 
   @doc """
-  Creates the partitioned table and the partitions for this month and the
-  next in `repo`'s database if they are missing (idempotent).
+  Creates the partitioned table, plus every monthly partition of `years`
+  (default this year and next), in `repo`'s database (idempotent).
   """
-  @spec install(module()) :: :ok
-  def install(repo) do
+  @spec install(module(), [pos_integer()]) :: :ok
+  def install(repo, years \\ default_years()) do
     Enum.each(create_sql(), &repo.query!/1)
-    month = Date.beginning_of_month(Date.utc_today())
-    create_partition(repo, month)
-    create_partition(repo, Date.shift(month, month: 1))
-    :ok
+    Enum.each(years, &create_monthly_partitions(repo, &1))
+  end
+
+  defp default_years do
+    %Date{year: y} = Date.utc_today()
+    [y, y + 1]
   end
 end

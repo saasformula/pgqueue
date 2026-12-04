@@ -76,8 +76,18 @@ defmodule PgQueue.Migration do
 
       def up, do: PgQueue.Migration.up_worker_logs()
       def down, do: PgQueue.Migration.down_worker_logs()
+
+  The table is partitioned by month; `:years` (default this year and next)
+  says which years' monthly partitions to create.
   """
-  def up_worker_logs, do: PgQueue.WorkerLog.install(Ecto.Migration.repo())
+  def up_worker_logs(opts \\ []) do
+    repo = Ecto.Migration.repo()
+
+    case Keyword.fetch(opts, :years) do
+      {:ok, years} -> PgQueue.WorkerLog.install(repo, years)
+      :error -> PgQueue.WorkerLog.install(repo)
+    end
+  end
 
   @doc "Drops the `worker_logs` table."
   def down_worker_logs do

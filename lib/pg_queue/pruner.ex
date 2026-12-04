@@ -28,9 +28,7 @@ defmodule PgQueue.Pruner do
       queues: Keyword.get(opts, :queues, []),
       max_age: Keyword.get(opts, :max_age, Config.fetch!(:prune_max_age)),
       interval: Keyword.get(opts, :interval, Config.fetch!(:prune_interval)),
-      extensions: Keyword.get(opts, :extensions, []),
-      worker_logs_drop_day:
-        Keyword.get(opts, :worker_logs_drop_day, Config.fetch!(:worker_logs_drop_day))
+      extensions: Keyword.get(opts, :extensions, [])
     }
 
     schedule(state.interval)
@@ -49,8 +47,6 @@ defmodule PgQueue.Pruner do
           PgQueue.Extension.exports?(extension, :prune, 1),
           reduce: 0,
           do: (acc -> acc + prune_extension(extension, state.max_age))
-
-    maintain_worker_logs(state.worker_logs_drop_day)
 
     if pruned > 0 or pruned_by_extensions > 0 do
       Logger.debug(
@@ -74,16 +70,6 @@ defmodule PgQueue.Pruner do
     error ->
       Logger.warning("PgQueue.Pruner: #{inspect(extension)} prune failed: #{inspect(error)}")
       0
-  end
-
-  # Keeps `worker_logs`' monthly partitions when it is on: creates this and
-  # next month's, drops past months' from the drop day on. A missing table
-  # only logs.
-  defp maintain_worker_logs(drop_day) do
-    if PgQueue.WorkerLog.enabled?(),
-      do: PgQueue.WorkerLog.maintain(Date.utc_today(), drop_day)
-  rescue
-    error -> Logger.warning("PgQueue.Pruner: worker_logs maintenance failed: #{inspect(error)}")
   end
 
   defp schedule(interval), do: Process.send_after(self(), :prune, interval)

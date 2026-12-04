@@ -63,8 +63,7 @@ First adopter: `helpdesk`, which replaced its Oban instance with `PgQueue`.
    workloads. Any entry may also set `poll_interval`, overriding the global
    one. Other keys: `notify_throttle_ms` (default 250), `queue_scan_interval`
    (see below), `extensions` (see below), `testing` (`:inline` / `:manual`),
-   `db_worker_logs` (default `true`, see "Telemetry and worker_logs") and
-   `worker_logs_drop_day` (default 14).
+   `db_worker_logs` (default `true`, see "Telemetry and worker_logs").
 
    **Queues created at runtime.** An entry with a `:prefix` option covers
    every queue whose name starts with that string, including queues created
@@ -146,11 +145,10 @@ reason — never a message), `tenant_code` (from the args, when present) and
 `inserted_at`. Error messages and args are never stored. The row is written
 after `perform/1` returns, through the configured repo, so a transaction the
 job rolled back cannot erase it. The table is partitioned by month on
-`inserted_at` (UTC, `worker_logs_YYYY_MM`): on each tick `PgQueue.Pruner`
-creates this and next month's partitions and, from day `worker_logs_drop_day`
-(default 14) of the month on, drops every earlier month's partition, so a
-month's rows live until the 14th of the next one. `PgQueue.WorkerLog.maintain/0`
-does the same on demand.
+`inserted_at` (UTC, `worker_logs_YYYY_MM`). `up_worker_logs/1` creates this
+year's and next year's partitions (`years:` to choose);
+`PgQueue.WorkerLog.create_monthly_partitions/3` adds a year's later, and
+`PgQueue.WorkerLog.drop_partitions_before/2` drops past months.
 Turn the table off with `db_worker_logs: false`; telemetry stays on.
 
 ## Defining and enqueuing a worker
