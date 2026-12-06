@@ -36,8 +36,15 @@ defmodule PgQueue.Producer do
     }
   end
 
+  # Named after its queue in PgQueue.Registry, so PgQueue.Notifier can look it
+  # up and nudge it on a fresh insert, and its crash reports name the queue.
+  # `child_specs/0` starts the registry ahead of the producers. A queue runs
+  # one producer per instance: a second start is refused, with
+  # `{:error, {:already_started, pid}}`.
   def start_link(opts) do
-    GenServer.start_link(__MODULE__, opts)
+    queue = Keyword.fetch!(opts, :queue)
+    name = {:via, Registry, {PgQueue.Registry, {:producer, queue}}}
+    GenServer.start_link(__MODULE__, opts, name: name)
   end
 
   @doc false
@@ -53,19 +60,6 @@ defmodule PgQueue.Producer do
   @impl true
   def init(opts) do
     queue = Keyword.fetch!(opts, :queue)
-
-    # Advertise under the queue key so PgQueue.Notifier can look this producer
-    # up and nudge it on a fresh insert. `child_specs/0` starts the registry
-    # ahead of the producers, so it is always up in a running system. A queue
-    # runs one producer per instance: when another one holds the key (a queue
-    # PgQueue.Discovery started while its producer was restarting), stand down.
-    case Registry.register(PgQueue.Registry, {:producer, queue}, nil) do
-      {:ok, _owner} -> init_state(queue, opts)
-      {:error, {:already_registered, _pid}} -> :ignore
-    end
-  end
-
-  defp init_state(queue, opts) do
     fifo = Keyword.get(opts, :fifo, false)
     # A queue PgQueue.Discovery started: its owner may drop it at any time, so
     # nothing here may create it.
