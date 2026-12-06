@@ -264,11 +264,12 @@ defmodule PgQueue.RuntimeQueuesTest do
              end)
     end
 
-    # They share a supervisor: one that crashed on every read would take the
-    # others down with it.
-    test "a producer it started outlives a failing read" do
+    # A configured producer as much as one discovery started: crashing on
+    # every read would spend the host's restart budget while the database is
+    # away.
+    test "a producer outlives a failing read" do
       opts = [queue: "rtq$unreadable", concurrency: 1, poll_interval: 60_000, job_timeout: 60]
-      producer = start_supervised!({Producer, [runtime: true] ++ opts})
+      producer = start_supervised!({Producer, opts})
 
       send(producer, :notify)
       assert %{running: running} = :sys.get_state(producer)
