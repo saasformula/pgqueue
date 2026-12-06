@@ -1,9 +1,13 @@
 defmodule PgQueue.RuntimeQueues do
   @moduledoc false
 
-  # The supervision subtree for queues created at runtime, started by
-  # `PgQueue.child_specs/0` when the config has a prefix entry. It has two
-  # children, started in this order:
+  # Runs the queues an app creates and drops at runtime, which the config
+  # cannot list ahead of time: one queue per workflow, created when the
+  # workflow is deployed (`wf_3f9a2c1b`), or one per tenant or integration.
+  # A prefix entry in the config (`prefix: "wf_"`) picks which of them to run,
+  # and each runs in isolation: a queue that keeps failing stops alone.
+  #
+  # It has two children, started in this order:
   #
   #   * `PgQueue.QueueSupervisor`, a DynamicSupervisor holding one supervisor
   #     per runtime queue, which runs that queue's producer;
