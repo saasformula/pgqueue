@@ -1,31 +1,27 @@
 defmodule PgQueue.Cron.Worker do
   @moduledoc """
-  The builtin job every `PgQueue.Cron` scheduler enqueues for a due entry.
-  It runs the entry's worker — its `perform/1`, inline, in this job — once
-  per entry and minute, whatever the number of nodes that enqueued it.
+  Runs the cron jobs an earlier pgqueue enqueued, so an upgrade loses none.
+
+  `PgQueue.Cron` used to enqueue this builtin job on every node for each due
+  entry, and the job claimed the minute as it ran. The scheduler now claims
+  the minute as it enqueues, and enqueues the entry's own worker, so this
+  module only runs jobs still queued from before an upgrade, or enqueued by
+  nodes not yet upgraded during a rolling deploy. Both claim the same
+  `cron_logs` row, so each minute still runs once, whichever version takes
+  it. To be removed in a later release.
 
   Its args name the entry (`"name"`), its worker, its args and the minute
-  (`"tick"`). Before running, the job claims the minute in the `cron_logs`
-  table (one row per entry name): the claim succeeds when the row's
-  `fired_at` is behind the minute, or is that minute and was claimed by this
-  same job (`claimed_by`: queue + message id), so a retry of the winning job
-  runs again while the other nodes' copies of it return `:ok` without
-  running. The claim commits before the entry runs; the entry's result is
-  this job's result, so retries, snoozes and discards follow it.
-
-  `cron_logs` is created by `PgQueue.Migration.install_pgmq/1` (so by
-  `PgQueue.Migration.up/1` and `mix pgqueue.install` too).
+  (`"tick"`). Before running, the job claims the minute: the claim succeeds
+  when the row's `fired_at` is behind the minute, or is that minute and was
+  claimed by this same job (`claimed_by`: queue + message id), so a retry of
+  the winning job runs again while the other copies return `:ok` without
+  running. The entry's `perform/1` runs inline, and its result is this
+  job's.
   """
   use PgQueue.Worker, queue: :default
 
   alias PgQueue.Config
   alias PgQueue.Job
-
-  @table "cron_logs"
-
-  @doc "The table's name."
-  @spec table() :: String.t()
-  def table, do: @table
 
   @impl true
   def perform(%Job{args: %{"name" => name, "tick" => tick} = args} = job) do
@@ -56,13 +52,14 @@ defmodule PgQueue.Cron.Worker do
   defp claimant(%Job{queue: queue, id: id}), do: "#{queue}:#{id}"
 
   # Whether this job holds the entry's `tick`. The row lock lines up the
-  # nodes' jobs for the same minute: the first moves the row forward, the
-  # others, once it commits, find it taken by another claimant.
+  # copies for the same minute: the first moves the row forward, the others,
+  # once it commits, find it taken by another claimant — as does every copy
+  # of a minute the scheduler already claimed.
   defp claim?(repo, name, tick, claimant) do
     %{num_rows: rows} =
       repo.query!(
         """
-        INSERT INTO #{@table} AS log (name, fired_at, claimed_by) VALUES ($1, $2, $3)
+        INSERT INTO #{PgQueue.Cron.table()} AS log (name, fired_at, claimed_by) VALUES ($1, $2, $3)
         ON CONFLICT (name) DO UPDATE
           SET fired_at = excluded.fired_at, claimed_by = excluded.claimed_by
           WHERE log.fired_at < excluded.fired_at
@@ -73,13 +70,5 @@ defmodule PgQueue.Cron.Worker do
       )
 
     rows == 1
-  end
-
-  @doc false
-  # The DDL `PgQueue.Migration.install_pgmq/1` runs (idempotent).
-  @spec create_sql() :: String.t()
-  def create_sql do
-    "CREATE TABLE IF NOT EXISTS #{@table} " <>
-      "(name text PRIMARY KEY, fired_at timestamptz NOT NULL, claimed_by text NOT NULL)"
   end
 end

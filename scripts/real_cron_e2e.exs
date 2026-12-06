@@ -5,9 +5,10 @@
 # waits for the next whole minute. Checks what the sandboxed suite cannot:
 #
 #   * the scheduler's timer fires at the start of the minute
-#   * the minute is enqueued once, with the three racing in real transactions
+#   * the minute is enqueued once, as the entry's own job, with the three
+#     racing for it in real transactions
 #   * an entry not due that minute enqueues nothing
-#   * the job enqueued runs and completes
+#   * the job enqueued runs and completes, and cron_logs names its message
 #
 # Run from the repo root, against the suite's `pgqueue_test` database unless
 # DATABASE_URL names another:
@@ -71,22 +72,21 @@ next = DateTime.add(%{now | second: 0, microsecond: {0, 0}}, 60)
 IO.puts("Three schedulers started; waiting for #{next} (#{DateTime.diff(next, now)}s)")
 Process.sleep(DateTime.diff(next, now, :millisecond) + 3_000)
 
-checks = [
-  {"each of the three schedulers enqueued the builtin job for the minute",
-   fn ->
-     case PgQueue.Pgmq.list(queue) do
-       [_, _, _] = msgs ->
-         Enum.all?(msgs, &match?(%{message: %{"meta" => %{"cron_expr" => "* * * * *"}}}, &1)) ||
-           {false, msgs}
+enqueued = PgQueue.Pgmq.list(queue)
+worker = to_string(Worker)
 
-       other ->
-         {false, other}
+checks = [
+  {"one of the three schedulers enqueued the minute, as the entry's own job",
+   fn ->
+     case enqueued do
+       [%{message: %{"worker" => ^worker, "meta" => %{"cron_expr" => "* * * * *"}}}] -> true
+       other -> {false, other}
      end
    end},
-  {"the jobs run, and the entry ran once",
+  {"the job runs, and the entry ran once",
    fn ->
      PgQueue.drain_queue(queue) == %{
-       completed: 3,
+       completed: 1,
        cancelled: 0,
        discarded: 0,
        retried: 0,
@@ -94,12 +94,14 @@ checks = [
      } and
        ran_once?.()
    end},
-  {"the minute was recorded as the entry's last run",
+  {"the minute was recorded with the message enqueued for it",
    fn ->
-     case Repo.query!("SELECT fired_at FROM cron_logs WHERE name = $1", [
+     claimant = with [%{msg_id: id}] <- enqueued, do: "#{queue}:#{id}"
+
+     case Repo.query!("SELECT fired_at, claimed_by FROM cron_logs WHERE name = $1", [
             "#{inspect(Worker)} * * * * *"
           ]).rows do
-       [[fired_at]] -> DateTime.compare(fired_at, next) == :eq || {false, fired_at}
+       [[fired_at, ^claimant]] -> DateTime.compare(fired_at, next) == :eq || {false, fired_at}
        other -> {false, other}
      end
    end}

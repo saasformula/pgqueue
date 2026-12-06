@@ -18,8 +18,8 @@ defmodule PgQueue.Cron do
   expression (see `PgQueue.Cron.Expression` for the syntax) and a
   `PgQueue.Worker`. `opts` takes `:args` (a map, default `%{}`) plus the
   `new/2` options `:queue`, `:max_attempts`, `:meta` and `:ack`, which shape
-  the builtin job (see below). Each job carries `cron: true` and
-  `cron_expr: expression` in its meta.
+  its jobs. Each job carries `cron: true` and `cron_expr: expression` in its
+  meta.
 
   `timezone` (default `"Etc/UTC"`) is the zone the expressions are read in.
   Any other zone needs a time zone database (`config :elixir,
@@ -27,16 +27,22 @@ defmodule PgQueue.Cron do
 
   ## Once per minute, on any number of nodes
 
-  Every node runs the scheduler. At the start of each minute it enqueues,
-  for every entry due then, a builtin `PgQueue.Cron.Worker` job — on the
-  entry's queue, with its `max_attempts`, meta and ack — carrying the entry's
-  name, worker, args and the minute. That job claims the minute in the
-  `cron_logs` table (one row per entry name) and runs the entry's
-  `perform/1` inline only when it wins: one node's job runs it, the others'
-  return `:ok`, and nodes whose clocks differ by a few seconds still agree.
-  A minute when no node runs (a deploy, the database down) is skipped, not
-  caught up; so is a minute the scheduler wakes for over a minute late.
-  `cron_logs` is created on first use, so it needs no migration.
+  Every node runs the scheduler. At the start of each minute, for every
+  entry due then, it claims the minute in the `cron_logs` table (one row per
+  entry name) and, in the same transaction, enqueues the entry's job. The
+  first scheduler to claim a minute enqueues it; the others wait on the row
+  and, once that commits, find the minute taken and enqueue nothing. A failed
+  enqueue rolls the claim back with it, so another node can still take the
+  minute. Nodes whose clocks differ by a few seconds still agree. A minute
+  when no node runs (a deploy, the database down) is skipped, not caught up;
+  so is a minute the scheduler wakes for over a minute late. `cron_logs` is
+  created by `PgQueue.Migration.install_pgmq/1` (so by
+  `PgQueue.Migration.up/1` and `mix pgqueue.install` too).
+
+  The job is the entry's worker's own, built by its `new/2`, so it runs like
+  any other: the worker's `timeout/1`, `backoff/1` and `on_discard/2` apply,
+  and its retries and snoozes run even once later minutes are enqueued. As
+  in Oban, nothing stops the runs of two minutes from overlapping.
 
   An entry is identified by its worker, expression and args, so a changed
   schedule starts afresh, and two entries with the same three raise. The
@@ -65,6 +71,8 @@ defmodule PgQueue.Cron do
 
   # The `new/2` options an entry may set besides `:args`.
   @job_opts [:queue, :max_attempts, :meta, :ack]
+
+  @table "cron_logs"
 
   @typedoc "`{expression, worker}` or `{expression, worker, opts}`; see the moduledoc."
   @type entry :: {String.t(), module()} | {String.t(), module(), keyword()}
@@ -98,7 +106,7 @@ defmodule PgQueue.Cron do
   @doc false
   # Enqueues what is due at `tick`, a whole UTC minute, as the scheduler does
   # at the start of it, given the `start_link/1` options. Returns the jobs it
-  # enqueued. For tests.
+  # enqueued: those of the entries whose minute it claimed. For tests.
   @spec fire(DateTime.t(), keyword()) :: [Job.t()]
   def fire(tick, opts) do
     {jobs, _state} = run(new!(opts), tick)
@@ -157,21 +165,26 @@ defmodule PgQueue.Cron do
   defp local_time(tick, "Etc/UTC"), do: tick
   defp local_time(tick, timezone), do: DateTime.shift_zone!(tick, timezone)
 
-  # Enqueues the builtin job that runs the entry once for `tick`, shaped by
-  # the entry's worker and options. A failure is logged and never stops the
-  # other entries.
+  # Enqueues the entry's job for `tick` when this scheduler claims the minute.
+  # The claim and the message commit together: however many schedulers run
+  # the minute, one enqueues it, and a failed enqueue gives the minute back.
+  # A failure is logged and never stops the other entries.
   defp enqueue(entry, tick) do
-    target = entry.worker.new(entry.args, entry.opts)
+    repo = Config.repo()
+    job = entry.worker.new(entry.args, entry.opts)
 
-    args = %{
-      "name" => entry.key,
-      "worker" => inspect(entry.worker),
-      "args" => target.args,
-      "tick" => DateTime.to_iso8601(tick)
-    }
+    {:ok, enqueued} =
+      repo.transaction(fn ->
+        if claim?(repo, entry.key, tick) do
+          {:ok, job} = PgQueue.insert(job)
+          record_claimant(repo, entry.key, job)
+          [job]
+        else
+          []
+        end
+      end)
 
-    {:ok, job} = PgQueue.insert(%{target | worker: PgQueue.Cron.Worker, args: args})
-    [job]
+    enqueued
   rescue
     error ->
       Logger.error(
@@ -180,6 +193,49 @@ defmodule PgQueue.Cron do
       )
 
       []
+  end
+
+  # ── cron_logs ──
+
+  @doc """
+  The name of the table holding each entry's last minute (`fired_at`) and
+  the message enqueued for it (`claimed_by`, `queue:msg_id`).
+  """
+  @spec table() :: String.t()
+  def table, do: @table
+
+  @doc false
+  # The DDL `PgQueue.Migration.install_pgmq/1` runs (idempotent).
+  @spec create_sql() :: String.t()
+  def create_sql do
+    "CREATE TABLE IF NOT EXISTS #{@table} " <>
+      "(name text PRIMARY KEY, fired_at timestamptz NOT NULL, claimed_by text NOT NULL)"
+  end
+
+  # Whether this scheduler takes the entry's `tick`: the upsert moves the
+  # entry's row forward only from an earlier minute. Schedulers claiming the
+  # same minute line up on the row lock, and once the first commits the
+  # others find it taken. The message, which `claimed_by` names, is not sent
+  # yet, so the claim writes a placeholder that `record_claimant/3` replaces
+  # before the transaction commits.
+  defp claim?(repo, name, tick) do
+    %{num_rows: rows} =
+      repo.query!(
+        """
+        INSERT INTO #{@table} AS log (name, fired_at, claimed_by) VALUES ($1, $2, '')
+        ON CONFLICT (name) DO UPDATE
+          SET fired_at = excluded.fired_at, claimed_by = excluded.claimed_by
+          WHERE log.fired_at < excluded.fired_at
+        RETURNING 1
+        """,
+        [name, tick]
+      )
+
+    rows == 1
+  end
+
+  defp record_claimant(repo, name, %Job{queue: queue, id: id}) do
+    repo.query!("UPDATE #{@table} SET claimed_by = $2 WHERE name = $1", [name, "#{queue}:#{id}"])
   end
 
   # ── Options ──
