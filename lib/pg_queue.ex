@@ -62,8 +62,10 @@ defmodule PgQueue do
   `queue_scan_interval` (default `:timer.seconds(30)`) of its creation, or at
   once on every instance with `notify: true` when it was created through
   `PgQueue.Pgmq.create/1`. It stops the producer when the queue is dropped.
-  Whoever needs such a queue creates it; pgqueue creates no queue for a prefix
-  entry, and a queue that matches no entry is not read.
+  A queue whose producer keeps crashing stops alone, without disturbing the
+  other queues, and the next scan starts it again. Whoever needs such a queue
+  creates it; pgqueue creates no queue for a prefix entry, and a queue that
+  matches no entry is not read.
 
   Each matching queue is polled on every instance, so many idle queues are
   cheaper with `notify: true` and a long `poll_interval` on the prefix entry.
@@ -88,7 +90,6 @@ defmodule PgQueue do
 
   alias PgQueue.Config
   alias PgQueue.Cron
-  alias PgQueue.Discovery
   alias PgQueue.Initializer
   alias PgQueue.Job
   alias PgQueue.Notifier
@@ -96,6 +97,7 @@ defmodule PgQueue do
   alias PgQueue.Producer
   alias PgQueue.Pruner
   alias PgQueue.Queues
+  alias PgQueue.RuntimeQueues
   alias PgQueue.WorkerLog
 
   # Process-dictionary key for the per-process testing-mode override set by
@@ -649,9 +651,9 @@ defmodule PgQueue do
   `:inline` / `:manual` testing modes — the queue initializer, the producer
   registry, each extension's children, the archive pruner, one producer per
   configured queue, with `notify: true` the `PgQueue.Notifier`, with a
-  prefix entry `PgQueue.QueueSupervisor` and `PgQueue.Discovery` for queues
-  created at runtime, and with a `crontab` the `PgQueue.Cron` scheduler. Add
-  them to the host app's supervision tree after its repo.
+  prefix entry `PgQueue.Discovery` and the supervisor of the queues created
+  at runtime, and with a `crontab` the `PgQueue.Cron` scheduler. Add them to
+  the host app's supervision tree after its repo.
   """
   @spec child_specs() :: [Supervisor.child_spec() | {module(), keyword()}]
   def child_specs do
@@ -702,11 +704,7 @@ defmodule PgQueue do
       discovery_children =
         if discovery do
           [
-            Supervisor.child_spec(
-              {DynamicSupervisor, name: PgQueue.QueueSupervisor, strategy: :one_for_one},
-              id: PgQueue.QueueSupervisor
-            ),
-            {Discovery,
+            {RuntimeQueues,
              queues: queues,
              scan_interval: config[:queue_scan_interval],
              poll_interval: config[:poll_interval],

@@ -17,12 +17,14 @@ defmodule PgQueue.RuntimeQueuesTest do
   """
   use PgQueue.QueueCase, async: false
 
+  import ExUnit.CaptureLog
   import PgQueue.Testing, only: [with_testing_mode: 2]
 
   alias PgQueue.Discovery
   alias PgQueue.Pgmq
   alias PgQueue.Producer
   alias PgQueue.Queues
+  alias PgQueue.RuntimeQueues
   alias PgQueue.RuntimeQueuesTest.Echo
 
   @moduletag :capture_log
@@ -83,8 +85,7 @@ defmodule PgQueue.RuntimeQueuesTest do
     test "child_specs/0 starts discovery only with a prefix entry" do
       with_config([queues: [default: 10], testing: nil], fn ->
         specs = PgQueue.child_specs()
-        refute Enum.any?(specs, &match?({Discovery, _}, &1))
-        refute Enum.any?(specs, &match?(%{id: PgQueue.QueueSupervisor}, &1))
+        refute Enum.any?(specs, &match?({RuntimeQueues, _}, &1))
       end)
 
       with_config(
@@ -97,8 +98,7 @@ defmodule PgQueue.RuntimeQueuesTest do
           assert {PgQueue.Initializer, queues: [:default]} in specs
           assert [:default] == for({Producer, opts} <- specs, do: opts[:queue])
 
-          assert Enum.any?(specs, &match?(%{id: PgQueue.QueueSupervisor}, &1))
-          assert [opts] = for({Discovery, opts} <- specs, do: opts)
+          assert [opts] = for({RuntimeQueues, opts} <- specs, do: opts)
           assert opts[:scan_interval] == 30_000
         end
       )
@@ -250,13 +250,19 @@ defmodule PgQueue.RuntimeQueuesTest do
 
     test "starts its queues again as soon as the supervisor is back" do
       Enum.each(~w(rtq_one rtq_two), &Pgmq.create/1)
-      start_discovery(rtq: [prefix: "rtq_", concurrency: 1])
+
+      # The subtree child_specs/0 starts, in place of the bare supervisor the
+      # other tests use.
+      stop_supervised!(PgQueue.QueueSupervisor)
+      start_supervised!({RuntimeQueues, discovery_opts(rtq: [prefix: "rtq_", concurrency: 1])})
+      :sys.get_state(Discovery)
       old = producer("rtq_one")
 
       # Idle first: a producer killed in the middle of a read would take the
-      # sandbox connection with it.
+      # sandbox connection with it. Then down the way a crash takes it: its
+      # children shut down first.
       Enum.each(~w(rtq_one rtq_two), &producer_state/1)
-      Process.exit(Process.whereis(PgQueue.QueueSupervisor), :kill)
+      GenServer.stop(PgQueue.QueueSupervisor, :crash)
 
       # Well before the next scan, which is an hour away.
       assert eventually(fn ->
@@ -264,11 +270,12 @@ defmodule PgQueue.RuntimeQueuesTest do
              end)
     end
 
-    # They share a supervisor: one that crashed on every read would take the
-    # others down with it.
-    test "a producer it started outlives a failing read" do
+    # A configured producer as much as one discovery started: crashing on
+    # every read would spend the host's restart budget while the database is
+    # away.
+    test "a producer outlives a failing read" do
       opts = [queue: "rtq$unreadable", concurrency: 1, poll_interval: 60_000, job_timeout: 60]
-      producer = start_supervised!({Producer, [runtime: true] ++ opts})
+      producer = start_supervised!({Producer, opts})
 
       send(producer, :notify)
       assert %{running: running} = :sys.get_state(producer)
@@ -288,12 +295,34 @@ defmodule PgQueue.RuntimeQueuesTest do
       assert DynamicSupervisor.count_children(PgQueue.QueueSupervisor).active == 1
     end
 
-    test "a second producer for the same queue stands down" do
+    test "a queue that keeps crashing stops alone, and the next scan starts it again" do
+      Enum.each(~w(rtq_ok rtq_bad), &Pgmq.create/1)
+      discovery = start_discovery(rtq: [prefix: "rtq_", concurrency: 1])
+      healthy = producer("rtq_ok")
+      queue_supervisor = Process.whereis(PgQueue.QueueSupervisor)
+
+      # One crash more than the queue's own supervisor restarts in 5 seconds.
+      log = capture_log(fn -> for _crash <- 1..4, do: crash("rtq_bad") end)
+      assert log =~ ~s(GenServer {PgQueue.Registry, {:producer, "rtq_bad"}} terminating)
+
+      assert eventually(fn ->
+               running() == ["rtq_ok"] and
+                 DynamicSupervisor.count_children(queue_supervisor).active == 1
+             end)
+
+      assert producer("rtq_ok") == healthy
+      assert Process.whereis(PgQueue.QueueSupervisor) == queue_supervisor
+
+      rescan(discovery)
+      assert running() == ["rtq_bad", "rtq_ok"]
+    end
+
+    test "a second producer for the same queue is refused" do
       Pgmq.create("rtq_dup")
       opts = [queue: "rtq_dup", concurrency: 1, poll_interval: 60_000, job_timeout: 60]
-      start_supervised!({Producer, opts})
+      pid = start_supervised!({Producer, opts})
 
-      assert Producer.start_link(opts) == :ignore
+      assert Producer.start_link(opts) == {:error, {:already_started, pid}}
     end
 
     test "with notify, the notifier covers a started queue until it is dropped" do
@@ -548,19 +577,21 @@ defmodule PgQueue.RuntimeQueuesTest do
   # --- helpers ------------------------------------------------------------
 
   defp start_discovery(entries, opts \\ []) do
-    discovery =
-      start_supervised!(
-        {Discovery,
-         queues: Queues.parse!(entries),
-         scan_interval: :timer.hours(1),
-         poll_interval: 60_000,
-         job_timeout: 60,
-         notify: Keyword.get(opts, :notify, false)}
-      )
+    discovery = start_supervised!({Discovery, discovery_opts(entries, opts)})
 
     # The first scan runs in handle_continue, before this call is served.
     :sys.get_state(discovery)
     discovery
+  end
+
+  defp discovery_opts(entries, opts \\ []) do
+    [
+      queues: Queues.parse!(entries),
+      scan_interval: :timer.hours(1),
+      poll_interval: 60_000,
+      job_timeout: 60,
+      notify: Keyword.get(opts, :notify, false)
+    ]
   end
 
   defp rescan(discovery) do
@@ -584,6 +615,27 @@ defmodule PgQueue.RuntimeQueuesTest do
   end
 
   defp producer_state(queue), do: :sys.get_state(producer(queue))
+
+  # Crashes `queue`'s producer the way a bug would, once its supervisor has
+  # started it again after the last crash. It crashes between two reads: a
+  # producer killed in the middle of one would take the sandbox connection
+  # with it.
+  defp crash(queue) do
+    assert eventually(fn -> live_producer(queue) != nil end)
+    pid = live_producer(queue)
+    ref = Process.monitor(pid)
+    :sys.replace_state(pid, fn _state -> :corrupt end)
+    send(pid, :poll)
+    assert_receive {:DOWN, ^ref, :process, ^pid, _reason}
+  end
+
+  # A crashed producer's registry entry outlives it for a moment.
+  defp live_producer(queue) do
+    case Registry.lookup(PgQueue.Registry, {:producer, queue}) do
+      [{pid, _value}] -> if Process.alive?(pid), do: pid
+      [] -> nil
+    end
+  end
 
   defp with_config(overrides, fun) do
     previous = Application.get_env(:pgqueue, PgQueue, [])
