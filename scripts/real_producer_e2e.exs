@@ -22,8 +22,9 @@
 #     mix run --no-start scripts/real_producer_e2e.exs
 #     DATABASE_URL=ecto://user:pass@host/db mix run --no-start scripts/real_producer_e2e.exs
 #
-# It creates throwaway pgmq queues, runs, drops them, and exits non-zero if any
-# check fails. Takes ~15-25s (the retry case waits out a real backoff).
+# It creates throwaway pgmq queues, runs, drops them (and their rows in
+# worker_logs), and exits non-zero if any check fails. Takes ~15-25s (the
+# retry case waits out a real backoff).
 
 {:ok, _} = Application.ensure_all_started(:ecto_sql)
 
@@ -108,9 +109,12 @@ Application.put_env(:pgqueue, PgQueue, repo: Repo)
 PgQueue.Migration.install_pgmq(Repo)
 
 # Start from a clean slate in case a previous run was interrupted; the queues
-# are re-provisioned right after.
+# are re-provisioned right after. The rows the failing jobs commit to
+# worker_logs go too, since the suite reads that table whole (`query`, not
+# `query!`: a database the suite never ran on has no such table).
 cleanup = fn ->
   for q <- queues, do: Repo.query("SELECT pgmq.drop_queue($1)", [to_string(q)])
+  Repo.query("DELETE FROM worker_logs WHERE queue = ANY($1)", [Enum.map(queues, &to_string/1)])
 end
 
 cleanup.()
