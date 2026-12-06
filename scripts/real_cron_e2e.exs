@@ -14,8 +14,8 @@
 #
 #     mix run --no-start scripts/real_cron_e2e.exs
 #
-# It creates a throwaway queue, drops it (and its rows in cron_logs),
-# and exits non-zero if any check fails. Takes up to ~65s.
+# It creates a throwaway queue, drops it (and its rows in cron_logs and
+# worker_logs), and exits non-zero if any check fails. Takes up to ~65s.
 
 {:ok, _} = Application.ensure_all_started(:ecto_sql)
 Logger.configure(level: :warning)
@@ -55,6 +55,11 @@ cleanup = fn ->
   PgQueue.Pgmq.drop(queue)
 
   Repo.query!("DELETE FROM cron_logs WHERE name LIKE $1", ["#{inspect(Worker)} %"])
+
+  # Only a failed run writes worker_logs rows, which the suite reads whole.
+  # They name the builtin PgQueue.Cron.Worker, so they go by queue (`query`,
+  # not `query!`: a database the suite never ran on has no such table).
+  Repo.query("DELETE FROM worker_logs WHERE queue = $1", [to_string(queue)])
 end
 
 cleanup.()
