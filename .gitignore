@@ -1,3 +1,6 @@
 .elixir_ls
 /_build
 /deps
+
+# graphify knowledge graph (rebuilt locally with `graphify update .`)
+/graphify-out/
