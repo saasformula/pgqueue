@@ -274,13 +274,7 @@ defmodule PgQueue.RuntimeQueuesTest do
     # every read would spend the host's restart budget while the database is
     # away.
     test "a producer outlives a failing read" do
-      opts = [
-        queue: "rtq$unreadable",
-        concurrency: 1,
-        poll_interval: 60_000,
-        job_timeout_secs: 60
-      ]
-
+      opts = [queue: "rtq$unreadable", concurrency: 1, poll_interval: 60_000, job_timeout: 60]
       producer = start_supervised!({Producer, opts})
 
       send(producer, :notify)
@@ -325,7 +319,7 @@ defmodule PgQueue.RuntimeQueuesTest do
 
     test "a second producer for the same queue is refused" do
       Pgmq.create("rtq_dup")
-      opts = [queue: "rtq_dup", concurrency: 1, poll_interval: 60_000, job_timeout_secs: 60]
+      opts = [queue: "rtq_dup", concurrency: 1, poll_interval: 60_000, job_timeout: 60]
       pid = start_supervised!({Producer, opts})
 
       assert Producer.start_link(opts) == {:error, {:already_started, pid}}
@@ -595,7 +589,7 @@ defmodule PgQueue.RuntimeQueuesTest do
       queues: Queues.parse!(entries),
       scan_interval: :timer.hours(1),
       poll_interval: 60_000,
-      job_timeout_secs: 60,
+      job_timeout: 60,
       notify: Keyword.get(opts, :notify, false)
     ]
   end
