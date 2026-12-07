@@ -36,8 +36,15 @@ defmodule PgQueue.Producer do
     }
   end
 
+  # Named after its queue in PgQueue.Registry, so PgQueue.Notifier can look it
+  # up and nudge it on a fresh insert, and its crash reports name the queue.
+  # `child_specs/0` starts the registry ahead of the producers. A queue runs
+  # one producer per instance: a second start is refused, with
+  # `{:error, {:already_started, pid}}`.
   def start_link(opts) do
-    GenServer.start_link(__MODULE__, opts)
+    queue = Keyword.fetch!(opts, :queue)
+    name = {:via, Registry, {PgQueue.Registry, {:producer, queue}}}
+    GenServer.start_link(__MODULE__, opts, name: name)
   end
 
   @doc false
@@ -53,19 +60,6 @@ defmodule PgQueue.Producer do
   @impl true
   def init(opts) do
     queue = Keyword.fetch!(opts, :queue)
-
-    # Advertise under the queue key so PgQueue.Notifier can look this producer
-    # up and nudge it on a fresh insert. `child_specs/0` starts the registry
-    # ahead of the producers, so it is always up in a running system. A queue
-    # runs one producer per instance: when another one holds the key (a queue
-    # PgQueue.Discovery started while its producer was restarting), stand down.
-    case Registry.register(PgQueue.Registry, {:producer, queue}, nil) do
-      {:ok, _owner} -> init_state(queue, opts)
-      {:error, {:already_registered, _pid}} -> :ignore
-    end
-  end
-
-  defp init_state(queue, opts) do
     fifo = Keyword.get(opts, :fifo, false)
     # A queue PgQueue.Discovery started: its owner may drop it at any time, so
     # nothing here may create it.
@@ -76,7 +70,6 @@ defmodule PgQueue.Producer do
     state = %{
       queue: queue,
       fifo: fifo,
-      runtime: runtime,
       concurrency: Keyword.get(opts, :concurrency, 1),
       poll_interval: Keyword.get(opts, :poll_interval, Config.fetch!(:poll_interval)),
       job_timeout: Keyword.get(opts, :job_timeout, Config.fetch!(:job_timeout)),
@@ -171,11 +164,11 @@ defmodule PgQueue.Producer do
     end
   end
 
-  # The producers of the queues started at runtime share one supervisor and
-  # its restart budget, so one of them crashing on every read (a queue it may
-  # not read, or any of them while the database is away) would stop them all.
-  # A failed read is an empty one here: the next poll tries again.
-  defp safe_claim(%{runtime: true} = state, capacity) do
+  # A failed read (the database restarting, a failover, a queue this role may
+  # not read) is an empty one: the next poll tries again. A crash would not fix
+  # it, only spend a restart budget: for a configured queue that is the host's
+  # own supervisor's, which a database outage would use up within seconds.
+  defp safe_claim(state, capacity) do
     claim(state, capacity)
   rescue
     error ->
@@ -183,12 +176,15 @@ defmodule PgQueue.Producer do
       []
   end
 
-  defp safe_claim(state, capacity), do: claim(state, capacity)
-
   defp claim(%{fifo: true} = state, capacity),
-    do: Pgmq.read_grouped_head(state.queue, state.job_timeout, capacity)
+    do: claim_vt(state.job_timeout) |> then(&Pgmq.read_grouped_head(state.queue, &1, capacity))
 
-  defp claim(state, capacity), do: Pgmq.read(state.queue, state.job_timeout, capacity)
+  defp claim(state, capacity),
+    do: claim_vt(state.job_timeout) |> then(&Pgmq.read(state.queue, &1, capacity))
+
+  # set max timeout for 3 days
+  defp claim_vt(:infinity), do: 3 * 86_400
+  defp claim_vt(ms), do: max(1, div(ms, 1_000))
 
   # Losing this DDL race to a concurrently-booting node is harmless — the index
   # is IF NOT EXISTS — and fifo reads work (slower) without it.

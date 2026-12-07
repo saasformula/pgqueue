@@ -208,7 +208,7 @@ defmodule PgQueue.Pgmq do
   consumer) are skipped, so a later message can be processed before an earlier
   one. For strict per-group ordering use `read_grouped_head/3`.
   """
-  @spec read(queue(), number(), pos_integer()) :: [message()]
+  @spec read(queue(), non_neg_integer(), pos_integer()) :: [message()]
   def read(queue, vt_seconds, qty), do: claim("read", queue, vt_seconds, qty)
 
   @doc """
@@ -222,7 +222,7 @@ defmodule PgQueue.Pgmq do
   a later message can never overtake it. Messages sent without a `:group`
   share one default group. See https://pgmq.github.io/pgmq/latest/fifo-queues/.
   """
-  @spec read_grouped_head(queue(), number(), pos_integer()) :: [message()]
+  @spec read_grouped_head(queue(), non_neg_integer(), pos_integer()) :: [message()]
   def read_grouped_head(queue, vt_seconds, qty),
     do: claim("read_grouped_head", queue, vt_seconds, qty)
 
@@ -253,6 +253,12 @@ defmodule PgQueue.Pgmq do
   @doc """
   Deletes (acknowledges) a message without archiving it. Wraps `pgmq.delete`.
 
+  Returns whether *this* call removed the message: `false` when it was already
+  gone, or, given `:enqueued_at`, when the message with this `msg_id` is not
+  the one enqueued then. A caller that deletes the message in the transaction
+  acting on it can roll back on `false`: another execution of the message
+  already acknowledged it.
+
   ## Options
 
   `delete/3`, `archive/5`, `set_vt/4` and `snooze/4` all take:
@@ -263,11 +269,11 @@ defmodule PgQueue.Pgmq do
       its messages from 1 again, so a job still running from the old queue
       would otherwise acknowledge whichever new message has its `msg_id`.
   """
-  @spec delete(queue(), integer(), keyword()) :: :ok
+  @spec delete(queue(), integer(), keyword()) :: boolean()
   def delete(queue, msg_id, opts \\ []) do
     name = to_string(queue)
-    on_message(name, "pgmq.delete($1, $2::bigint)", [name, msg_id], opts)
-    :ok
+    result = on_message(name, "pgmq.delete($1, $2::bigint)", [name, msg_id], opts)
+    match?(%{rows: [[true]]}, result)
   end
 
   @doc """
@@ -304,7 +310,7 @@ defmodule PgQueue.Pgmq do
   Reschedules a message to become visible `vt_seconds` from now. Wraps
   `pgmq.set_vt`. Takes `:enqueued_at` (see `delete/3`).
   """
-  @spec set_vt(queue(), integer(), number(), keyword()) :: :ok
+  @spec set_vt(queue(), integer(), non_neg_integer(), keyword()) :: :ok
   def set_vt(queue, msg_id, vt_seconds, opts \\ []) do
     name = to_string(queue)
 
@@ -325,7 +331,7 @@ defmodule PgQueue.Pgmq do
   pgmq has no snooze primitive, so this is `pgmq.set_vt` plus a `read_ct`
   decrement on the queue table. Takes `:enqueued_at` (see `delete/3`).
   """
-  @spec snooze(queue(), integer(), number(), keyword()) :: :ok
+  @spec snooze(queue(), integer(), non_neg_integer(), keyword()) :: :ok
   def snooze(queue, msg_id, vt_seconds, opts \\ []) do
     :ok = set_vt(queue, msg_id, vt_seconds, opts)
     {same_message, params} = same_message(opts, [msg_id])

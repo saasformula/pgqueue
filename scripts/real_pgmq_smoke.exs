@@ -10,8 +10,8 @@
 #     mix run --no-start scripts/real_pgmq_smoke.exs
 #     DATABASE_URL=ecto://user:pass@host/db mix run --no-start scripts/real_pgmq_smoke.exs
 #
-# It creates a handful of throwaway pgmq queues, runs, drops them, and exits
-# non-zero if any check fails. Runs in ~1s.
+# It creates a handful of throwaway pgmq queues, runs, drops them (and their
+# rows in worker_logs), and exits non-zero if any check fails. Runs in ~1s.
 
 {:ok, _} = Application.ensure_all_started(:ecto_sql)
 
@@ -60,10 +60,19 @@ Application.put_env(:pgqueue, PgQueueSmoke.Repo, url: url, pool_size: 4, log: fa
 Application.put_env(:pgqueue, PgQueue, repo: Repo)
 
 PgQueue.Migration.install_pgmq(Repo)
+
+# Drops every queue, and the rows the failing jobs commit to worker_logs, since
+# the suite reads that table whole (`query`, not `query!`: a database the suite
+# never ran on has no such table).
+cleanup = fn ->
+  for q <- queues, do: Repo.query("SELECT pgmq.drop_queue($1)", [to_string(q)])
+  Repo.query("DELETE FROM worker_logs WHERE queue = ANY($1)", [Enum.map(queues, &to_string/1)])
+end
+
 # Start from a clean slate in case a previous run was interrupted, then
 # provision every queue up front, as `PgQueue.Initializer` does at boot in a
 # host app — the enqueue path does not create queues on demand.
-for q <- queues, do: Repo.query("SELECT pgmq.drop_queue($1)", [to_string(q)])
+cleanup.()
 for q <- queues, do: :ok = Pgmq.create(q)
 
 {:ok, _} = Agent.start_link(fn -> {0, 0} end, name: PgQueueSmoke.Results)
@@ -199,7 +208,7 @@ rescue
     IO.puts("  \e[31m✗ EXCEPTION:\e[0m " <> Exception.format(:error, e, __STACKTRACE__))
     Agent.update(PgQueueSmoke.Results, fn {p, f} -> {p, f + 1} end)
 after
-  for q <- queues, do: Repo.query("SELECT pgmq.drop_queue($1)", [to_string(q)])
+  cleanup.()
 end
 
 {pass, fail} = Agent.get(PgQueueSmoke.Results, & &1)

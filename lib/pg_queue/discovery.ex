@@ -1,33 +1,30 @@
 defmodule PgQueue.Discovery do
   @moduledoc """
-  Reads the queues created at runtime whose name matches a prefix entry in the
+  Runs the queues created at runtime whose name matches a prefix entry in the
   `queues:` config, such as `workflows: [prefix: "wf_", concurrency: 5]`.
 
-  `PgQueue.child_specs/0` starts it, with `PgQueue.QueueSupervisor`, only when
-  the config has a prefix entry. It lists the database's queues
-  (`PgQueue.Pgmq.list_queues/0`) at boot and every `:queue_scan_interval`
-  (30 seconds by default), and:
+  `PgQueue.child_specs/0` starts it when the config has a prefix entry. At
+  boot and every `:queue_scan_interval` (30 s by default), it lists the
+  database's queues, then:
 
-    * starts a `PgQueue.Producer` under `PgQueue.QueueSupervisor` for every
-      matching queue this instance does not run yet, with the options of the
-      longest matching prefix. A queue that has an exact entry is left to the
-      producer `child_specs/0` started for it, and a name pgqueue cannot use
-      (`PgQueue.Pgmq.valid_name?/1`) is skipped;
-    * stops the producer of a queue that is no longer listed, because it was
-      dropped.
+    * starts each matching queue not running yet: a supervisor of its own
+      under `PgQueue.QueueSupervisor`, running a `PgQueue.Producer` with the
+      options of the longest matching prefix. It skips queues that have an
+      exact entry and names `PgQueue.Pgmq.valid_name?/1` rejects;
+    * stops each queue no longer listed (dropped).
 
-  `PgQueue.Pgmq.create/1` also sends the new queue's name on
-  `PgQueue.Pgmq.queue_created_channel/0`. With `notify: true` the
-  `PgQueue.Notifier` hands it to `queue_created/1`, so a queue created on one
-  instance is read on all of them within milliseconds. The scan stays as the
-  fallback, and it finds queues created in raw SQL.
+  A queue's supervisor restarts its producer within OTP's default budget of 3
+  restarts in 5 s. Past it, that queue stops alone, unseen by the other
+  queues and the host's supervisors, until the next scan starts it again.
 
-  Which queues this process runs is read from its supervisor's children and
-  `PgQueue.Registry` on every scan rather than kept in its state, so restarting
-  it, or the supervisor, never starts a queue twice. It tells the notifier
-  (with `notify: true`) about each queue it starts or stops, so the notifier
-  LISTENs on the queue's insert channel; the `PgQueue.Pruner` trims the archive
-  of every queue that has a producer.
+  With `notify: true`, `PgQueue.Notifier` passes each queue created by
+  `PgQueue.Pgmq.create/1`, on any instance, to `queue_created/1`, so it runs
+  within milliseconds; the scan stays the fallback, and finds queues created
+  in raw SQL. Discovery also tells the notifier which queues it starts and
+  stops.
+
+  The running queues are read from the supervisor's children on every scan,
+  never kept in state, so a restart never starts a queue twice.
   """
 
   use GenServer
@@ -42,17 +39,13 @@ defmodule PgQueue.Discovery do
 
   @supervisor PgQueue.QueueSupervisor
 
-  # How long after the supervisor went down to look for it again (ms).
-  @rescan_delay 100
-
   def start_link(opts) do
     GenServer.start_link(__MODULE__, opts, name: __MODULE__)
   end
 
   @doc """
-  Starts `queue` now if it matches a prefix entry and this instance does not
-  run it yet. The notifier calls it when a queue is created; it does nothing
-  when discovery is not running.
+  Starts `queue` now if it matches a prefix entry and is not running yet.
+  Called by the notifier; does nothing when discovery is not running.
   """
   @spec queue_created(String.t()) :: :ok
   def queue_created(queue) do
@@ -70,7 +63,6 @@ defmodule PgQueue.Discovery do
       notify: Keyword.get(opts, :notify, Config.fetch!(:notify))
     }
 
-    Process.monitor(@supervisor)
     {:ok, state, {:continue, :scan}}
   end
 
@@ -88,19 +80,6 @@ defmodule PgQueue.Discovery do
     {:noreply, state}
   end
 
-  # The supervisor went down and took every producer with it. It comes back
-  # empty: scan as soon as it is up rather than at the next interval.
-  def handle_info({:DOWN, _ref, :process, {@supervisor, _node}, _reason}, state) do
-    Process.send_after(self(), :supervisor_restarted, @rescan_delay)
-    {:noreply, state}
-  end
-
-  def handle_info(:supervisor_restarted, state) do
-    Process.monitor(@supervisor)
-    if Process.whereis(@supervisor), do: scan(state)
-    {:noreply, state}
-  end
-
   def handle_info({:queue_created, queue}, state) when is_binary(queue) do
     created(state, queue)
     {:noreply, state}
@@ -113,9 +92,8 @@ defmodule PgQueue.Discovery do
       not wanted?(state, queue) ->
         :ok
 
-      # Created again under a name this instance still runs (dropped and
-      # re-created between two scans): the producer carries on, but the new
-      # table has no insert trigger yet.
+      # Dropped and created again since the last scan: the producer carries
+      # on, but the new table has no insert trigger yet.
       Map.has_key?(running(), queue) ->
         if state.notify, do: Notifier.add_queue(queue)
 
@@ -126,13 +104,12 @@ defmodule PgQueue.Discovery do
         :ok
     end
   catch
-    # The supervisor is restarting; the scan that follows finds the queue.
+    # The supervisor is restarting; the next scan finds the queue.
     :exit, _reason -> :ok
   end
 
-  # A failed scan (the database is down, say, or the supervisor restarting:
-  # a call to it exits rather than raises) changes nothing: the producers
-  # keep running and the next scan tries again.
+  # A failed scan (database down, supervisor restarting) changes nothing: the
+  # producers keep running and the next scan tries again.
   defp scan(state) do
     listed = MapSet.new(Pgmq.list_queues())
     running = running()
@@ -152,9 +129,8 @@ defmodule PgQueue.Discovery do
     :exit, reason -> Logger.warning("PgQueue.Discovery: scan failed: #{inspect(reason)}")
   end
 
-  # The notification is not proof: the queue may have been dropped since (in
-  # the same transaction, even), and starting it would only set up a queue
-  # that is gone.
+  # The notification is no proof: the queue may be gone already (dropped in
+  # the same transaction, even).
   defp exists?(queue) do
     Pgmq.exists?(queue)
   rescue
@@ -166,12 +142,12 @@ defmodule PgQueue.Discovery do
       Queues.prefix_match(state.queues, queue) != nil
   end
 
-  # The queues this process started: its supervisor's live children, named by
-  # the key each producer registered.
+  # The queues running here: the supervisor's live children, by the name each
+  # registered.
   defp running do
     for {_id, pid, _type, _modules} <- DynamicSupervisor.which_children(@supervisor),
         is_pid(pid),
-        {:producer, queue} <- Registry.keys(PgQueue.Registry, pid),
+        {:runtime_queue, queue} <- Registry.keys(PgQueue.Registry, pid),
         into: %{},
         do: {queue, pid}
   end
@@ -179,7 +155,7 @@ defmodule PgQueue.Discovery do
   defp start_queue(state, queue) do
     opts = Queues.prefix_match(state.queues, queue)
 
-    spec =
+    producer =
       {Producer,
        queue: queue,
        concurrency: opts[:concurrency],
@@ -188,19 +164,29 @@ defmodule PgQueue.Discovery do
        job_timeout: state.job_timeout,
        runtime: true}
 
-    case DynamicSupervisor.start_child(@supervisor, spec) do
+    case DynamicSupervisor.start_child(@supervisor, queue_supervisor(queue, producer)) do
       {:ok, _pid} ->
         if state.notify, do: Notifier.add_queue(queue)
         Logger.info("PgQueue.Discovery: started queue #{queue}")
 
-      # Another producer already registered the queue (one restarting while
-      # this scan ran); it keeps the queue.
-      :ignore ->
-        :ok
-
       {:error, reason} ->
         Logger.warning("PgQueue.Discovery: could not start queue #{queue}: #{inspect(reason)}")
     end
+  end
+
+  # Its own supervisor, so the producer's crashes spend only this queue's
+  # restart budget. Temporary: once that is spent it stops, neither restarted
+  # nor counted by PgQueue.QueueSupervisor, and the next scan starts it again.
+  # The name refuses a second start.
+  defp queue_supervisor(queue, producer) do
+    name = {:via, Registry, {PgQueue.Registry, {:runtime_queue, queue}}}
+
+    %{
+      id: queue,
+      start: {Supervisor, :start_link, [[producer], [strategy: :one_for_one, name: name]]},
+      type: :supervisor,
+      restart: :temporary
+    }
   end
 
   defp stop_queue(state, queue, pid) do
