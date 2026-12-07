@@ -25,7 +25,7 @@ defmodule PgQueue do
         queues: [default: 10, mailers: 5, webhooks: [concurrency: 5, fifo: true]],
         notify: true,
         poll_interval: :timer.seconds(1),
-        job_timeout: 300,
+        job_timeout_secs: :infinite,
         prune_max_age: 60 * 60 * 24 * 7,
         prune_interval: :timer.hours(1),
         crontab: [{"0 * * * *", MyApp.HourlyWorker}]
@@ -676,7 +676,7 @@ defmodule PgQueue do
            concurrency: opts[:concurrency],
            fifo: opts[:fifo],
            poll_interval: opts[:poll_interval] || config[:poll_interval],
-           job_timeout: config[:job_timeout]}
+           job_timeout_secs: config[:job_timeout_secs]}
         end
 
       pruner =
@@ -708,7 +708,7 @@ defmodule PgQueue do
              queues: queues,
              scan_interval: config[:queue_scan_interval],
              poll_interval: config[:poll_interval],
-             job_timeout: config[:job_timeout],
+             job_timeout_secs: config[:job_timeout_secs],
              notify: config[:notify]}
           ]
         else

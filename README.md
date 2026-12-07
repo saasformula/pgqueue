@@ -55,7 +55,7 @@ First adopter: `helpdesk`, which replaced its Oban instance with `PgQueue`.
      queues: [default: 10, mailers: 5, webhooks: [concurrency: 5, fifo: true]],
      notify: true,
      poll_interval: :timer.seconds(1),
-     job_timeout: 300,
+     job_timeout_secs: :infinite,
      prune_max_age: 60 * 60 * 24 * 7,
      prune_interval: :timer.hours(1)
    ```
@@ -184,7 +184,7 @@ end
   factor: 2, max: 60, jitter: false]` shapes the retry delay (or define
   `backoff/1`); `timeout: ms` (or `timeout/1`) kills an attempt that runs too
   long, failing it with `{:error, {:timeout, ms}}`. Keep timeouts below the
-  queue's `job_timeout`.
+  queue's `job_timeout_secs`.
 - **Archive or delete** — a finished job (completed, cancelled or discarded)
   is archived with its outcome by default and kept for `prune_max_age`.
   `use PgQueue.Worker, ack: :delete`, or `MyWorker.new(args, ack: :delete)`
