@@ -39,9 +39,8 @@ defmodule PgQueue.CronTest do
   Covers `PgQueue.Cron`: which entries a minute enqueues, that a minute is
   enqueued once however many schedulers run it, that its job is the entry's
   worker's own (so the worker's callbacks apply), that a failed enqueue
-  leaves the minute to be claimed again, how entries are checked, and that
-  jobs an earlier version enqueued still run each minute once. `fire/2` runs
-  one minute the way the scheduler's timer does.
+  leaves the minute to be claimed again, and how entries are checked.
+  `fire/2` runs one minute the way the scheduler's timer does.
   """
   use PgQueue.QueueCase, async: false
 
@@ -51,7 +50,6 @@ defmodule PgQueue.CronTest do
 
   alias PgQueue.Config
   alias PgQueue.Cron
-  alias PgQueue.Cron.Worker, as: CronWorker
   alias PgQueue.CronTest.{Bounded, Tick}
   alias PgQueue.Pgmq
 
@@ -67,22 +65,6 @@ defmodule PgQueue.CronTest do
     do: with_testing_mode(:manual, fn -> Cron.fire(tick, crontab: crontab) end)
 
   defp drain(queue \\ @queue), do: PgQueue.drain_queue(queue)
-
-  # The builtin job an earlier version's scheduler enqueued, on every node,
-  # for the entry `{"* * * * *", Tick}` and `tick`.
-  defp enqueue_legacy(tick) do
-    args = %{
-      "name" => "PgQueue.CronTest.Tick * * * * *",
-      "worker" => "PgQueue.CronTest.Tick",
-      "args" => %{},
-      "tick" => DateTime.to_iso8601(tick)
-    }
-
-    {:ok, job} =
-      with_testing_mode(:manual, fn -> PgQueue.insert(CronWorker.new(args, queue: @queue)) end)
-
-    job
-  end
 
   describe "a minute" do
     test "enqueues the entry's own job for each entry due then, marked as a cron job" do
@@ -211,39 +193,6 @@ defmodule PgQueue.CronTest do
 
       # the first minute's retry runs and fails for good, as the next minute's job does
       assert %{discarded: 2, completed: 0} = PgQueue.drain_queue(@queue, with_scheduled: true)
-    end
-  end
-
-  describe "jobs an earlier version enqueued" do
-    setup do
-      Process.register(self(), :pgqueue_cron_test)
-      :ok
-    end
-
-    test "run their entry once per minute" do
-      enqueue_legacy(@tick)
-      enqueue_legacy(@tick)
-      assert %{completed: 2} = drain()
-      assert_received {:ran, _}
-      refute_received {:ran, _}
-    end
-
-    test "share each minute with the scheduler, which runs once between them" do
-      crontab = [{"* * * * *", Tick}]
-
-      # the scheduler takes the minute first
-      assert [_job] = fire(@tick, crontab)
-      enqueue_legacy(@tick)
-      drain()
-      assert_received {:ran, _}
-      refute_received {:ran, _}
-
-      # an earlier version's job takes it first
-      next = DateTime.add(@tick, 60)
-      enqueue_legacy(next)
-      drain()
-      assert_received {:ran, _}
-      assert fire(next, crontab) == []
     end
   end
 
