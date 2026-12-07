@@ -70,7 +70,7 @@ defmodule PgQueue.TaskSideAckTest do
 
       producer =
         start_supervised!(
-          {Producer, queue: @queue, concurrency: 1, poll_interval: 60_000, job_timeout: 60}
+          {Producer, queue: @queue, concurrency: 1, poll_interval: 60_000, job_timeout_secs: 60}
         )
 
       assert_receive {:running, task_pid}, 5_000
@@ -103,7 +103,7 @@ defmodule PgQueue.TaskSideAckTest do
 
       producer =
         start_supervised!(
-          {Producer, queue: @queue, concurrency: 1, poll_interval: 60_000, job_timeout: 60}
+          {Producer, queue: @queue, concurrency: 1, poll_interval: 60_000, job_timeout_secs: 60}
         )
 
       assert_receive {:running, task_pid}, 5_000

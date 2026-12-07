@@ -95,7 +95,7 @@ defmodule PgQueue.PoisonMessageTest do
       # re-claim and the completion top-up), which is exactly the behavior
       # under test.
       start_supervised!(
-        {Producer, queue: @queue, concurrency: 1, poll_interval: 60_000, job_timeout: 60}
+        {Producer, queue: @queue, concurrency: 1, poll_interval: 60_000, job_timeout_secs: 60}
       )
 
       assert_receive {:ran, "good"}, 5_000

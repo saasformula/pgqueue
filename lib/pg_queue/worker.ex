@@ -34,7 +34,7 @@ defmodule PgQueue.Worker do
 
   `timeout: ms` (or a `timeout/1` definition) bounds each attempt: past it the
   run is killed and fails with `{:error, {:timeout, ms}}`, retried or discarded
-  like any failure. Keep it below the queue's `job_timeout` (the visibility
+  like any failure. Keep it below the queue's `job_timeout_secs` (the visibility
   timeout), or the message is claimed again while the first run still goes.
   Default `:infinity`.
 

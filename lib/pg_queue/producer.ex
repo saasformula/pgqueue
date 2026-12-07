@@ -72,7 +72,7 @@ defmodule PgQueue.Producer do
       fifo: fifo,
       concurrency: Keyword.get(opts, :concurrency, 1),
       poll_interval: Keyword.get(opts, :poll_interval, Config.fetch!(:poll_interval)),
-      job_timeout: Keyword.get(opts, :job_timeout, Config.fetch!(:job_timeout)),
+      job_timeout_secs: Keyword.get(opts, :job_timeout_secs, Config.fetch!(:job_timeout_secs)),
       # task ref => the Job it is running
       running: %{}
     }
@@ -177,9 +177,9 @@ defmodule PgQueue.Producer do
   end
 
   defp claim(%{fifo: true} = state, capacity),
-    do: Pgmq.read_grouped_head(state.queue, state.job_timeout, capacity)
+    do: Pgmq.read_grouped_head(state.queue, state.job_timeout_secs, capacity)
 
-  defp claim(state, capacity), do: Pgmq.read(state.queue, state.job_timeout, capacity)
+  defp claim(state, capacity), do: Pgmq.read(state.queue, state.job_timeout_secs, capacity)
 
   # Losing this DDL race to a concurrently-booting node is harmless — the index
   # is IF NOT EXISTS — and fifo reads work (slower) without it.
