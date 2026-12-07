@@ -208,7 +208,7 @@ defmodule PgQueue.Pgmq do
   consumer) are skipped, so a later message can be processed before an earlier
   one. For strict per-group ordering use `read_grouped_head/3`.
   """
-  @spec read(queue(), number(), pos_integer()) :: [message()]
+  @spec read(queue(), non_neg_integer(), pos_integer()) :: [message()]
   def read(queue, vt_seconds, qty), do: claim("read", queue, vt_seconds, qty)
 
   @doc """
@@ -222,7 +222,7 @@ defmodule PgQueue.Pgmq do
   a later message can never overtake it. Messages sent without a `:group`
   share one default group. See https://pgmq.github.io/pgmq/latest/fifo-queues/.
   """
-  @spec read_grouped_head(queue(), number(), pos_integer()) :: [message()]
+  @spec read_grouped_head(queue(), non_neg_integer(), pos_integer()) :: [message()]
   def read_grouped_head(queue, vt_seconds, qty),
     do: claim("read_grouped_head", queue, vt_seconds, qty)
 
@@ -310,7 +310,7 @@ defmodule PgQueue.Pgmq do
   Reschedules a message to become visible `vt_seconds` from now. Wraps
   `pgmq.set_vt`. Takes `:enqueued_at` (see `delete/3`).
   """
-  @spec set_vt(queue(), integer(), number(), keyword()) :: :ok
+  @spec set_vt(queue(), integer(), non_neg_integer(), keyword()) :: :ok
   def set_vt(queue, msg_id, vt_seconds, opts \\ []) do
     name = to_string(queue)
 
@@ -331,7 +331,7 @@ defmodule PgQueue.Pgmq do
   pgmq has no snooze primitive, so this is `pgmq.set_vt` plus a `read_ct`
   decrement on the queue table. Takes `:enqueued_at` (see `delete/3`).
   """
-  @spec snooze(queue(), integer(), number(), keyword()) :: :ok
+  @spec snooze(queue(), integer(), non_neg_integer(), keyword()) :: :ok
   def snooze(queue, msg_id, vt_seconds, opts \\ []) do
     :ok = set_vt(queue, msg_id, vt_seconds, opts)
     {same_message, params} = same_message(opts, [msg_id])
