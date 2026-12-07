@@ -164,7 +164,7 @@ end
 count = fn queue, status -> Enum.count(Pgmq.archived(queue), &(&1.status == status)) end
 
 with_producer = fn queue, opts, fun ->
-  spec = Keyword.merge([queue: queue, concurrency: 1, poll_interval: 200, job_timeout_secs: 30], opts)
+  spec = Keyword.merge([queue: queue, concurrency: 1, poll_interval: 200, job_timeout: 30], opts)
   {:ok, pid} = PgQueue.Producer.start_link(spec)
 
   try do
@@ -238,7 +238,7 @@ try do
   [_claimed] = Pgmq.read(q, 2, 1)
   check.("claimed job is immediately invisible to another reader", Pgmq.read(q, 2, 1) == [])
 
-  with_producer.(q, [concurrency: 1, poll_interval: 200, job_timeout_secs: 30], fn ->
+  with_producer.(q, [concurrency: 1, poll_interval: 200, job_timeout: 30], fn ->
     wait_until.(fn -> count.(q, "completed") == 1 end, 15_000)
   end)
 

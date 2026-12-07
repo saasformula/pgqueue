@@ -199,24 +199,22 @@ defmodule PgQueue.Pgmq do
   # ── Claiming / acking ──
 
   @doc """
-  Claims up to `qty` visible messages on `queue`, hiding each for `vt_seconds`
-  (or `:infinite`, passed as `86_400` seconds / one day) and incrementing its
-  `read_ct`. Returns the claimed messages, oldest first by `msg_id`. Wraps
-  `pgmq.read`.
+  Claims up to `qty` visible messages on `queue`, hiding each for `vt_seconds` and
+  incrementing its `read_ct`. Returns the claimed messages, oldest first by
+  `msg_id`. Wraps `pgmq.read`.
 
   Per pgmq's docs this ordering is **best-effort FIFO only**: invisible
   messages (delayed, snoozed, in a retry backoff, or claimed by another
   consumer) are skipped, so a later message can be processed before an earlier
   one. For strict per-group ordering use `read_grouped_head/3`.
   """
-  @spec read(queue(), number() | :infinite, pos_integer()) :: [message()]
+  @spec read(queue(), non_neg_integer(), pos_integer()) :: [message()]
   def read(queue, vt_seconds, qty), do: claim("read", queue, vt_seconds, qty)
 
   @doc """
   Claims at most **one message per FIFO group** — each group's head (lowest
   `msg_id`), and only when that head is visible — hiding claimed messages for
-  `vt_seconds` (or `:infinite`, passed as `86_400` seconds / one day). Wraps
-  `pgmq.read_grouped_head`.
+  `vt_seconds`. Wraps `pgmq.read_grouped_head`.
 
   This is pgmq's strict-FIFO primitive: the head is computed over *all* of a
   group's messages regardless of visibility, so while a group's head is
@@ -224,7 +222,7 @@ defmodule PgQueue.Pgmq do
   a later message can never overtake it. Messages sent without a `:group`
   share one default group. See https://pgmq.github.io/pgmq/latest/fifo-queues/.
   """
-  @spec read_grouped_head(queue(), number() | :infinite, pos_integer()) :: [message()]
+  @spec read_grouped_head(queue(), non_neg_integer(), pos_integer()) :: [message()]
   def read_grouped_head(queue, vt_seconds, qty),
     do: claim("read_grouped_head", queue, vt_seconds, qty)
 
@@ -232,12 +230,9 @@ defmodule PgQueue.Pgmq do
   defp claim(function, queue, vt_seconds, qty) do
     messages(
       "SELECT #{@message_columns} FROM pgmq.#{function}($1, $2::integer, $3::integer)",
-      [to_string(queue), claim_vt(vt_seconds), qty]
+      [to_string(queue), to_int(vt_seconds), qty]
     )
   end
-
-  defp claim_vt(:infinite), do: 86_400
-  defp claim_vt(seconds), do: to_int(seconds)
 
   @doc """
   Creates pgmq's GIN index on the queue's `headers` column (idempotent),
@@ -315,7 +310,7 @@ defmodule PgQueue.Pgmq do
   Reschedules a message to become visible `vt_seconds` from now. Wraps
   `pgmq.set_vt`. Takes `:enqueued_at` (see `delete/3`).
   """
-  @spec set_vt(queue(), integer(), number(), keyword()) :: :ok
+  @spec set_vt(queue(), integer(), non_neg_integer(), keyword()) :: :ok
   def set_vt(queue, msg_id, vt_seconds, opts \\ []) do
     name = to_string(queue)
 
@@ -336,7 +331,7 @@ defmodule PgQueue.Pgmq do
   pgmq has no snooze primitive, so this is `pgmq.set_vt` plus a `read_ct`
   decrement on the queue table. Takes `:enqueued_at` (see `delete/3`).
   """
-  @spec snooze(queue(), integer(), number(), keyword()) :: :ok
+  @spec snooze(queue(), integer(), non_neg_integer(), keyword()) :: :ok
   def snooze(queue, msg_id, vt_seconds, opts \\ []) do
     :ok = set_vt(queue, msg_id, vt_seconds, opts)
     {same_message, params} = same_message(opts, [msg_id])
