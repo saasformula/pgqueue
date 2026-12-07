@@ -253,6 +253,12 @@ defmodule PgQueue.Pgmq do
   @doc """
   Deletes (acknowledges) a message without archiving it. Wraps `pgmq.delete`.
 
+  Returns whether *this* call removed the message: `false` when it was already
+  gone, or, given `:enqueued_at`, when the message with this `msg_id` is not
+  the one enqueued then. A caller that deletes the message in the transaction
+  acting on it can roll back on `false`: another execution of the message
+  already acknowledged it.
+
   ## Options
 
   `delete/3`, `archive/5`, `set_vt/4` and `snooze/4` all take:
@@ -263,11 +269,11 @@ defmodule PgQueue.Pgmq do
       its messages from 1 again, so a job still running from the old queue
       would otherwise acknowledge whichever new message has its `msg_id`.
   """
-  @spec delete(queue(), integer(), keyword()) :: :ok
+  @spec delete(queue(), integer(), keyword()) :: boolean()
   def delete(queue, msg_id, opts \\ []) do
     name = to_string(queue)
-    on_message(name, "pgmq.delete($1, $2::bigint)", [name, msg_id], opts)
-    :ok
+    result = on_message(name, "pgmq.delete($1, $2::bigint)", [name, msg_id], opts)
+    match?(%{rows: [[true]]}, result)
   end
 
   @doc """

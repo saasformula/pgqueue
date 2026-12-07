@@ -146,6 +146,31 @@ defmodule PgQueue.AckTest do
     end
   end
 
+  describe "Pgmq.delete/3" do
+    test "says whether it removed the message" do
+      {:ok, [first, second]} = Pgmq.send_batch(@queue, [%{"n" => 1}, %{"n" => 2}])
+
+      assert Pgmq.delete(@queue, first) == true
+      # Already gone: another execution acknowledged it first.
+      assert Pgmq.delete(@queue, first) == false
+      assert Enum.map(Pgmq.list(@queue), & &1.msg_id) == [second]
+    end
+
+    test "given :enqueued_at, removes only the message enqueued then" do
+      {:ok, msg_id} = Pgmq.send(@queue, %{"n" => 1})
+      [%{enqueued_at: enqueued_at}] = Pgmq.list(@queue)
+
+      # The same msg_id, as a queue created again numbers it, enqueued at
+      # another time: nothing is removed.
+      assert Pgmq.delete(@queue, msg_id, enqueued_at: DateTime.add(enqueued_at, -1)) == false
+      assert [%{msg_id: ^msg_id}] = Pgmq.list(@queue)
+
+      assert Pgmq.delete(@queue, msg_id, enqueued_at: enqueued_at) == true
+      assert Pgmq.delete(@queue, msg_id, enqueued_at: enqueued_at) == false
+      assert Pgmq.list(@queue) == []
+    end
+  end
+
   describe "the per-job :ack option" do
     test "makes a job on an archiving worker delete" do
       {:ok, _job} = enqueue(ArchiveWorker.new(%{outcome: "ok"}, ack: :delete))
