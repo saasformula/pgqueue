@@ -1,0 +1,11 @@
+# Gitignored files Claude Code copies from the main checkout into each new
+# worktree (gitignore syntax; only files git ignores are copied).
+
+# The knowledge graph, so `graphify query` works in a new worktree before its
+# first `graphify update .`. It leaves out graph.html and cache/, which
+# queries don't read.
+graphify-out/graph.json
+graphify-out/GRAPH_REPORT.md
+graphify-out/manifest.json
+graphify-out/.graphify_labels.json
+graphify-out/.graphify_labels.json.sig
