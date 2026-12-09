@@ -2,18 +2,22 @@ defmodule PgQueue.Queues do
   @moduledoc false
 
   # The `queues:` config, parsed. An entry is `name: concurrency` or
-  # `name: [concurrency: n, fifo: bool, poll_interval: ms]`. An entry whose
-  # options carry `prefix:` is a prefix entry: its key is just a name for the
-  # group, and it covers every queue whose name starts with the prefix
-  # (`workflows: [prefix: "wf_", concurrency: 5]`). Exact entries are started
-  # at boot by `PgQueue.child_specs/0`; prefix entries by `PgQueue.Discovery`,
-  # which asks `prefix_match/2` for a queue's options. An exact entry wins over
-  # any prefix entry, and the longest prefix wins between prefix entries.
+  # `name: [concurrency: n, fifo: bool, poll_interval: ms, job_timeout: ms]`
+  # (`job_timeout` may also be `:infinity`). An entry's `poll_interval` and
+  # `job_timeout` override the global ones, and are `nil` when it leaves them
+  # out. An entry whose options carry `prefix:` is a prefix entry: its key is
+  # just a name for the group, and it covers every queue whose name starts
+  # with the prefix (`workflows: [prefix: "wf_", concurrency: 5]`). Exact
+  # entries are started at boot by `PgQueue.child_specs/0`; prefix entries by
+  # `PgQueue.Discovery`, which asks `prefix_match/2` for a queue's options. An
+  # exact entry wins over any prefix entry, and the longest prefix wins
+  # between prefix entries.
 
   @type opts :: [
           concurrency: non_neg_integer(),
           fifo: boolean(),
-          poll_interval: pos_integer() | nil
+          poll_interval: pos_integer() | nil,
+          job_timeout: pos_integer() | :infinity | nil
         ]
   @type t :: %{exact: [{atom() | String.t(), opts()}], prefixes: [{String.t(), opts()}]}
 
@@ -77,18 +81,30 @@ defmodule PgQueue.Queues do
   # A concurrency of 0 is a queue this instance provisions, notifies and
   # prunes but never claims from (an enqueue-only node).
   defp normalize!(_key, concurrency) when is_integer(concurrency) and concurrency >= 0,
-    do: [concurrency: concurrency, fifo: false, poll_interval: nil]
+    do: [concurrency: concurrency, fifo: false, poll_interval: nil, job_timeout: nil]
 
-  defp normalize!(_key, opts) when is_list(opts) do
+  defp normalize!(key, opts) when is_list(opts) do
     [
       concurrency: Keyword.get(opts, :concurrency, 1),
       fifo: Keyword.get(opts, :fifo, false),
-      poll_interval: Keyword.get(opts, :poll_interval)
+      poll_interval: Keyword.get(opts, :poll_interval),
+      job_timeout: job_timeout!(key, Keyword.get(opts, :job_timeout))
     ]
   end
 
   defp normalize!(key, value) do
     raise ArgumentError,
           "invalid queue entry #{inspect(key)}: expected a concurrency (0 or more) or a keyword list, got: #{inspect(value)}"
+  end
+
+  # How long a job the queue claims stays hidden from other claimers (see
+  # `PgQueue.Producer`); `nil` leaves the global `job_timeout` in force.
+  defp job_timeout!(_key, nil), do: nil
+  defp job_timeout!(_key, :infinity), do: :infinity
+  defp job_timeout!(_key, ms) when is_integer(ms) and ms > 0, do: ms
+
+  defp job_timeout!(key, timeout) do
+    raise ArgumentError,
+          "invalid queue entry #{inspect(key)}: :job_timeout must be a positive integer (ms) or :infinity, got: #{inspect(timeout)}"
   end
 end
