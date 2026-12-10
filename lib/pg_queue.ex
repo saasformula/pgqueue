@@ -135,10 +135,11 @@ defmodule PgQueue do
   each with its `id` — like `Oban.insert_all/2`, which also returns the list
   rather than `{:ok, list}`.
 
-  Jobs may mix workers, queues and delays. Each run of consecutive jobs that
-  share a queue and a delay is one `pgmq.send_batch` statement (pgmq takes one
-  delay per batch); with more than one run they are sent in one transaction,
-  so either every job is enqueued or none is. The jobs of a queue get
+  Jobs may mix workers, queues and delays. Consecutive jobs that share a
+  queue and a delay go out together as one `pgmq.send_batch` statement (pgmq
+  takes one delay per batch); when the jobs need more than one batch, every
+  batch is sent in one transaction, so either every job is enqueued or none
+  is. The jobs of a queue get
   `msg_id`s in the order given, so a `PgQueue.Chain` partition runs them in
   that order, exactly as if each had been inserted with `insert/2`.
 
@@ -184,25 +185,25 @@ defmodule PgQueue do
       [] ->
         []
 
-      [run] ->
-        send_run(run, opts)
+      [_one_batch] ->
+        send_batch(jobs, opts)
 
-      runs ->
+      batches ->
         {:ok, jobs} =
-          Config.repo().transaction(fn -> Enum.flat_map(runs, &send_run(&1, opts)) end)
+          Config.repo().transaction(fn -> Enum.flat_map(batches, &send_batch(&1, opts)) end)
 
         jobs
     end
   end
 
-  defp send_run([first | _] = run, opts) do
+  defp send_batch([first | _] = jobs, opts) do
     {:ok, msg_ids} =
-      Pgmq.send_batch(first.queue, Enum.map(run, &encode/1),
+      Pgmq.send_batch(first.queue, Enum.map(jobs, &encode/1),
         delay: delay(first, opts),
-        groups: Enum.map(run, &chain_group/1)
+        groups: Enum.map(jobs, &chain_group/1)
       )
 
-    Enum.zip_with(run, msg_ids, fn job, msg_id -> %{job | id: msg_id} end)
+    Enum.zip_with(jobs, msg_ids, fn job, msg_id -> %{job | id: msg_id} end)
   end
 
   # A chained worker's jobs carry their partition as the pgmq FIFO group, so a

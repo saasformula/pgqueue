@@ -24,10 +24,10 @@ end
 
 defmodule PgQueue.InsertAllTest do
   @moduledoc """
-  Covers `PgQueue.insert_all/2`: one `pgmq.send_batch` per run of jobs that
-  share a queue and a delay, all of them in one transaction, `msg_id`s in the
-  order given, chain partitions stamped per message, and the inline testing
-  mode running each job in turn.
+  Covers `PgQueue.insert_all/2`: consecutive jobs that share a queue and a
+  delay go out as one `pgmq.send_batch`, every batch in one transaction,
+  `msg_id`s in the order given, chain partitions stamped per message, and the
+  inline testing mode running each job in turn.
   """
   use PgQueue.QueueCase, async: false
 

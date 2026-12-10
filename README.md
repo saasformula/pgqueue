@@ -180,8 +180,8 @@ users |> Enum.map(&MyApp.WelcomeEmail.new(%{user_id: &1.id})) |> PgQueue.insert_
 ```
 
 `insert/1` and `insert_all/1` honor the configured test mode (inline / manual /
-real enqueue). `insert_all/2` sends each run of consecutive jobs that share a
-queue and a delay as one `pgmq.send_batch`, all in one transaction, and numbers
+real enqueue). `insert_all/2` sends consecutive jobs that share a queue and a
+delay as one `pgmq.send_batch`, every batch in one transaction, and numbers
 each queue's jobs in the order given (so a chain partition runs them in that
 order).
 
