@@ -2,8 +2,8 @@
 # Ecto SQL sandbox cannot stage, since there every process shares one
 # transaction:
 #
-#   * many inserts of one key at once: exactly one is enqueued, and the rest
-#     name it;
+#   * many inserts of one key at once, alone or inside `insert_all/2`
+#     calls: exactly one is enqueued, and the rest name it;
 #   * an insert that waits on another's uncommitted one names it once that
 #     commits (the insert's own snapshot predates it);
 #   * an insert that waits on the acknowledgement of the job holding its key:
@@ -180,6 +180,37 @@ try do
         Enum.map(Pgmq.list(:unique_e2e), & &1.msg_id) == winner_ids
     )
   end
+
+  IO.puts("\n-- insert_all/2 calls racing for one key --")
+
+  reset.()
+
+  tasks =
+    for n <- 1..6 do
+      Task.async(fn ->
+        receive do
+          :go ->
+            PgQueue.Testing.with_testing_mode(:manual, fn ->
+              PgQueue.insert_all([
+                IncompleteWorker.new(%{"plain" => n}, unique: false),
+                SuccessfulWorker.new(%{"account" => 1}),
+                IncompleteWorker.new(%{"plain" => n}, unique: false)
+              ])
+            end)
+        end
+      end)
+    end
+
+  Enum.each(tasks, &send(&1.pid, :go))
+  uniques = Enum.map(tasks, &Enum.at(Task.await(&1, 15_000), 1))
+  {winners, losers} = Enum.split_with(uniques, &(not &1.conflict?))
+  winner_ids = Enum.map(winners, & &1.id)
+
+  check.(
+    "six insert_all/2 calls: one enqueues the unique job, the rest name it, all plain jobs go in",
+    match?([_], winner_ids) and Enum.all?(losers, &(&1.id in winner_ids)) and
+      length(Pgmq.list(:unique_e2e)) == 1 + 6 * 2
+  )
 
   IO.puts("\n-- an insert waiting on an uncommitted one --")
 

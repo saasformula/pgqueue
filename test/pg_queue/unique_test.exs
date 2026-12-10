@@ -479,6 +479,60 @@ defmodule PgQueue.UniqueTest do
     end
   end
 
+  describe "insert_all/2 of unique jobs" do
+    defp enqueue_all(jobs), do: with_testing_mode(:manual, fn -> PgQueue.insert_all(jobs) end)
+
+    test "checks each one, in order, between the batches of the others" do
+      assert [
+               %Job{id: plain, conflict?: false},
+               %Job{id: first, conflict?: false},
+               %Job{id: first, conflict?: true},
+               %Job{id: other_plain, conflict?: false},
+               %Job{id: second, conflict?: false}
+             ] =
+               enqueue_all([
+                 PlainWorker.new(%{n: 1}),
+                 IncompleteWorker.new(%{n: 1}),
+                 IncompleteWorker.new(%{n: 1}),
+                 PlainWorker.new(%{n: 1}),
+                 IncompleteWorker.new(%{n: 2})
+               ])
+
+      # Each queue's jobs are numbered in the order given, the duplicate left out.
+      assert queued_ids() == [plain, first, other_plain, second]
+
+      assert [nil, %{"x-pgqueue-unique" => _}, nil, %{"x-pgqueue-unique" => _}] =
+               Enum.map(Pgmq.list(@queue), & &1.headers)
+    end
+
+    test "names a job enqueued before the call, or finished within its period" do
+      {:ok, %{id: completed}} = enqueue(SuccessfulWorker.new(%{n: 2}))
+      assert %{completed: 1} = PgQueue.drain_queue(@queue)
+      {:ok, %{id: queued}} = enqueue(IncompleteWorker.new(%{n: 1}))
+
+      assert [
+               %Job{id: ^queued, conflict?: true},
+               %Job{conflict?: false},
+               %Job{id: ^completed, conflict?: true}
+             ] =
+               enqueue_all([
+                 IncompleteWorker.new(%{n: 1}),
+                 PlainWorker.new(%{n: 3}),
+                 SuccessfulWorker.new(%{n: 2})
+               ])
+    end
+
+    test "rolls every batch back when a job is refused" do
+      refused = %{SuccessfulWorker.new(%{n: 2}) | ack: :delete}
+
+      assert_raise ArgumentError, ~r/need ack: :archive/, fn ->
+        enqueue_all([PlainWorker.new(%{n: 1}), IncompleteWorker.new(%{n: 1}), refused])
+      end
+
+      assert Pgmq.list(@queue) == []
+    end
+  end
+
   describe "the queue's indexes" do
     test "create/1 adds them to a queue that lacks them, once" do
       TestRepo.query!("SELECT pgmq.create('uniques_bare')")

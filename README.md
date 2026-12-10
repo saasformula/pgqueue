@@ -187,7 +187,7 @@ users |> Enum.map(&MyApp.WelcomeEmail.new(%{user_id: &1.id})) |> PgQueue.insert_
 real enqueue). `insert_all/2` sends consecutive jobs that share a queue and a
 delay as one `pgmq.send_batch`, every batch in one transaction, and numbers
 each queue's jobs in the order given (so a chain partition runs them in that
-order).
+order). A unique job goes alone through the unique insert (see "Unique jobs").
 
 ## Retries, timeouts, acknowledgement and chains
 
@@ -220,7 +220,8 @@ MyApp.SyncJob.new(%{account_id: 42}, unique: [keys: [:account_id], period: 300])
 ```
 
 `PgQueue.insert/2` then returns `{:ok, job}` with `conflict?: true` and the
-`id` of the job holding the key. The options are Oban's: `fields` (`:worker`,
+`id` of the job holding the key, and `PgQueue.insert_all/2` checks each unique
+job the same way, one at a time between the batches of the others. The options are Oban's: `fields` (`:worker`,
 `:args`, `:meta`), `keys`, `period` (seconds, `{n, :hour}` or `:infinity`),
 `states` (`:incomplete`, `:successful` — the default — or `:all`) and
 `timestamp: :inserted_at`. Two things differ:

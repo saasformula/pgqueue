@@ -155,6 +155,11 @@ defmodule PgQueue do
   `msg_id`s in the order given, so a `PgQueue.Chain` partition runs them in
   that order, exactly as if each had been inserted with `insert/2`.
 
+  A unique job (see `PgQueue.Unique`) is a batch of its own: it goes through
+  the same insert as with `insert/2`, so when its key is held — by a job
+  enqueued before, or by an earlier job in the same list — it comes back
+  with `conflict?: true` and the holder's `id`, and is not enqueued.
+
   Honors the current testing mode like `insert/2`: under `:inline` each job
   runs now, in order, and the first failure raises.
 
@@ -206,7 +211,7 @@ defmodule PgQueue do
   # given: grouping a job with a later one of the same queue and delay would
   # number it ahead of a job in between that has another delay.
   defp insert_all_enqueue(jobs, opts) do
-    case Enum.chunk_by(jobs, &{to_string(&1.queue), delay(&1, opts)}) do
+    case Enum.chunk_by(jobs, &batch_key(&1, opts)) do
       [] ->
         []
 
@@ -219,6 +224,18 @@ defmodule PgQueue do
 
         jobs
     end
+  end
+
+  # A unique job's key is shared by no other job, so it is a batch of its own.
+  defp batch_key(%Job{unique: unique} = job, opts) when unique in [nil, false],
+    do: {to_string(job.queue), delay(job, opts)}
+
+  defp batch_key(%Job{}, _opts), do: make_ref()
+
+  # A unique job goes through the unique insert, as with insert/2.
+  defp send_batch([%Job{unique: unique} = job], opts) when unique not in [nil, false] do
+    {:ok, job} = insert_enqueue(job, opts)
+    [job]
   end
 
   defp send_batch([first | _] = jobs, opts) do

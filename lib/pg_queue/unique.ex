@@ -33,6 +33,10 @@ defmodule PgQueue.Unique do
   `unique: true` is all the defaults with `period: :infinity`. A worker's
   options are checked as it compiles, a job's own as `new/2` builds it.
 
+  `PgQueue.insert_all/2` checks each unique job the same way, one at a time
+  between the batches of the other jobs: one whose key is held, by an
+  earlier job in the same list too, comes back with `conflict?: true`.
+
   ## What counts
 
     * A job still on the queue — waiting, scheduled, running, in a retry's
