@@ -39,6 +39,16 @@ defmodule PgQueue do
   partition). Bare `PgQueue.Worker` jobs on a fifo queue share pgmq's default
   group and so serialize — dedicate fifo queues to chained workloads.
 
+  Any entry may also set `poll_interval` and `job_timeout`, which override the
+  global ones for that queue's producers. `job_timeout` is how long a claimed
+  job stays hidden from other claimers: milliseconds (pgmq counts whole
+  seconds, at least one), or `:infinity` (the default, a 3-day claim). A job
+  whose runner died mid-run, in a crash or a deploy, is claimed again once it
+  passes, so it must outlast the queue's longest run. A queue whose jobs must
+  recover quickly sets its own:
+
+      queues: [default: 10, layouts: [concurrency: 2, job_timeout: :timer.minutes(5)]]
+
   The host app adds `PgQueue.child_specs/0` to its supervision tree, after its
   repo. `PgQueue.Migration` installs pgmq, which keeps every queue's tables in
   its own `pgmq` schema.
@@ -743,7 +753,7 @@ defmodule PgQueue do
            concurrency: opts[:concurrency],
            fifo: opts[:fifo],
            poll_interval: opts[:poll_interval] || config[:poll_interval],
-           job_timeout: config[:job_timeout]}
+           job_timeout: opts[:job_timeout] || config[:job_timeout]}
         end
 
       pruner =
