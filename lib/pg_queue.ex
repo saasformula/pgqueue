@@ -88,6 +88,8 @@ defmodule PgQueue do
 
   require Logger
 
+  import PgQueue.Config, only: [repo: 0]
+
   alias PgQueue.Config
   alias PgQueue.Cron
   alias PgQueue.Initializer
@@ -190,7 +192,7 @@ defmodule PgQueue do
 
       batches ->
         {:ok, jobs} =
-          Config.repo().transaction(fn -> Enum.flat_map(batches, &send_batch(&1, opts)) end)
+          repo().transact(fn -> Enum.flat_map(batches, &send_batch(&1, opts)) end)
 
         jobs
     end
