@@ -220,7 +220,7 @@ any other zone needs a time zone database). Each job carries `cron: true`
 and `cron_expr` in its meta.
 
 Every node runs the scheduler. For each due entry it claims the minute in
-the `cron_logs` table (one row per entry name, created by
+the `cron_enqueuing` table (one row per entry name, created by
 `PgQueue.Migration.install_pgmq/1`, so by `up/1` and `mix pgqueue.install`)
 and enqueues the entry's job in the same transaction: the first node to
 claim the minute enqueues it, the others find it taken and enqueue nothing,

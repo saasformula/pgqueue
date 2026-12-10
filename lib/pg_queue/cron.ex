@@ -28,14 +28,14 @@ defmodule PgQueue.Cron do
   ## Once per minute, on any number of nodes
 
   Every node runs the scheduler. At the start of each minute, for every
-  entry due then, it claims the minute in the `cron_logs` table (one row per
+  entry due then, it claims the minute in the `cron_enqueuing` table (one row per
   entry name) and, in the same transaction, enqueues the entry's job. The
   first scheduler to claim a minute enqueues it; the others wait on the row
   and, once that commits, find the minute taken and enqueue nothing. A failed
   enqueue rolls the claim back with it, so another node can still take the
   minute. Nodes whose clocks differ by a few seconds still agree. A minute
   when no node runs (a deploy, the database down) is skipped, not caught up;
-  so is a minute the scheduler wakes for over a minute late. `cron_logs` is
+  so is a minute the scheduler wakes for over a minute late. `cron_enqueuing` is
   created by `PgQueue.Migration.install_pgmq/1` (so by
   `PgQueue.Migration.up/1` and `mix pgqueue.install` too).
 
@@ -72,7 +72,7 @@ defmodule PgQueue.Cron do
   # The `new/2` options an entry may set besides `:args`.
   @job_opts [:queue, :max_attempts, :meta, :ack]
 
-  @table "cron_logs"
+  @table "cron_enqueuing"
 
   @typedoc "`{expression, worker}` or `{expression, worker, opts}`; see the moduledoc."
   @type entry :: {String.t(), module()} | {String.t(), module(), keyword()}
@@ -194,7 +194,7 @@ defmodule PgQueue.Cron do
       []
   end
 
-  # ── cron_logs ──
+  # ── cron_enqueuing ──
 
   @doc """
   The name of the table holding the last minute enqueued for each entry
@@ -204,12 +204,20 @@ defmodule PgQueue.Cron do
   def table, do: @table
 
   @doc false
-  # The DDL `PgQueue.Migration.install_pgmq/1` runs (idempotent). The
-  # `claimed_by` column of earlier versions is dropped: nothing reads it, and
-  # left `NOT NULL` it would refuse every claim.
+  # The DDL `PgQueue.Migration.install_pgmq/1` runs (idempotent). An earlier
+  # version's `cron_logs` is renamed, keeping each entry's last minute, and
+  # its `claimed_by` column dropped: nothing reads it, and left `NOT NULL` it
+  # would refuse every claim.
   @spec create_sql() :: [String.t()]
   def create_sql do
     [
+      """
+      DO $$ BEGIN
+        IF to_regclass('cron_logs') IS NOT NULL AND to_regclass('#{@table}') IS NULL THEN
+          ALTER TABLE cron_logs RENAME TO #{@table};
+        END IF;
+      END $$
+      """,
       "CREATE TABLE IF NOT EXISTS #{@table} (name text PRIMARY KEY, fired_at timestamptz NOT NULL)",
       "ALTER TABLE #{@table} DROP COLUMN IF EXISTS claimed_by"
     ]

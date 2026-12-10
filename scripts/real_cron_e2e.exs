@@ -8,14 +8,14 @@
 #   * the minute is enqueued once, as the entry's own job, with the three
 #     racing for it in real transactions
 #   * an entry not due that minute enqueues nothing
-#   * the job enqueued runs and completes, and cron_logs records the minute
+#   * the job enqueued runs and completes, and cron_enqueuing records the minute
 #
 # Run from the repo root, against the suite's `pgqueue_test` database unless
 # DATABASE_URL names another:
 #
 #     mix run --no-start scripts/real_cron_e2e.exs
 #
-# It creates a throwaway queue, drops it (and its rows in cron_logs and
+# It creates a throwaway queue, drops it (and its rows in cron_enqueuing and
 # worker_logs), and exits non-zero if any check fails. Takes up to ~65s.
 
 {:ok, _} = Application.ensure_all_started(:ecto_sql)
@@ -55,7 +55,7 @@ PgQueue.Pgmq.create(queue)
 cleanup = fn ->
   PgQueue.Pgmq.drop(queue)
 
-  Repo.query!("DELETE FROM cron_logs WHERE name LIKE $1", ["#{inspect(Worker)} %"])
+  Repo.query!("DELETE FROM cron_enqueuing WHERE name LIKE $1", ["#{inspect(Worker)} %"])
 
   # Only a failed run writes worker_logs rows, which the suite reads whole.
   # They go by queue (`query`, not `query!`: a database the suite never ran
@@ -101,7 +101,7 @@ checks = [
    end},
   {"the minute was recorded as the entry's last",
    fn ->
-     case Repo.query!("SELECT fired_at FROM cron_logs WHERE name = $1", [
+     case Repo.query!("SELECT fired_at FROM cron_enqueuing WHERE name = $1", [
             "#{inspect(Worker)} * * * * *"
           ]).rows do
        [[fired_at]] -> DateTime.compare(fired_at, next) == :eq || {false, fired_at}

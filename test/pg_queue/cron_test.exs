@@ -140,7 +140,7 @@ defmodule PgQueue.CronTest do
       [_job] = fire(@tick, [{"* * * * *", Tick}])
 
       assert %{rows: [[fired_at]]} =
-               TestRepo.query!("SELECT fired_at FROM cron_logs WHERE name = $1", [
+               TestRepo.query!("SELECT fired_at FROM cron_enqueuing WHERE name = $1", [
                  "PgQueue.CronTest.Tick * * * * *"
                ])
 
