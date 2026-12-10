@@ -175,8 +175,15 @@ defmodule PgQueue.Pgmq do
   end
 
   @doc """
-  Enqueues many `payloads` on `queue` in one call, returning the new `msg_id`s in
-  order. Wraps `pgmq.send_batch`. The queue must already exist.
+  Enqueues many `payloads` on `queue` in one statement, returning the new
+  `msg_id`s in order. Wraps `pgmq.send_batch`. The queue must already exist.
+
+  ## Options
+    * `:delay` - seconds to keep every message invisible before it can be read
+      (default `0`); pgmq takes one delay per batch.
+    * `:groups` - one FIFO group per payload, in the same order, each stored
+      as that message's `x-pgmq-group` header; `nil` for a message without
+      one (default none).
   """
   @spec send_batch(queue(), [map()], keyword()) :: {:ok, [integer()]}
   def send_batch(queue, payloads, opts \\ [])
@@ -186,14 +193,26 @@ defmodule PgQueue.Pgmq do
   def send_batch(queue, payloads, opts) when is_list(payloads) do
     name = to_string(queue)
     delay = Keyword.get(opts, :delay, 0)
+    headers = batch_headers(Keyword.get(opts, :groups), length(payloads))
 
     %{rows: rows} =
       query!(
-        "SELECT pgmq.send_batch($1, $2::jsonb[], $3::integer)",
-        [name, payloads, to_int(delay)]
+        "SELECT pgmq.send_batch($1, $2::jsonb[], $3::jsonb[], $4::integer)",
+        [name, payloads, headers, to_int(delay)]
       )
 
     {:ok, Enum.map(rows, fn [msg_id] -> msg_id end)}
+  end
+
+  defp batch_headers(nil, _count), do: nil
+
+  defp batch_headers(groups, count) when is_list(groups) and length(groups) == count do
+    Enum.map(groups, &send_headers(group: &1))
+  end
+
+  defp batch_headers(groups, count) do
+    raise ArgumentError,
+          "send_batch/3 needs one group per payload (#{count}), got: #{inspect(groups)}"
   end
 
   # ── Claiming / acking ──
