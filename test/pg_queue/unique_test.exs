@@ -533,6 +533,21 @@ defmodule PgQueue.UniqueTest do
     end
   end
 
+  describe "a cron entry with a unique worker" do
+    test "claims a minute whose job's key is held, and enqueues nothing new" do
+      crontab = [{"* * * * *", IncompleteWorker}]
+      tick = ~U[2026-12-07 12:05:00Z]
+
+      fire = fn tick ->
+        with_testing_mode(:manual, fn -> PgQueue.Cron.fire(tick, crontab: crontab) end)
+      end
+
+      assert [%Job{id: id, conflict?: false}] = fire.(tick)
+      assert [%Job{id: ^id, conflict?: true}] = fire.(DateTime.add(tick, 60))
+      assert queued_ids() == [id]
+    end
+  end
+
   describe "the queue's indexes" do
     test "create/1 adds them to a queue that lacks them, once" do
       TestRepo.query!("SELECT pgmq.create('uniques_bare')")
