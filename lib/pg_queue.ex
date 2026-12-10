@@ -122,10 +122,7 @@ defmodule PgQueue do
   """
   @spec insert(Job.t(), keyword()) :: {:ok, Job.t()}
   def insert(%Job{} = job, opts \\ []) do
-    # Normalize args/meta to string keys up front so a worker sees the same
-    # shape whether it runs inline (in-memory) or after a JSON/jsonb round-trip
-    # through the queue — matching how Oban stringifies args at build time.
-    job = %{job | args: json_normalize(job.args), meta: json_normalize(job.meta)}
+    job = normalize(job)
 
     case testing_mode() do
       :inline -> insert_inline(job)
@@ -133,12 +130,79 @@ defmodule PgQueue do
     end
   end
 
+  @doc """
+  Enqueues many `PgQueue.Job`s at once and returns them, in the order given,
+  each with its `id` — like `Oban.insert_all/2`, which also returns the list
+  rather than `{:ok, list}`.
+
+  Jobs may mix workers, queues and delays. Each run of consecutive jobs that
+  share a queue and a delay is one `pgmq.send_batch` statement (pgmq takes one
+  delay per batch); with more than one run they are sent in one transaction,
+  so either every job is enqueued or none is. The jobs of a queue get
+  `msg_id`s in the order given, so a `PgQueue.Chain` partition runs them in
+  that order, exactly as if each had been inserted with `insert/2`.
+
+  Honors the current testing mode like `insert/2`: under `:inline` each job
+  runs now, in order, and the first failure raises.
+
+  ## Options
+    * `:schedule_in` - seconds to delay every job before it becomes visible.
+      Takes precedence over a `schedule_in` carried by each job (from `new/2`).
+  """
+  @spec insert_all([Job.t()], keyword()) :: [Job.t()]
+  def insert_all(jobs, opts \\ []) when is_list(jobs) do
+    jobs = Enum.map(jobs, fn %Job{} = job -> normalize(job) end)
+
+    case testing_mode() do
+      :inline -> Enum.map(jobs, &elem(insert_inline(&1), 1))
+      _mode -> insert_all_enqueue(jobs, opts)
+    end
+  end
+
+  # Normalize args/meta to string keys up front so a worker sees the same
+  # shape whether it runs inline (in-memory) or after a JSON/jsonb round-trip
+  # through the queue — matching how Oban stringifies args at build time.
+  defp normalize(%Job{} = job),
+    do: %{job | args: json_normalize(job.args), meta: json_normalize(job.meta)}
+
   defp json_normalize(map) when is_map(map), do: Jason.decode!(Jason.encode!(map))
 
   defp insert_enqueue(%Job{} = job, opts) do
-    delay = Keyword.get(opts, :schedule_in) || job.schedule_in || 0
-    {:ok, msg_id} = Pgmq.send(job.queue, encode(job), delay: delay, group: chain_group(job))
+    {:ok, msg_id} =
+      Pgmq.send(job.queue, encode(job), delay: delay(job, opts), group: chain_group(job))
+
     {:ok, %{job | id: msg_id}}
+  end
+
+  defp delay(%Job{} = job, opts), do: Keyword.get(opts, :schedule_in) || job.schedule_in || 0
+
+  # Batching only consecutive jobs keeps each queue's `msg_id`s in the order
+  # given: grouping a job with a later one of the same queue and delay would
+  # number it ahead of a job in between that has another delay.
+  defp insert_all_enqueue(jobs, opts) do
+    case Enum.chunk_by(jobs, &{to_string(&1.queue), delay(&1, opts)}) do
+      [] ->
+        []
+
+      [run] ->
+        send_run(run, opts)
+
+      runs ->
+        {:ok, jobs} =
+          Config.repo().transaction(fn -> Enum.flat_map(runs, &send_run(&1, opts)) end)
+
+        jobs
+    end
+  end
+
+  defp send_run([first | _] = run, opts) do
+    {:ok, msg_ids} =
+      Pgmq.send_batch(first.queue, Enum.map(run, &encode/1),
+        delay: delay(first, opts),
+        groups: Enum.map(run, &chain_group/1)
+      )
+
+    Enum.zip_with(run, msg_ids, fn job, msg_id -> %{job | id: msg_id} end)
   end
 
   # A chained worker's jobs carry their partition as the pgmq FIFO group, so a

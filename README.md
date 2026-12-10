@@ -174,9 +174,16 @@ end
 
 # enqueue
 %{user_id: user.id} |> MyApp.WelcomeEmail.new() |> PgQueue.insert()
+
+# enqueue many at once: returns the jobs, in order, with their ids
+users |> Enum.map(&MyApp.WelcomeEmail.new(%{user_id: &1.id})) |> PgQueue.insert_all()
 ```
 
-`insert/1` honors the configured test mode (inline / manual / real enqueue).
+`insert/1` and `insert_all/1` honor the configured test mode (inline / manual /
+real enqueue). `insert_all/2` sends each run of consecutive jobs that share a
+queue and a delay as one `pgmq.send_batch`, all in one transaction, and numbers
+each queue's jobs in the order given (so a chain partition runs them in that
+order).
 
 ## Retries, timeouts, acknowledgement and chains
 
@@ -255,7 +262,7 @@ own.
 
 | Module | Responsibility |
 | --- | --- |
-| `PgQueue` | Engine: `insert/1`, job execution, retry/backoff, `drain_queue/2`, `child_specs/0`. |
+| `PgQueue` | Engine: `insert/1`, `insert_all/2`, job execution, retry/backoff, `drain_queue/2`, `child_specs/0`. |
 | `PgQueue.Config` | The one reader of `config :pgqueue, PgQueue` and the one table of defaults. |
 | `PgQueue.Pgmq` | Thin client over pgmq's `pgmq.*` functions (send/read/delete/archive/set_vt/metrics); adds Oban-style terminal `status`/`meta` and a `snooze`. |
 | `PgQueue.Worker` / `PgQueue.Job` | `Oban.Worker`-style behaviour + job struct. |
