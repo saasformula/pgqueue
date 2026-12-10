@@ -15,6 +15,9 @@ defmodule PgQueue do
     * **archive or delete** — a finished job's message is archived as its record
       by default, or deleted outright for a job enqueued with `ack: :delete`
       (see "Acknowledgement" in `PgQueue.Worker`);
+    * **unique jobs** — `unique:` keeps a duplicate from being enqueued while a
+      job with the same key is queued, or finished recently, enforced by an
+      index on the queue (see `PgQueue.Unique`);
     * **inline testing** — with `testing: :inline`, `insert/1` runs the job
       synchronously at enqueue time, exactly like Oban's inline test mode.
 
@@ -100,6 +103,7 @@ defmodule PgQueue do
   alias PgQueue.Pruner
   alias PgQueue.Queues
   alias PgQueue.RuntimeQueues
+  alias PgQueue.Unique
   alias PgQueue.WorkerLog
 
   # Process-dictionary key for the per-process testing-mode override set by
@@ -117,6 +121,12 @@ defmodule PgQueue do
     * `:inline` — runs the job synchronously now (raising on failure), like Oban;
     * `:manual` — only inserts the job, so a test can assert it was enqueued;
     * otherwise — inserts the job for a running producer to pick up.
+
+  A job with unique options (see `PgQueue.Unique`) is not inserted while
+  another job with its key counts: the job returned then has
+  `conflict?: true` and that job's `id` (`nil` in the rare case that job
+  left the queue as the insert gave way to it). Inline mode runs it
+  regardless.
 
   ## Options
     * `:schedule_in` - seconds to delay before the job becomes visible. Takes
@@ -171,10 +181,23 @@ defmodule PgQueue do
   defp json_normalize(map) when is_map(map), do: Jason.decode!(Jason.encode!(map))
 
   defp insert_enqueue(%Job{} = job, opts) do
-    {:ok, msg_id} =
-      Pgmq.send(job.queue, encode(job), delay: delay(job, opts), group: chain_group(job))
+    send_opts = [delay: delay(job, opts), group: chain_group(job)]
 
-    {:ok, %{job | id: msg_id}}
+    # Checked again here for a job built or changed without new/2.
+    case Unique.normalize!(job.unique, job.ack) do
+      nil ->
+        {:ok, msg_id} = Pgmq.send(job.queue, encode(job), send_opts)
+        {:ok, %{job | id: msg_id}}
+
+      %{finished: finished, period: period} = unique ->
+        job = %{job | unique: unique}
+        send_opts = [finished: finished, period: period] ++ send_opts
+
+        case Pgmq.send_unique(job.queue, encode(job), Unique.key(job), send_opts) do
+          {:ok, msg_id} -> {:ok, %{job | id: msg_id}}
+          {:conflict, msg_id} -> {:ok, %{job | id: msg_id, conflict?: true}}
+        end
+    end
   end
 
   defp delay(%Job{} = job, opts), do: Keyword.get(opts, :schedule_in) || job.schedule_in || 0

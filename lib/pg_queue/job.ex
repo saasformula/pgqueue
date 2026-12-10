@@ -13,6 +13,11 @@ defmodule PgQueue.Job do
 
   `ack` is how the queue acknowledges the finished job: `:archive` (the
   default) or `:delete`. See "Acknowledgement" in `PgQueue.Worker`.
+
+  `unique` holds the job's unique options (see `PgQueue.Unique`), `nil` for
+  a job that has none. `conflict?` is `true` on the job `PgQueue.insert/2`
+  returns when it did not insert it, because another job with its key
+  counts: `id` is then that job's message.
   """
 
   @enforce_keys [:queue, :worker, :args, :max_attempts]
@@ -25,8 +30,10 @@ defmodule PgQueue.Job do
     :attempt,
     :enqueued_at,
     :schedule_in,
+    :unique,
     ack: :archive,
-    meta: %{}
+    meta: %{},
+    conflict?: false
   ]
 
   @type t :: %__MODULE__{
@@ -38,8 +45,10 @@ defmodule PgQueue.Job do
           attempt: pos_integer() | nil,
           enqueued_at: DateTime.t() | nil,
           schedule_in: non_neg_integer() | nil,
+          unique: PgQueue.Unique.t() | nil,
           ack: ack(),
-          meta: map()
+          meta: map(),
+          conflict?: boolean()
         }
 
   @type ack :: :archive | :delete

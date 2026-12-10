@@ -43,7 +43,8 @@ defmodule PgQueue.Migration do
   """
 
   @doc """
-  Installs pgmq (idempotent) and creates the given queues. Options:
+  Installs pgmq (idempotent) and creates the given queues, with the indexes
+  unique jobs use (see `PgQueue.Unique`). Options:
 
     * `:queues` - queues to create up front (names, atoms or strings). Optional;
       configured queues are otherwise provisioned at boot by
@@ -55,7 +56,38 @@ defmodule PgQueue.Migration do
 
     Enum.each(queues(opts), fn queue ->
       repo.query!("SELECT pgmq.create($1)", [to_string(queue)])
+
+      if PgQueue.Pgmq.valid_name?(queue),
+        do: Enum.each(PgQueue.Pgmq.unique_indexes_sql(queue), &repo.query!/1)
     end)
+  end
+
+  @doc """
+  Builds the indexes unique jobs use (see `PgQueue.Unique`) on existing
+  queues, when missing. `PgQueue.Pgmq.create/1` builds them too — at boot,
+  for every configured queue — but holds the queue's writes while it reads
+  the queue's archive. On a large archive, build them here first with
+  `concurrently: true`, which does not, from a migration that runs outside a
+  transaction:
+
+      @disable_ddl_transaction true
+      @disable_migration_lock true
+
+      def up, do: PgQueue.Migration.up_unique_indexes(queues: [:default], concurrently: true)
+      def down, do: :ok
+
+  A concurrent build that fails leaves an invalid index of the same name
+  behind, which this skips: drop it, then run again.
+  """
+  def up_unique_indexes(opts) do
+    repo = Ecto.Migration.repo()
+    concurrently = Keyword.get(opts, :concurrently, false)
+
+    for queue <- queues(opts),
+        sql <- PgQueue.Pgmq.unique_indexes_sql(queue, concurrently: concurrently),
+        do: repo.query!(sql, [], timeout: :infinity)
+
+    :ok
   end
 
   @doc """
