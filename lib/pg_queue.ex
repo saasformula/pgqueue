@@ -192,7 +192,7 @@ defmodule PgQueue do
 
       batches ->
         {:ok, jobs} =
-          repo().transact(fn -> Enum.flat_map(batches, &send_batch(&1, opts)) end)
+          repo().transact(fn -> {:ok, Enum.flat_map(batches, &send_batch(&1, opts))} end)
 
         jobs
     end
