@@ -1,8 +1,9 @@
 defmodule PgQueue.Queues do
   @moduledoc false
 
-  # The `queues:` config, parsed. An entry is `name: concurrency` or
-  # `name: [concurrency: n, fifo: bool, poll_interval: ms, job_timeout: ms]`
+  # The `queues:` config, parsed. An entry is `<queue_name>: concurrency` or
+  # `<queue_name>: [concurrency: n, fifo: bool, poll_interval: ms,
+  # job_timeout: ms]`
   # (`job_timeout` may also be `:infinity`). An entry's `poll_interval` and
   # `job_timeout` override the global ones, and are `nil` when it leaves them
   # out. An entry whose options carry `prefix:` is a prefix entry: its key is
