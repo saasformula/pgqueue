@@ -120,7 +120,7 @@ defmodule PgQueue.Migration do
           end
 
           # pgqueue's own tables, idempotent so existing installs get them too.
-          repo.query!(PgQueue.Cron.create_sql())
+          Enum.each(PgQueue.Cron.create_sql(), &repo.query!/1)
         end,
         timeout: 300_000
       )

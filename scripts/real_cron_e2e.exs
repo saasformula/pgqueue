@@ -8,7 +8,7 @@
 #   * the minute is enqueued once, as the entry's own job, with the three
 #     racing for it in real transactions
 #   * an entry not due that minute enqueues nothing
-#   * the job enqueued runs and completes, and cron_logs names its message
+#   * the job enqueued runs and completes, and cron_logs records the minute
 #
 # Run from the repo root, against the suite's `pgqueue_test` database unless
 # DATABASE_URL names another:
@@ -99,14 +99,12 @@ checks = [
      } and
        ran_once?.()
    end},
-  {"the minute was recorded with the message enqueued for it",
+  {"the minute was recorded as the entry's last",
    fn ->
-     claimant = with [%{msg_id: id}] <- enqueued, do: "#{queue}:#{id}"
-
-     case Repo.query!("SELECT fired_at, claimed_by FROM cron_logs WHERE name = $1", [
+     case Repo.query!("SELECT fired_at FROM cron_logs WHERE name = $1", [
             "#{inspect(Worker)} * * * * *"
           ]).rows do
-       [[fired_at, ^claimant]] -> DateTime.compare(fired_at, next) == :eq || {false, fired_at}
+       [[fired_at]] -> DateTime.compare(fired_at, next) == :eq || {false, fired_at}
        other -> {false, other}
      end
    end}

@@ -136,16 +136,15 @@ defmodule PgQueue.CronTest do
       assert fire(DateTime.add(@tick, -60), crontab) == []
     end
 
-    test "records the minute and the message enqueued for it" do
-      [job] = fire(@tick, [{"* * * * *", Tick}])
+    test "records the minute enqueued" do
+      [_job] = fire(@tick, [{"* * * * *", Tick}])
 
-      assert %{rows: [[fired_at, claimed_by]]} =
-               TestRepo.query!("SELECT fired_at, claimed_by FROM cron_logs WHERE name = $1", [
+      assert %{rows: [[fired_at]]} =
+               TestRepo.query!("SELECT fired_at FROM cron_logs WHERE name = $1", [
                  "PgQueue.CronTest.Tick * * * * *"
                ])
 
       assert DateTime.compare(fired_at, @tick) == :eq
-      assert claimed_by == "cron_ticks:#{job.id}"
     end
 
     test "entries that differ in their args run apart" do

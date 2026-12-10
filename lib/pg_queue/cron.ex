@@ -177,7 +177,6 @@ defmodule PgQueue.Cron do
       repo.transaction(fn ->
         if claim?(repo, entry.key, tick) do
           {:ok, job} = PgQueue.insert(job)
-          record_claimant(repo, entry.key, job)
           [job]
         else
           []
@@ -198,33 +197,35 @@ defmodule PgQueue.Cron do
   # ── cron_logs ──
 
   @doc """
-  The name of the table holding each entry's last minute (`fired_at`) and
-  the message enqueued for it (`claimed_by`, `queue:msg_id`).
+  The name of the table holding the last minute enqueued for each entry
+  (`fired_at`). One row per entry, overwritten each minute: not a history.
   """
   @spec table() :: String.t()
   def table, do: @table
 
   @doc false
-  # The DDL `PgQueue.Migration.install_pgmq/1` runs (idempotent).
-  @spec create_sql() :: String.t()
+  # The DDL `PgQueue.Migration.install_pgmq/1` runs (idempotent). The
+  # `claimed_by` column of earlier versions is dropped: nothing reads it, and
+  # left `NOT NULL` it would refuse every claim.
+  @spec create_sql() :: [String.t()]
   def create_sql do
-    "CREATE TABLE IF NOT EXISTS #{@table} " <>
-      "(name text PRIMARY KEY, fired_at timestamptz NOT NULL, claimed_by text NOT NULL)"
+    [
+      "CREATE TABLE IF NOT EXISTS #{@table} (name text PRIMARY KEY, fired_at timestamptz NOT NULL)",
+      "ALTER TABLE #{@table} DROP COLUMN IF EXISTS claimed_by"
+    ]
   end
 
   # Whether this scheduler takes the entry's `tick`: the upsert moves the
   # entry's row forward only from an earlier minute. Schedulers claiming the
   # same minute line up on the row lock, and once the first commits the
-  # others find it taken. The message, which `claimed_by` names, is not sent
-  # yet, so the claim writes a placeholder that `record_claimant/3` replaces
-  # before the transaction commits.
+  # others find it taken.
   defp claim?(repo, name, tick) do
     %{num_rows: rows} =
       repo.query!(
         """
-        INSERT INTO #{@table} AS log (name, fired_at, claimed_by) VALUES ($1, $2, '')
+        INSERT INTO #{@table} AS log (name, fired_at) VALUES ($1, $2)
         ON CONFLICT (name) DO UPDATE
-          SET fired_at = excluded.fired_at, claimed_by = excluded.claimed_by
+          SET fired_at = excluded.fired_at
           WHERE log.fired_at < excluded.fired_at
         RETURNING 1
         """,
@@ -232,10 +233,6 @@ defmodule PgQueue.Cron do
       )
 
     rows == 1
-  end
-
-  defp record_claimant(repo, name, %Job{queue: queue, id: id}) do
-    repo.query!("UPDATE #{@table} SET claimed_by = $2 WHERE name = $1", [name, "#{queue}:#{id}"])
   end
 
   # ── Options ──
