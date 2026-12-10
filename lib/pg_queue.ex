@@ -72,6 +72,12 @@ defmodule PgQueue do
   Total concurrency grows with the number of matching queues, all on one repo
   pool.
 
+  ## Pausing queues
+
+  `pause_queue/1` stops every instance from claiming a queue's jobs, and
+  `resume_queue/1` lets them claim again. The pause is kept in the database,
+  so it lasts across restarts and deploys until the queue is resumed.
+
   ## Scheduled jobs
 
   `crontab:` enqueues jobs on a schedule, like `Oban.Plugins.Cron`, once per
@@ -95,6 +101,7 @@ defmodule PgQueue do
   alias PgQueue.Initializer
   alias PgQueue.Job
   alias PgQueue.Notifier
+  alias PgQueue.Pause
   alias PgQueue.Pgmq
   alias PgQueue.Producer
   alias PgQueue.Pruner
@@ -581,6 +588,44 @@ defmodule PgQueue do
   # running from the old queue must not acknowledge a new one.
   defp same_message(%DateTime{} = enqueued_at), do: [enqueued_at: enqueued_at]
   defp same_message(_unknown), do: []
+
+  # ── Pausing ──
+
+  @doc """
+  Pauses `queue` on every instance, like `Oban.pause_queue/1`: no producer
+  claims its jobs until `resume_queue/1`. The jobs already running finish, and
+  jobs can still be enqueued.
+
+  The pause is a row in the `paused_queues` table, so it also holds on
+  instances started later and across restarts and deploys. Each producer reads
+  it in the statement that claims, so it takes effect at every instance's next
+  claim, with no message between them: a claim already under way when the
+  pause commits still starts its jobs.
+
+  Returns `{:error, :unknown_queue}` when pgmq has no such queue. Pausing a
+  paused queue changes nothing. A queue dropped and created again under the
+  same name stays paused. `drain_queue/2` ignores pauses, as
+  `Oban.drain_queue/2` does.
+  """
+  @spec pause_queue(Pgmq.queue()) :: :ok | {:error, :unknown_queue}
+  defdelegate pause_queue(queue), to: Pause, as: :pause
+
+  @doc """
+  Resumes a queue `pause_queue/1` paused, on every instance. Its producers
+  claim again at their next poll; the one on this instance, and with `notify:
+  true` those on every instance, are woken at once. Resuming a queue that is
+  not paused changes nothing.
+  """
+  @spec resume_queue(Pgmq.queue()) :: :ok
+  defdelegate resume_queue(queue), to: Pause, as: :resume
+
+  @doc "Whether `queue` is paused (`pause_queue/1`)."
+  @spec queue_paused?(Pgmq.queue()) :: boolean()
+  defdelegate queue_paused?(queue), to: Pause, as: :paused?
+
+  @doc "The names of the paused queues, sorted."
+  @spec paused_queues() :: [String.t()]
+  defdelegate paused_queues(), to: Pause, as: :list
 
   # ── Draining (synchronous processing; used by tests and maintenance) ──
 

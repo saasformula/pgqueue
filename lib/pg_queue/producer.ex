@@ -15,8 +15,11 @@ defmodule PgQueue.Producer do
   top-up dispatch without stacking extra timers, and `PgQueue.Notifier` can
   nudge the producer out-of-band.
 
-  With `fifo: true`, claiming goes through `PgQueue.Pgmq.read_grouped_head/3`
+  With `fifo: true`, claiming goes through `PgQueue.Pgmq.read_grouped_head/4`
   instead of plain reads: the strict per-group FIFO described there.
+
+  While its queue is paused (`PgQueue.pause_queue/1`) a producer claims
+  nothing; the jobs it is running finish.
   """
 
   use GenServer
@@ -176,11 +179,16 @@ defmodule PgQueue.Producer do
       []
   end
 
-  defp claim(%{fifo: true} = state, capacity),
-    do: claim_vt(state.job_timeout) |> then(&Pgmq.read_grouped_head(state.queue, &1, capacity))
+  # A paused queue (`PgQueue.pause_queue/1`) claims nothing: the pause is read
+  # in the claiming statement, so the producer keeps no state of its own about
+  # it and resumes at its first claim after the pause is lifted.
+  defp claim(%{fifo: true} = state, capacity) do
+    vt = claim_vt(state.job_timeout)
+    Pgmq.read_grouped_head(state.queue, vt, capacity, unless_paused: true)
+  end
 
   defp claim(state, capacity),
-    do: claim_vt(state.job_timeout) |> then(&Pgmq.read(state.queue, &1, capacity))
+    do: Pgmq.read(state.queue, claim_vt(state.job_timeout), capacity, unless_paused: true)
 
   # set max timeout for 3 days
   defp claim_vt(:infinity), do: 3 * 86_400
