@@ -178,6 +178,36 @@ defmodule PgQueue do
   defp normalize(%Job{} = job),
     do: %{job | args: json_normalize(job.args), meta: json_normalize(job.meta)}
 
+  @doc """
+  Adds a step named `name` to `multi` that enqueues `job` — a `PgQueue.Job`,
+  or a function of the changes so far returning one — like `insert/2`. The
+  step's result is the enqueued job, and the job commits or rolls back with
+  the rest of the multi.
+  """
+  @spec insert(Ecto.Multi.t(), term(), Job.t() | (map() -> Job.t()), keyword()) ::
+          Ecto.Multi.t()
+  def insert(%Ecto.Multi{} = multi, name, job_or_fun, opts \\ []) do
+    Ecto.Multi.run(multi, name, fn _repo, changes ->
+      insert(resolve(job_or_fun, changes), opts)
+    end)
+  end
+
+  @doc """
+  Adds a step named `name` to `multi` that enqueues `jobs` — a list, or a
+  function of the changes so far returning one — like `insert_all/2`. The
+  step's result is the list of enqueued jobs.
+  """
+  @spec insert_all(Ecto.Multi.t(), term(), [Job.t()] | (map() -> [Job.t()]), keyword()) ::
+          Ecto.Multi.t()
+  def insert_all(%Ecto.Multi{} = multi, name, jobs_or_fun, opts \\ []) do
+    Ecto.Multi.run(multi, name, fn _repo, changes ->
+      {:ok, insert_all(resolve(jobs_or_fun, changes), opts)}
+    end)
+  end
+
+  defp resolve(fun, changes) when is_function(fun, 1), do: fun.(changes)
+  defp resolve(value, _changes), do: value
+
   defp json_normalize(map) when is_map(map), do: Jason.decode!(Jason.encode!(map))
 
   defp insert_enqueue(%Job{} = job, opts) do
