@@ -684,8 +684,7 @@ defmodule PgQueue do
   end
 
   defp put_ack(payload, :archive), do: payload
-  defp put_ack(payload, :delete), do: Map.put(payload, "ack", "delete")
-  defp put_ack(payload, :ignore), do: Map.put(payload, "ack", "ignore")
+  defp put_ack(payload, ack), do: Map.put(payload, "ack", Atom.to_string(ack))
 
   @doc """
   Rebuilds the `PgQueue.Job` a claimed pgmq `message` carries (the inverse of
