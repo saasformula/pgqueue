@@ -13,8 +13,9 @@ defmodule PgQueue do
     * **cancellation** — a worker returning `{:cancel, reason}` archives the job
       as `cancelled` and never retries it;
     * **archive or delete** — a finished job's message is archived as its record
-      by default, or deleted outright for a job enqueued with `ack: :delete`
-      (see "Acknowledgement" in `PgQueue.Worker`);
+      by default; a completed job's is deleted outright under `ack: :delete`
+      or left to its worker under `ack: :ignore` (see "Acknowledgement" in
+      `PgQueue.Worker`);
     * **inline testing** — with `testing: :inline`, `insert/1` runs the job
       synchronously at enqueue time, exactly like Oban's inline test mode.
 
@@ -520,23 +521,23 @@ defmodule PgQueue do
   @doc """
   Applies a `run_job/1` outcome to the queue: acknowledges terminal jobs,
   reschedules retries with backoff, and discards jobs that have exhausted
-  `max_attempts`. A terminal job's message is archived with its outcome, or
-  deleted when the job carries `ack: :delete`, or left to the worker under
-  `ack: :ignore` when the worker returned the outcome itself.
+  `max_attempts`. A completed job's message is archived, deleted under
+  `ack: :delete`, or left to the worker under `ack: :ignore`; a cancelled or
+  discarded job's message is always archived with its outcome.
   """
   @spec apply_result(Pgmq.queue(), Job.t(), tuple()) :: atom()
   def apply_result(queue, %Job{} = job, outcome) do
     case outcome do
       {:ok, _value} ->
-        settle(queue, job, "completed", %{})
+        acknowledge(queue, job, "completed", %{})
         :completed
 
       {:cancel, reason} ->
-        settle(queue, job, "cancelled", %{reason: describe(reason)})
+        archive(queue, job, "cancelled", %{reason: describe(reason)})
         :cancelled
 
       {:discard, reason} ->
-        settle(queue, job, "discarded", %{reason: describe(reason)})
+        archive(queue, job, "discarded", %{reason: describe(reason)})
         :discarded
 
       {:snooze, seconds} ->
@@ -559,7 +560,7 @@ defmodule PgQueue do
     # claimed and its redelivery discards it again, instead of an acknowledged
     # message leaving whatever the hook keeps in sync behind.
     on_discard(job, reason)
-    acknowledge(queue, job, "discarded", %{reason: describe(reason), attempts: attempt})
+    archive(queue, job, "discarded", %{reason: describe(reason), attempts: attempt})
     :discarded
   end
 
@@ -575,22 +576,22 @@ defmodule PgQueue do
     :retried
   end
 
-  # A finished job's message is archived with its outcome — the only record a
-  # plain job has — or, under `ack: :delete`, removed outright. Both are no-ops
-  # on a message that already left the queue (an extension archived it
-  # externally, or the producer's :DOWN fallback re-applies an outcome), so
-  # the first acknowledgement stands either way.
-  # An outcome the worker returned itself: under `ack: :ignore` the worker
-  # has already removed its message, so the queue touches nothing.
-  defp settle(_queue, %Job{ack: :ignore}, _status, _meta), do: :ok
-  defp settle(queue, job, status, meta), do: acknowledge(queue, job, status, meta)
+  # A completed job is acknowledged as its `ack` says: its message is archived
+  # — the only record a plain job has — removed outright under `ack: :delete`,
+  # or left alone under `ack: :ignore`, whose worker removed it in the
+  # transaction that recorded its work. A cancelled or discarded job is always
+  # archived with its outcome, so a failure stays inspectable whatever the
+  # ack. Archiving and deleting are no-ops on a message that already left the
+  # queue (an extension archived it externally, or the producer's :DOWN
+  # fallback re-applies an outcome), so the first acknowledgement stands.
+  defp acknowledge(_queue, %Job{ack: :ignore}, _status, _meta), do: :ok
 
-  # A job the queue gives up on was never settled by its worker, so under
-  # `ack: :ignore` its message is deleted as under `ack: :delete`.
-  defp acknowledge(queue, %Job{ack: ack} = job, _status, _meta) when ack in [:delete, :ignore],
+  defp acknowledge(queue, %Job{ack: :delete} = job, _status, _meta),
     do: Pgmq.delete(queue, job.id, same_message(job.enqueued_at))
 
-  defp acknowledge(queue, %Job{} = job, status, meta),
+  defp acknowledge(queue, %Job{} = job, status, meta), do: archive(queue, job, status, meta)
+
+  defp archive(queue, %Job{} = job, status, meta),
     do: Pgmq.archive(queue, job.id, status, meta, same_message(job.enqueued_at))
 
   # An outcome is applied to the message that was claimed, told by its
