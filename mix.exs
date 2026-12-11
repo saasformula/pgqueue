@@ -59,9 +59,8 @@ defmodule PgQueue.MixProject do
   end
 
   defp description do
-    "Background jobs for Elixir backed by pgmq on stock PostgreSQL: Oban-style " <>
-      "workers, retries, FIFO chains, cron and LISTEN/NOTIFY wake-ups, with no " <>
-      "Postgres extension to install."
+    "Background jobs for Elixir backed by pgmq on PostgreSQL: Oban-style " <>
+      "workers, retries, FIFO chains, cron and LISTEN/NOTIFY wake-ups."
   end
 
   # `priv/` carries the vendored pgmq install SQL and its license.
@@ -81,7 +80,7 @@ defmodule PgQueue.MixProject do
     [
       main: "readme",
       source_ref: "v#{@version}",
-      extras: ["README.md", "CHANGELOG.md", "LICENSE"],
+      extras: ["README.md", "DESIGN.md", "CHANGELOG.md", "LICENSE"],
       groups_for_modules: [
         Jobs: [PgQueue, PgQueue.Worker, PgQueue.Job, PgQueue.Chain, PgQueue.Snooze],
         Scheduling: [PgQueue.Cron, PgQueue.Cron.Expression],
