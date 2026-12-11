@@ -20,10 +20,10 @@ The decisions behind PgQueue and the reasons for them, grouped by concern.
 | `PgQueue.Producer` | Claiming one queue's jobs and running each in its own task, within the queue's concurrency |
 | `PgQueue.Worker` | The worker behaviour and `use` macro: options, `new/2`, `backoff/1`, `timeout/1` and `on_discard/2` |
 | `PgQueue.Job` | The job struct |
+| `PgQueue.Pruner` | Deleting archived jobs older than `prune_max_age`, and running each extension's pruning |
 | `PgQueue.Queues` (internal) | Parsing the `queues:` config into exact entries, each naming one queue, and prefix entries, each covering the runtime queues whose name starts with its prefix |
 | `PgQueue.Discovery` | Starting and stopping the runtime queues that match a prefix entry |
 | `PgQueue.RuntimeQueues` (internal) | Supervising the runtime queues and discovery, so discovery restarts after its queue supervisor |
-| `PgQueue.Pruner` | Deleting archived jobs older than `prune_max_age`, and running each extension's pruning |
 | `PgQueue.Chain` | Strict FIFO per partition: the group header, the execution gate and `:hold` policies |
 | `PgQueue.Snooze` | How long a gated job snoozes |
 | `PgQueue.Notifier` | LISTEN/NOTIFY: waking producers, passing new queues to discovery, repairing triggers and handing extension channels to their extension |
