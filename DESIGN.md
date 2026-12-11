@@ -1,14 +1,14 @@
 # PgQueue design
 
-The decisions behind PgQueue and why it was built this way, grouped by concern. Each concern names the modules that carry it out. [CLAUDE.md](CLAUDE.md) holds the full configuration reference and internal details.
+The decisions behind PgQueue and the reasons for them, grouped by concern.
 
 ## Packaging and configuration
 
 `PgQueue`, `PgQueue.Config`
 
-- **A pure library.** It has no OTP `mod:` and no repo of its own: the host adds `PgQueue.child_specs/0` after its repo. The host already owns the database and the supervision tree, and a second app would duplicate both.
-- **The repo is a runtime atom.** There is no compile dependency on the host, so one build serves any app.
-- **Few dependencies:** `ecto_sql`, `postgrex`, `jason` and `telemetry`, all already in a typical Ecto app. Replacing Oban shouldn't bring in a dependency tree of its own.
+- **A pure library.** It has no OTP `mod:` and no repo of its own: the host adds `PgQueue.child_specs/0` after its repo.
+- **The repo is a runtime atom**, so pgqueue has no compile dependency on the host.
+- **Few dependencies:** `ecto_sql`, `postgrex`, `jason` and `telemetry`, all already in a typical Ecto app.
 - **Config comes from app env and is read in one place.** `PgQueue.Config` holds every default. A GenServer option that is left out falls back to the configured value, so a process started by hand still follows the host's config. Config goes in app env, not repo `start_link` opts, because the notifier builds its LISTEN connection from `repo.config/0`, which never sees `start_link` opts.
 
 ## Storage: pgmq
@@ -28,7 +28,7 @@ The decisions behind PgQueue and why it was built this way, grouped by concern. 
 - **Configured queues are created at boot.** This happens synchronously, before any producer or the notifier starts, because pgmq can't send to a queue that doesn't exist. Listing queues in a migration is optional.
 - **Runtime queues are matched by prefix, never created by pgqueue.** A `prefix:` entry covers queues created after boot (one per tenant, workflow or integration). Their owner may drop one at any moment, and creating it again would bring it back for good. So discovery starts a queue only if it exists, and that queue's producer and notifier create nothing.
 - **Discovery uses a notify, with a scan as the fallback.** `Pgmq.create/1` sends a `pg_notify` with the new name, so with `notify: true` every instance picks the queue up within milliseconds. A scan every `queue_scan_interval` catches what the notify missed and stops queues that were dropped. Discovery keeps no list of its own: each scan reads its supervisor's children and the registry, so a restart can't start a queue twice.
-- **Each runtime queue has its own restart budget.** A queue that keeps crashing stops alone (it is a temporary child), and the next scan starts it again. The other queues and the host's supervisors never notice.
+- **Each runtime queue has its own restart budget.** A queue that keeps crashing stops alone (it is a temporary child), and the next scan starts it again.
 - **Reads on a missing queue return nothing.** A dropped queue's producer just idles until discovery stops it.
 
 ## Delivery and execution
@@ -36,7 +36,7 @@ The decisions behind PgQueue and why it was built this way, grouped by concern. 
 `PgQueue.Producer`, `PgQueue.Pruner`, `PgQueue`
 
 - **Enqueueing can join the caller's transaction.** `insert/3,4` and `insert_all/3,4` are `Ecto.Multi` steps, so jobs commit with the rest of the work or not at all. `insert_all/2` sends consecutive jobs that share a queue and a delay as one batch. It batches only consecutive jobs, so each queue's ids follow the order given, which chains rely on.
-- **Delivery is at least once.** A claimed message stays invisible for its queue's `job_timeout`, set globally or per queue entry (in ms; `:infinity` claims it for 3 days). If it is never acked, it is delivered again. Workers must be idempotent.
+- **Delivery is at least once.** A claimed message stays invisible for its queue's `job_timeout`, set globally or per queue entry (in ms; `:infinity` claims it for 3 days).
 - **One producer per queue, one task per job.** The producer polls, and fills freed slots again as jobs finish. Jobs that finish together are refilled by one read, so a busy queue isn't held back by one claim per finished job. Each job runs in a monitored task under `PgQueue.TaskSupervisor`.
 - **The task acks its own outcome** (`execute_claimed/2`). When the producer did the acking, a producer restart orphaned every in-flight result. Now only the death of a node can cause a duplicate run. The producer uses the completion report only to track capacity.
 - **Acks are idempotent, and the first archive stamp wins.** If a task is killed before it acks, the producer's `:DOWN` handler applies a retryable error. That is safe even if the ack already happened. If the ack fails after a successful run, it is logged and the message is left for redelivery, not stamped as a failure.
@@ -51,7 +51,7 @@ The decisions behind PgQueue and why it was built this way, grouped by concern. 
 - **Attempts are pgmq's `read_ct`.** Retries back off exponentially with jitter, set by a per-worker `backoff:` shape or `backoff/1`. A snooze rolls `read_ct` back, so it doesn't count as an attempt.
 - **A timeout kills the attempt.** With `timeout:`, the attempt runs in a linked task that is killed at the deadline and fails as `{:error, {:timeout, ms}}`. Keep it below `job_timeout`, or the message is delivered again while the first run is still going.
 - **The ack choice applies only to completed jobs.** A completed job is archived by default. `ack: :delete` deletes it instead, and `ack: :ignore` leaves it to a worker that removes its own message in the transaction recording its work. The choice can be set per worker or per job and travels in the message, so the claimer doesn't need the worker module to honour it. Cancelled, discarded and undecodable jobs are always archived with their outcome, so they can still be inspected and chain holds work under every ack.
-- **`on_discard/2` runs before the final ack.** If it raises, the message stays claimed and is delivered again, so the hook isn't lost.
+- **`on_discard/2` runs before the final ack.** If it raises, the message stays claimed and is delivered again.
 - **Poison messages never crash a claimer.** An unknown worker name (renamed, or one only newer nodes have during a rolling deploy) fails through the normal retry path, so a newer node can still pick the job up. A message that can't be decoded at all is archived `discarded` when it is claimed. Dispatch then wakes itself, so a batch of poison messages doesn't leave capacity idle until the next poll.
 
 ## Ordering
@@ -60,7 +60,7 @@ The decisions behind PgQueue and why it was built this way, grouped by concern. 
 
 - **Per-partition FIFO uses pgmq's FIFO machinery.** A chained job carries pgmq's `x-pgmq-group` header for its partition. On a `fifo: true` queue, the producer claims with `read_grouped_head`, which takes one in-flight message per group. Keep fifo queues for chains only: plain workers all share the default group, so they would run one at a time.
 - **An execution gate stays as the policy layer and the backstop.** It applies `:hold` policies. It reads the queue table, so on plain queues retry backoffs and expired visibility timeouts can't reorder a partition.
-- **Chain options are checked at compile time.** A mistyped option fails the worker's compilation instead of failing at the first insert or being silently ignored.
+- **Chain options are checked at compile time.** A mistyped option fails the worker's compilation.
 
 ## Wake-ups
 
@@ -92,7 +92,7 @@ The decisions behind PgQueue and why it was built this way, grouped by concern. 
 
 `PgQueue.Extension`
 
-- **Libraries plug in, and the queue knows nothing about them.** An extension can add supervised children, LISTEN channels and pruning work. Its workers can react to a final discard with `on_discard/2`. Anything beyond jobs lives in such libraries, which keeps pgqueue a plain job queue.
+- **Libraries plug in, and the queue knows nothing about them.** An extension can add supervised children, LISTEN channels and pruning work. Its workers can react to a final discard with `on_discard/2`.
 - **Encoding and table names are public:** `encode/1`, `decode/2`, `queue_table/1` and `archive_table/1`, for extensions that enqueue or query on their own.
 
 ## Testing
