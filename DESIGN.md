@@ -1,12 +1,6 @@
 # PgQueue design
 
-The decisions behind PgQueue and the reasons for them, grouped by concern.
-
-## Packaging and configuration
-
-- **A pure library.** The host adds `PgQueue.child_specs/0` after its repo and names that repo in config, as a runtime atom, so pgqueue has no compile dependency on the host. (`PgQueue`, `PgQueue.Config`)
-- **Few dependencies:** `ecto_sql`, `postgrex`, `jason` and `telemetry`, all already in a typical Ecto app. (`mix.exs`)
-- **The repo is configured through app env, not `start_link` opts.** The notifier builds its LISTEN connection from `repo.config/0`, which never sees `start_link` opts. (`PgQueue.Notifier`)
+What each module is responsible for, then the decisions behind PgQueue's design.
 
 ## Responsibilities
 
@@ -34,7 +28,17 @@ The decisions behind PgQueue and the reasons for them, grouped by concern.
 | `PgQueue.Extension` | The behaviour a library implements to plug in |
 | `PgQueue.Testing` | Test helpers: switching testing modes and asserting on enqueued jobs |
 
-## Storage: pgmq
+## Design decisions
+
+Grouped by concern. Each decision gives its reason and ends with the modules behind it.
+
+### Packaging and configuration
+
+- **A pure library.** The host adds `PgQueue.child_specs/0` after its repo and names that repo in config, as a runtime atom, so pgqueue has no compile dependency on the host. (`PgQueue`, `PgQueue.Config`)
+- **Few dependencies:** `ecto_sql`, `postgrex`, `jason` and `telemetry`, all already in a typical Ecto app. (`mix.exs`)
+- **The repo is configured through app env, not `start_link` opts.** The notifier builds its LISTEN connection from `repo.config/0`, which never sees `start_link` opts. (`PgQueue.Notifier`)
+
+### Storage: pgmq
 
 - **pgmq does the queueing.** pgmq handles claiming (`FOR UPDATE SKIP LOCKED`), the visibility timeout and the delivery count (`read_ct`). `PgQueue.Pgmq` adds only what pgmq lacks: an Oban-style `status` and `meta` stamped on the archived row, and `snooze` (`set_vt` plus a `read_ct` rollback). (`PgQueue.Pgmq`)
 - **pgmq is vendored as pure SQL.** It installs without `CREATE EXTENSION`, so it runs on a stock Postgres image. The installer splits the script into statements itself, because Ecto's Postgres adapter runs one statement per query. The install is atomic and idempotent, and runs from a migration or on its own. (`PgQueue.Migration`, `mix pgqueue.install`)
@@ -42,7 +46,7 @@ The decisions behind PgQueue and the reasons for them, grouped by concern.
 - **Acks report whether they removed the message.** `delete/3` and `archive/5` return that, so a caller acking inside its own transaction can roll back when another execution got there first. (`PgQueue.Pgmq`)
 - **Frequent statements are prepared.** Claiming, sending and acking run as named prepared statements, one round trip each instead of two. Behind a pooler in transaction mode, which can't keep prepared statements, `prepared_statements: false` turns this off. (`PgQueue.Pgmq`)
 
-## Queues
+### Queues
 
 - **Configured queues are created at boot.** This happens synchronously, before any producer or the notifier starts, because pgmq can't send to a queue that doesn't exist. Listing queues in a migration is optional. (`PgQueue.Initializer`, `PgQueue`, `PgQueue.Migration`)
 - **Runtime queues are matched by prefix, never created by pgqueue.** A `prefix:` entry covers queues created after boot (one per tenant, workflow or integration). Their owner may drop one at any moment, and creating it again would bring it back for good. So discovery starts a queue only if it exists. (`PgQueue.Queues`, `PgQueue.Discovery`)
@@ -50,7 +54,7 @@ The decisions behind PgQueue and the reasons for them, grouped by concern.
 - **Each runtime queue has its own restart budget.** One that keeps crashing stops alone, and the next scan starts it again. (`PgQueue.Discovery`, `PgQueue.RuntimeQueues`)
 - **Reads on a missing queue return nothing.** A dropped queue's producer just idles until discovery stops it. (`PgQueue.Pgmq`, `PgQueue.Producer`)
 
-## Delivery and execution
+### Delivery and execution
 
 - **Enqueueing can join the caller's transaction.** `insert/3,4` and `insert_all/3,4` are `Ecto.Multi` steps, so jobs commit with the rest of the work or not at all. `insert_all/2` batches only runs of consecutive jobs that share a queue and a delay, so each queue's ids follow the order given, which chains rely on. (`PgQueue`)
 - **Delivery is at least once.** A claimed message stays invisible for its queue's `job_timeout`, set globally or per queue entry (in ms; `:infinity` claims it for 3 days). (`PgQueue.Producer`, `PgQueue.Queues`)
@@ -60,7 +64,7 @@ The decisions behind PgQueue and the reasons for them, grouped by concern.
 - **Failures mean "try again later", never a crash.** A failed read counts as an empty read. A crash would only use up a supervisor's restart budget, and for a configured queue that budget is the host's. (`PgQueue.Producer`)
 - **Finished jobs are archived, then pruned** after `prune_max_age`. (`PgQueue.Pruner`)
 
-## Job semantics
+### Job semantics
 
 - **The API copies Oban's on purpose.** It has `use PgQueue.Worker`, `new/2`, `max_attempts`, and `perform/1` returning `:ok | {:error, _} | {:cancel, _} | {:discard, _} | {:snooze, _}`. Moving off Oban is mostly renames. (`PgQueue.Worker`, `PgQueue.Job`)
 - **Attempts are pgmq's `read_ct`.** Retries back off exponentially with jitter, set by a per-worker `backoff:` shape or `backoff/1`. A snooze rolls `read_ct` back, so it doesn't count as an attempt. (`PgQueue`, `PgQueue.Worker`, `PgQueue.Pgmq`)
@@ -69,18 +73,18 @@ The decisions behind PgQueue and the reasons for them, grouped by concern.
 - **`on_discard/2` runs before the final ack.** If it raises, the message stays claimed and is delivered again. (`PgQueue`, `PgQueue.Worker`)
 - **Poison messages never crash a claimer.** An unknown worker name (renamed, or one only newer nodes have during a rolling deploy) fails through the normal retry path, so a newer node can still pick the job up. A message that can't be decoded at all is archived `discarded` when it is claimed. Dispatch then wakes itself, so a batch of poison messages doesn't leave capacity idle until the next poll. (`PgQueue`, `PgQueue.Producer`)
 
-## Ordering
+### Ordering
 
 - **Per-partition FIFO uses pgmq's FIFO machinery.** A chained job carries pgmq's `x-pgmq-group` header for its partition. On a `fifo: true` queue, the producer claims with `read_grouped_head`, which takes one in-flight message per group. Keep fifo queues for chains only: plain workers all share the default group, so they would run one at a time. (`PgQueue.Chain`, `PgQueue.Pgmq`, `PgQueue.Producer`)
 - **An execution gate stays as the policy layer and the backstop.** It applies `:hold` policies. It reads the queue table, so on plain queues retry backoffs and expired visibility timeouts can't reorder a partition. (`PgQueue.Chain`, `PgQueue.Snooze`)
 - **Chain options are checked when the worker compiles.** (`PgQueue.Chain`)
 
-## Wake-ups
+### Wake-ups
 
 - **Polling is the source of truth; LISTEN/NOTIFY is an opt-in speed-up.** With `notify: true`, pgmq's throttled per-queue insert trigger and explicit wakes nudge the producer, so jobs start within milliseconds. A lost notify costs at most one poll interval. (`PgQueue.Notifier`, `PgQueue.Producer`)
 - **The notifier repairs its own triggers.** A crash or failover empties pgmq's unlogged throttle table. So once a minute, one query finds covered queues that lost their trigger or throttle row and turns notify back on for them. The notifier also nudges each producer once its LISTEN starts, for jobs inserted before the trigger existed. (`PgQueue.Notifier`, `PgQueue.Pgmq`)
 
-## Scheduling
+### Scheduling
 
 - **Every node schedules, and the database picks the winner.** Each minute, for each due entry, every node claims the minute in `cron_enqueuing` with an upsert and enqueues the entry's job in the same transaction. Concurrent schedulers queue up on the row lock, and the losers enqueue nothing. A failed send rolls the claim back, so another node can still take the minute. With no leader, any node can die without stopping the schedule. (`PgQueue.Cron`)
 - **The scheduled job is the entry's own worker job.** So the worker's timeout, backoff, `on_discard/2`, telemetry, `worker_logs` and chain group all apply, and retries and snoozes run normally. As in Oban, two minutes' runs can overlap. (`PgQueue.Cron`)
@@ -88,19 +92,19 @@ The decisions behind PgQueue and the reasons for them, grouped by concern.
 - **Missed minutes are skipped, not caught up.** Expressions follow POSIX cron: when both day fields are restricted, a day matching either one runs (unlike Oban). (`PgQueue.Cron`, `PgQueue.Cron.Expression`)
 - **A library can run its own scheduler** (`{PgQueue.Cron, name:, crontab:}`) instead of adding to the host's crontab. (`PgQueue.Cron`)
 
-## Observability
+### Observability
 
 - **Telemetry is always on.** It uses Oban's event shape (`[:pgqueue, :job, :start | :stop | :exception]`), emitted from the job's own process. (`PgQueue`)
 - **`worker_logs` stores names, never data.** Each non-ok result or raise gets a row with the worker, queue, attempt, result kind, error kind and tenant code, but no error message or args, which may contain personal data. (`PgQueue.WorkerLog`)
 - **Logging a failure never fails the job.** The row is written after `perform/1` returns, in its own transaction (a savepoint inside the caller's), so a job's rollback can't erase it. A failed write is logged, not raised. (`PgQueue.WorkerLog`)
 - **Old rows are removed by dropping partitions.** On the 14th of each month a scheduled job drops every month before the current one and creates partitions for this year and next. (`PgQueue.WorkerLog.Maintenance`, `PgQueue.WorkerLog`)
 
-## Extensibility
+### Extensibility
 
 - **Libraries plug in, and the queue knows nothing about them.** An extension can add supervised children, LISTEN channels and pruning work. Its workers can react to a final discard with `on_discard/2`. (`PgQueue.Extension`, `PgQueue.Worker`)
 - **Encoding and table names are public:** `encode/1`, `decode/2`, `queue_table/1` and `archive_table/1`, for extensions that enqueue or query on their own. (`PgQueue`, `PgQueue.Pgmq`)
 
-## Testing
+### Testing
 
 - **Host tests need no running queue.** `testing: :inline` runs jobs at insert time. `:manual` keeps them for `assert_enqueued/1`. `drain_queue/2` runs a queue's jobs synchronously. (`PgQueue.Testing`, `PgQueue`)
 - **What the sandbox can't show runs as scripts.** The `scripts/real_*.exs` scripts cover committed transactions, real clocks, a live producer and notifier, and schedulers racing for the same minute, against a real database. Each script cleans up its rows before and after it runs, because the test suite shares that database. (`scripts/`)
