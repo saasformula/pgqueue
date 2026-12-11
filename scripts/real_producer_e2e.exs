@@ -13,6 +13,10 @@
 #   * LISTEN/NOTIFY pickup (PgQueue.Notifier) beating a deliberately slow poll
 #   * a PgQueue.Chain on a `fifo: true` queue: pgmq grouped-head claiming keeps
 #     each partition strictly in insertion order despite producer concurrency
+#   * a queue's heartbeat keeping a job claimed for as long as it runs, past
+#     its job_timeout, so it runs once
+#   * a producer shutting down mid-job: the job's message is visible again at
+#     once, as the same attempt, with a NOTIFY on the queue's channel
 #
 # Runs on STOCK Postgres: installs pgmq from the vendored pure-SQL file
 # (`PgQueue.Migration.install_pgmq/1`), so no `CREATE EXTENSION` is required. Run
@@ -96,7 +100,9 @@ queues = [
   :val_reclaim,
   :val_cancel,
   :val_notify,
-  :val_chain
+  :val_chain,
+  :val_heartbeat,
+  :val_release
 ]
 
 # Configure the repo through the application env (not start_link opts) so
@@ -306,6 +312,71 @@ try do
     "each partition ran strictly in insertion order (saw #{inspect(chain_order)})",
     k_order == ["c1", "c2", "c3", "c4"] and other_order == ["d1", "d2"] and
       count.(q, "completed") == 6
+  )
+
+  # 8. Heartbeat: a 2 s claim renewed every 500 ms keeps a 5 s job hidden for
+  # all of it, so no other claimer takes it, and it runs once.
+  IO.puts("-- heartbeat keeps a job claimed past its job_timeout (~5s) --")
+  q = :val_heartbeat
+  {:ok, %{id: hb_id}} = PgQueue.insert(Worker.new(%{"outcome" => "sleep", "ms" => 5_000}, queue: q))
+
+  with_producer.(q, [job_timeout: 2_000, heartbeat: 500], fn ->
+    wait_until.(fn -> match?([%{read_ct: 1}], Pgmq.list(q)) end, 5_000)
+    Process.sleep(3_500)
+
+    check.(
+      "3.5 s into a job with a 2 s claim, nobody else can claim it",
+      Pgmq.read(q, 1, 1) == []
+    )
+
+    wait_until.(fn -> count.(q, "completed") == 1 end, 10_000)
+  end)
+
+  check.(
+    "the job completed on its first and only claim",
+    match?([%{msg_id: ^hb_id, read_ct: 1, status: "completed"}], Pgmq.archived(q))
+  )
+
+  # 9. Shutdown release: a producer stopped mid-job makes the job's message
+  # visible at once, takes back its attempt and notifies the queue, though it
+  # was claimed for 10 minutes; another producer then runs it.
+  IO.puts("-- a producer shutting down releases its running job --")
+  q = :val_release
+  {:ok, listener} = Postgrex.Notifications.start_link(Repo.config())
+  {:ok, _ref} = Postgrex.Notifications.listen(listener, Pgmq.notify_channel(q))
+  {:ok, %{id: rel_id}} = PgQueue.insert(Worker.new(%{"outcome" => "sleep", "ms" => 1_500}, queue: q))
+  # The insert's own notification, if pgmq's insert trigger is on.
+  receive do: ({:notification, _, _, _, _} -> :ok), after: (500 -> :ok)
+
+  with_producer.(q, [job_timeout: 600_000], fn ->
+    wait_until.(fn -> match?([%{read_ct: 1}], Pgmq.list(q)) end, 5_000)
+    Process.sleep(300)
+  end)
+
+  notified =
+    receive do
+      {:notification, _, _, channel, _} -> channel == Pgmq.notify_channel(q)
+    after
+      2_000 -> false
+    end
+
+  check.("the queue was notified as the producer shut down", notified)
+
+  [released] = Pgmq.list(q)
+
+  check.(
+    "its message is visible again at once, as the same attempt",
+    released.msg_id == rel_id and released.read_ct == 0 and
+      DateTime.compare(released.vt, DateTime.utc_now()) != :gt
+  )
+
+  with_producer.(q, [job_timeout: 600_000], fn ->
+    wait_until.(fn -> count.(q, "completed") == 1 end, 5_000)
+  end)
+
+  check.(
+    "another producer ran it right away, as its first attempt",
+    match?([%{msg_id: ^rel_id, read_ct: 1, status: "completed"}], Pgmq.archived(q))
   )
 rescue
   e ->
