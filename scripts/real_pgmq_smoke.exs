@@ -109,7 +109,7 @@ try do
     Pgmq.read(q, 30, 10) == []
   )
 
-  :ok = Pgmq.delete(q, id1)
+  true = Pgmq.delete(q, id1)
 
   check.(
     "delete/2 removes a message without archiving",
