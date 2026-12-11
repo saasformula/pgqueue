@@ -8,7 +8,7 @@ The decisions behind PgQueue and the reasons for them, grouped by concern.
 
 - **A pure library.** The host adds `PgQueue.child_specs/0` after its repo and names that repo in config, as a runtime atom, so pgqueue has no compile dependency on the host.
 - **Few dependencies:** `ecto_sql`, `postgrex`, `jason` and `telemetry`, all already in a typical Ecto app.
-- **Config comes from app env and is read in one place.** `PgQueue.Config` holds every default. A GenServer option that is left out falls back to the configured value, so a process started by hand still follows the host's config. The repo's own settings must come from app env too, not `start_link` opts: the notifier builds its LISTEN connection from `repo.config/0`, which never sees them.
+- **The repo is configured through app env, not `start_link` opts.** The notifier builds its LISTEN connection from `repo.config/0`, which never sees `start_link` opts.
 
 ## Storage: pgmq
 
