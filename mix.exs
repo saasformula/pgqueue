@@ -1,16 +1,27 @@
 defmodule PgQueue.MixProject do
   use Mix.Project
 
+  @version "0.1.0"
+  @source_url "https://github.com/saasformula/pgqueue"
+
   def project do
     [
       app: :pgqueue,
-      version: "0.1.0",
+      version: @version,
       elixir: "~> 1.20",
       elixirc_paths: elixirc_paths(Mix.env()),
-      elixirc_options: [warnings_as_errors: true],
+      # Strict only in this repo: a host compiles pgqueue as a dependency in
+      # :prod, where a warning a newer Elixir adds must not fail its build.
+      elixirc_options: [warnings_as_errors: Mix.env() in [:dev, :test]],
       start_permanent: Mix.env() == :prod,
       aliases: aliases(),
-      deps: deps()
+      deps: deps(),
+      description: description(),
+      package: package(),
+      name: "PgQueue",
+      source_url: @source_url,
+      homepage_url: @source_url,
+      docs: docs()
     ]
   end
 
@@ -42,7 +53,49 @@ defmodule PgQueue.MixProject do
       # required here — `PgQueue.Pgmq` matches `%Postgrex.Error{}` directly.
       {:postgrex, "~> 0.22"},
       {:jason, "~> 1.4"},
-      {:telemetry, "~> 1.0"}
+      {:telemetry, "~> 1.0"},
+      {:ex_doc, "~> 0.40", only: :dev, runtime: false}
+    ]
+  end
+
+  defp description do
+    "Background jobs for Elixir backed by pgmq on stock PostgreSQL: Oban-style " <>
+      "workers, retries, FIFO chains, cron and LISTEN/NOTIFY wake-ups, with no " <>
+      "Postgres extension to install."
+  end
+
+  # `priv/` carries the vendored pgmq install SQL and its license.
+  defp package do
+    [
+      licenses: ["Apache-2.0"],
+      links: %{
+        "GitHub" => @source_url,
+        "Changelog" => "#{@source_url}/blob/main/CHANGELOG.md",
+        "pgmq" => "https://github.com/pgmq/pgmq"
+      },
+      files: ~w(lib priv .formatter.exs mix.exs README.md CHANGELOG.md LICENSE)
+    ]
+  end
+
+  defp docs do
+    [
+      main: "readme",
+      source_ref: "v#{@version}",
+      extras: ["README.md", "CHANGELOG.md", "LICENSE"],
+      groups_for_modules: [
+        Jobs: [PgQueue, PgQueue.Worker, PgQueue.Job, PgQueue.Chain, PgQueue.Snooze],
+        Scheduling: [PgQueue.Cron, PgQueue.Cron.Expression],
+        "Queues and runtime": [
+          PgQueue.Discovery,
+          PgQueue.Producer,
+          PgQueue.Notifier,
+          PgQueue.Pruner,
+          PgQueue.Initializer
+        ],
+        Database: [PgQueue.Pgmq, PgQueue.Migration, PgQueue.WorkerLog],
+        "Configuration and extension": [PgQueue.Config, PgQueue.Extension],
+        Testing: [PgQueue.Testing]
+      ]
     ]
   end
 end

@@ -1,0 +1,24 @@
+# Changelog
+
+All notable changes to this project are documented here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
+follows [Semantic Versioning](https://semver.org/).
+
+## [0.1.0] - Unreleased
+
+First release on hex.pm.
+
+- Oban-style workers (`PgQueue.Worker`) backed by pgmq, running on stock
+  PostgreSQL from a vendored pure-SQL pgmq install (no `CREATE EXTENSION`).
+- Retries with backoff, per-attempt timeouts, `{:cancel, _}`, `{:discard, _}`
+  and attempt-neutral `{:snooze, _}`; archive or delete on completion
+  (`ack:`).
+- Strict per-partition FIFO chains (`PgQueue.Chain`) on `fifo: true` queues.
+- Runtime queues discovered by name prefix (`PgQueue.Discovery`).
+- LISTEN/NOTIFY wake-ups with polling as a fallback (`PgQueue.Notifier`).
+- Cron scheduling with one run per minute across nodes (`PgQueue.Cron`).
+- Telemetry events per job and a `worker_logs` failure table, partitioned by
+  month.
+- Inline and manual test modes with `assert_enqueued` helpers.
+
+[0.1.0]: https://github.com/saasformula/pgqueue/releases/tag/v0.1.0
