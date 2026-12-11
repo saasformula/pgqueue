@@ -59,13 +59,8 @@ end
 
 defmodule PgQueue.AckTest do
   @moduledoc """
-  Covers the per-job acknowledgement setting: a completed job's message is
-  archived by default, deleted when the job carries `ack: :delete`, or left to
-  its worker under `ack: :ignore` — set on the worker or per job, carried in
-  the message, and read from the claimed job. A cancelled or discarded job is
-  archived whatever its ack. Retries, snoozes and the `on_discard/2` ordering
-  are unchanged, and a message that cannot be decoded is archived whatever it
-  asks for.
+  Covers `:ack`: a completed job's message is archived, deleted or left to its
+  worker; a cancelled, discarded or undecodable one is always archived.
   """
   use PgQueue.QueueCase, async: false
 
