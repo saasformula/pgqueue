@@ -1,0 +1,113 @@
+defmodule PgQueue.ProducerTest.BlockingWorker do
+  @moduledoc false
+  use PgQueue.Worker, queue: :producer_refills, max_attempts: 1
+
+  @impl true
+  def perform(%PgQueue.Job{}) do
+    send(:pg_queue_producer_test, {:running, self()})
+
+    receive do
+      :continue -> :ok
+    end
+  end
+end
+
+defmodule PgQueue.ProducerTest do
+  @moduledoc """
+  How `PgQueue.Producer` refills the slots its finished jobs give back.
+  """
+  use PgQueue.QueueCase, async: false
+
+  @moduletag :capture_log
+
+  import PgQueue.Testing, only: [with_testing_mode: 2]
+
+  alias PgQueue.Pgmq
+  alias PgQueue.Producer
+  alias PgQueue.ProducerTest.BlockingWorker
+
+  @queue :producer_refills
+
+  setup do
+    Pgmq.create(@queue)
+    Process.register(self(), :pg_queue_producer_test)
+    start_supervised!({Task.Supervisor, name: PgQueue.TaskSupervisor})
+    start_supervised!({Registry, keys: :unique, name: PgQueue.Registry})
+    :ok
+  end
+
+  describe "jobs that finish while the producer is busy" do
+    test "refill their slots with one read, not one read each" do
+      with_testing_mode(:manual, fn ->
+        for _ <- 1..6, do: {:ok, _} = PgQueue.insert(BlockingWorker.new(%{}))
+      end)
+
+      producer =
+        start_supervised!(
+          {Producer, queue: @queue, concurrency: 3, poll_interval: 60_000, job_timeout: 60}
+        )
+
+      first = for _ <- 1..3, do: assert_running()
+
+      # Hold the producer while all three jobs finish, so their results wait
+      # in its inbox together: the state a busy producer is in under load.
+      :sys.suspend(producer)
+      Enum.each(first, &send(&1, :continue))
+      wait_for_results(producer, 3)
+
+      report_reads()
+      :sys.resume(producer)
+
+      for _ <- 1..3, do: assert_running()
+
+      # The three jobs above started from one read. Any wake-up still queued
+      # behind it is handled before this call returns, so every read the
+      # producer made has been reported by now.
+      :sys.get_state(producer)
+
+      assert_received {:read, 3}
+      refute_received {:read, _}
+    end
+  end
+
+  defp assert_running do
+    assert_receive {:running, pid}, 5_000
+    pid
+  end
+
+  # Spins until `count` finished jobs' results sit in the producer's inbox.
+  # A result is `{ref, outcome}`; the `:DOWN` that follows it is a 5-tuple.
+  defp wait_for_results(producer, count) do
+    {:messages, messages} = Process.info(producer, :messages)
+
+    if Enum.count(messages, &match?({ref, _} when is_reference(ref), &1)) >= count do
+      :ok
+    else
+      Process.sleep(5)
+      wait_for_results(producer, count)
+    end
+  end
+
+  # Sends this test `{:read, qty}` for every `pgmq.read` on the queue, from
+  # the repo's query telemetry (run in the querying process: the producer).
+  defp report_reads do
+    id = "pgqueue-producer-test-#{System.unique_integer()}"
+
+    :telemetry.attach(
+      id,
+      [:pg_queue, :test_repo, :query],
+      &__MODULE__.report_read/4,
+      %{test: self(), queue: to_string(@queue)}
+    )
+
+    on_exit(fn -> :telemetry.detach(id) end)
+  end
+
+  @doc false
+  def report_read(_event, _measurements, %{query: query, params: [queue, _vt, qty]}, config)
+      when queue == config.queue do
+    if query =~ "pgmq.read(", do: send(config.test, {:read, qty})
+  end
+
+  def report_read(_event, _measurements, _metadata, _config), do: :ok
+end
