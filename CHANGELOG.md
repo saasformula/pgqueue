@@ -6,7 +6,7 @@ follows [Semantic Versioning](https://semver.org/).
 
 ## [0.1.0] - Unreleased
 
-First release on hex.pm.
+First release on hex.pm. Requires Elixir 1.18 or later.
 
 - Oban-style workers (`PgQueue.Worker`) backed by pgmq, running on stock
   PostgreSQL from a vendored pure-SQL pgmq install (no `CREATE EXTENSION`).

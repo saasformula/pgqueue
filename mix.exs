@@ -8,7 +8,7 @@ defmodule PgQueue.MixProject do
     [
       app: :pgqueue,
       version: @version,
-      elixir: "~> 1.20",
+      elixir: "~> 1.18",
       elixirc_paths: elixirc_paths(Mix.env()),
       # Strict only in this repo: a host compiles pgqueue as a dependency in
       # :prod, where a warning a newer Elixir adds must not fail its build.
