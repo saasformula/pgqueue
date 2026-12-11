@@ -47,10 +47,13 @@ defmodule PgQueue.Unique do
       even `period: :infinity`: past `prune_max_age` the job is gone and no
       longer counts, as with Oban's pruner. A job whose outcome is still
       being recorded counts whatever it turns out to be.
-    * A job acknowledged with `ack: :delete` leaves nothing behind, so
-      `:states` that count finished jobs need the default `ack: :archive`:
-      `use PgQueue.Worker` and `new/2` raise on the combination, and
-      `states: :incomplete` works with either.
+    * A job that completes under `ack: :delete` or `ack: :ignore` leaves
+      no archive row (a cancelled or discarded one is always archived), so
+      `:states` that count completed jobs (`:successful`, the default, and
+      `:all`) need the default `ack: :archive`: `use PgQueue.Worker` and
+      `new/2` raise on the combination. `states: :incomplete`, or a list
+      adding only `:cancelled` and `:discarded` to the queued states, works
+      with any `ack`.
     * Only jobs enqueued with a key count: a job enqueued without `unique:`
       is nobody's duplicate, and changing a worker's `:fields` or `:keys`
       changes its keys.
@@ -311,13 +314,18 @@ defmodule PgQueue.Unique do
 
   defp timestamp!(timestamp), do: invalid!(:timestamp, ":inserted_at", timestamp)
 
-  # A finished job that was deleted cannot be compared with.
-  defp check_ack!(%{finished: [_ | _] = finished}, :delete) do
-    invalid!(
-      "states that count finished jobs (#{Enum.join(finished, ", ")}) need ack: :archive, " <>
-        "since a job acknowledged with ack: :delete leaves nothing to compare with; " <>
-        "use states: :incomplete with ack: :delete"
-    )
+  # A job completed under `:delete` or `:ignore` leaves no archive row to
+  # compare with; cancelled and discarded ones are archived under any ack.
+  defp check_ack!(%{finished: finished} = unique, ack) when ack in [:delete, :ignore] do
+    if "completed" in finished do
+      invalid!(
+        "states that count completed jobs need ack: :archive, since a job completed " <>
+          "under ack: #{inspect(ack)} leaves nothing to compare with; use states: :incomplete, " <>
+          "or add only :cancelled and :discarded to the queued states"
+      )
+    end
+
+    unique
   end
 
   defp check_ack!(unique, _ack), do: unique

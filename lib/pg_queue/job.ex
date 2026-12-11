@@ -51,5 +51,5 @@ defmodule PgQueue.Job do
           conflict?: boolean()
         }
 
-  @type ack :: :archive | :delete
+  @type ack :: :archive | :delete | :ignore
 end

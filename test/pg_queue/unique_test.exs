@@ -119,6 +119,8 @@ defmodule PgQueue.UniqueTest do
   alias PgQueue.UniqueTest.SuccessfulWorker
 
   @queue :uniques
+  # What an explicit `states:` list must name: a queued job always counts.
+  @queued_states [:scheduled, :available, :executing, :retryable]
 
   setup do
     Pgmq.create(@queue)
@@ -199,12 +201,21 @@ defmodule PgQueue.UniqueTest do
       end
     end
 
-    test "states that count finished jobs need jobs that are archived" do
-      assert_raise ArgumentError, ~r/need ack: :archive/, fn ->
-        Unique.normalize!(true, :delete)
+    test "states that count completed jobs need completed jobs to be archived" do
+      for ack <- [:delete, :ignore],
+          states <- [:successful, :all, @queued_states ++ [:completed]] do
+        assert_raise ArgumentError, ~r/need ack: :archive/, fn ->
+          Unique.normalize!([states: states], ack)
+        end
       end
 
-      assert %{finished: []} = Unique.normalize!([states: :incomplete], :delete)
+      for ack <- [:delete, :ignore] do
+        assert %{finished: []} = Unique.normalize!([states: :incomplete], ack)
+
+        # Cancelled and discarded jobs are archived whatever their ack.
+        assert %{finished: ["cancelled", "discarded"]} =
+                 Unique.normalize!([states: @queued_states ++ [:cancelled, :discarded]], ack)
+      end
     end
   end
 
@@ -230,6 +241,10 @@ defmodule PgQueue.UniqueTest do
 
       assert_raise ArgumentError, ~r/need ack: :archive/, fn ->
         DeleteWorker.new(%{}, unique: true)
+      end
+
+      assert_raise ArgumentError, ~r/ack: :ignore/, fn ->
+        SuccessfulWorker.new(%{}, ack: :ignore)
       end
     end
 
@@ -432,6 +447,17 @@ defmodule PgQueue.UniqueTest do
       assert %{completed: 1} = PgQueue.drain_queue(@queue)
       assert Pgmq.archived(@queue) == []
       assert {:ok, %{conflict?: false}} = enqueue(DeleteWorker.new(%{n: 1}))
+    end
+
+    test "of a discarded job under ack: :delete stays in the archive, holding the key" do
+      unique = [period: :infinity, states: @queued_states ++ [:discarded]]
+      {:ok, %{id: id}} = enqueue(DeleteWorker.new(%{outcome: "discard"}, unique: unique))
+
+      assert %{discarded: 1} = PgQueue.drain_queue(@queue)
+      assert [%{msg_id: ^id}] = Pgmq.archived(@queue)
+
+      assert {:ok, %{id: ^id, conflict?: true}} =
+               enqueue(DeleteWorker.new(%{outcome: "discard"}, unique: unique))
     end
 
     test "compares only the args in :keys" do
