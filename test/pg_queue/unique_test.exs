@@ -445,10 +445,10 @@ defmodule PgQueue.UniqueTest do
 
     test "runs in the caller's transaction" do
       {:ok, {first, second}} =
-        TestRepo.transaction(fn ->
+        TestRepo.transact(fn ->
           {:ok, first} = enqueue(SuccessfulWorker.new(%{n: 1}))
           {:ok, second} = enqueue(SuccessfulWorker.new(%{n: 1}))
-          {first, second}
+          {:ok, {first, second}}
         end)
 
       assert %Job{conflict?: false, id: id} = first
@@ -457,9 +457,9 @@ defmodule PgQueue.UniqueTest do
 
     test "is rolled back with the caller's transaction, key and all" do
       assert {:error, :rolled_back} =
-               TestRepo.transaction(fn ->
+               TestRepo.transact(fn ->
                  {:ok, _job} = enqueue(SuccessfulWorker.new(%{n: 1}))
-                 TestRepo.rollback(:rolled_back)
+                 {:error, :rolled_back}
                end)
 
       assert Pgmq.list(@queue) == []
@@ -568,7 +568,7 @@ defmodule PgQueue.UniqueTest do
 
       # In a transaction of its own: the failed statement aborts it, not the test's.
       assert_raise ArgumentError, ~r/has no index for unique jobs.*PgQueue.Pgmq.create/s, fn ->
-        TestRepo.transaction(fn -> enqueue(job) end)
+        TestRepo.transact(fn -> {:ok, enqueue(job)} end)
       end
 
       :ok = Pgmq.create(:uniques_bare)
@@ -587,7 +587,7 @@ defmodule PgQueue.UniqueTest do
       {:ok, %{conflict?: false}} = enqueue(SuccessfulWorker.new(%{outcome: "discard"}))
 
       assert_raise Postgrex.Error, ~r/unique_violation|duplicate key/, fn ->
-        TestRepo.transaction(fn -> Pgmq.requeue_archived(@queue, id, %{"worker" => "x"}) end)
+        TestRepo.transact(fn -> {:ok, Pgmq.requeue_archived(@queue, id, %{"worker" => "x"})} end)
       end
     end
   end

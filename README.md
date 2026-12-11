@@ -66,8 +66,12 @@ First adopter: `helpdesk`, which replaced its Oban instance with `PgQueue`.
 
    A queue is `name: concurrency`, or `name: [concurrency: n, fifo: true]`
    for strict-FIFO claiming — dedicate `fifo` queues to `PgQueue.Chain`
-   workloads. Any entry may also set `poll_interval`, overriding the global
-   one. Other keys: `notify_throttle_ms` (default 250), `queue_scan_interval`
+   workloads. Any entry may also set `poll_interval` and `job_timeout` (how
+   long a claimed job stays hidden from other claimers: ms, or `:infinity`,
+   the default 3-day claim), each overriding the global one for that queue:
+   `layouts: [concurrency: 2, job_timeout: :timer.minutes(5)]` claims a dead
+   runner's job again within 5 minutes. Other keys: `notify_throttle_ms`
+   (default 250), `queue_scan_interval`
    (see below), `crontab` and `timezone` (see "Scheduled jobs"), `extensions`
    (see below), `testing` (`:inline` / `:manual`),
    `db_worker_logs` (default `true`, see "Telemetry and worker_logs") and

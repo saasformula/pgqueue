@@ -901,7 +901,7 @@ defmodule PgQueue.Pgmq do
     if repo.in_transaction?() do
       fun.()
     else
-      {:ok, result} = repo.transaction(fun)
+      {:ok, result} = repo.transact(fn -> {:ok, fun.()} end)
       result
     end
   end

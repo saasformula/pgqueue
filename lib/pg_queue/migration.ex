@@ -139,20 +139,22 @@ defmodule PgQueue.Migration do
   @spec install_pgmq(module()) :: :ok
   def install_pgmq(repo) do
     {:ok, _} =
-      repo.transaction(
+      repo.transact(
         fn ->
-          if pgmq_installed?(repo) do
-            :already_installed
-          else
-            pgmq_sql()
-            |> split_statements()
-            |> Enum.each(&repo.query!(&1, [], timeout: 60_000))
+          install =
+            if pgmq_installed?(repo) do
+              :already_installed
+            else
+              pgmq_sql()
+              |> split_statements()
+              |> Enum.each(&repo.query!(&1, [], timeout: 60_000))
 
-            :installed
-          end
+              :installed
+            end
 
           # pgqueue's own tables, idempotent so existing installs get them too.
           Enum.each(PgQueue.Cron.create_sql(), &repo.query!/1)
+          {:ok, install}
         end,
         timeout: 300_000
       )

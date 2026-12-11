@@ -176,12 +176,12 @@ defmodule PgQueue.Cron do
     job = entry.worker.new(entry.args, entry.opts)
 
     {:ok, enqueued} =
-      repo.transaction(fn ->
+      repo.transact(fn ->
         if claim?(repo, entry.key, tick) do
           {:ok, job} = PgQueue.insert(job)
-          [job]
+          {:ok, [job]}
         else
-          []
+          {:ok, []}
         end
       end)
 

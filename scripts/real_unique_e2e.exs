@@ -133,13 +133,13 @@ hold = fn fun ->
 
   task =
     Task.async(fn ->
-      Repo.transaction(fn ->
+      Repo.transact(fn ->
         result = fun.()
         send(parent, {:held, self()})
 
         receive do
-          :commit -> result
-          :rollback -> Repo.rollback(:rolled_back)
+          :commit -> {:ok, result}
+          :rollback -> {:error, :rolled_back}
         end
       end)
     end)

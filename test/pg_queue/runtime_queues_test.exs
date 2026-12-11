@@ -40,7 +40,8 @@ defmodule PgQueue.RuntimeQueuesTest do
         Queues.parse!([
           {:default, 10},
           {:rtq, [prefix: "rtq_", concurrency: 5]},
-          {:rtq_big, [prefix: "rtq_big_", concurrency: 8, poll_interval: 30_000]},
+          {:rtq_big,
+           [prefix: "rtq_big_", concurrency: 8, poll_interval: 30_000, job_timeout: 300_000]},
           {"rtq_one", 2}
         ])
 
@@ -50,11 +51,12 @@ defmodule PgQueue.RuntimeQueuesTest do
       assert Queues.prefix_match(queues, "rtq_two") == [
                concurrency: 5,
                fifo: false,
-               poll_interval: nil
+               poll_interval: nil,
+               job_timeout: nil
              ]
 
       assert Queues.prefix_match(queues, "rtq_big_x") ==
-               [concurrency: 8, fifo: false, poll_interval: 30_000]
+               [concurrency: 8, fifo: false, poll_interval: 30_000, job_timeout: 300_000]
 
       assert Queues.prefix_match(queues, "other") == nil
     end
@@ -74,8 +76,10 @@ defmodule PgQueue.RuntimeQueuesTest do
     test "a concurrency of 0 is a queue that is provisioned but never claimed" do
       queues = Queues.parse!(default: 0, mailers: [concurrency: 0])
 
-      assert [default: [concurrency: 0, fifo: false, poll_interval: nil], mailers: _] =
-               queues.exact
+      assert [
+               default: [concurrency: 0, fifo: false, poll_interval: nil, job_timeout: nil],
+               mailers: _
+             ] = queues.exact
 
       assert_raise ArgumentError, ~r/invalid queue entry :default/, fn ->
         Queues.parse!(default: -1)
@@ -120,6 +124,53 @@ defmodule PgQueue.RuntimeQueuesTest do
         assert polls == %{default: 7_000, mailers: 1_000}
       end)
     end
+
+    test "an entry's job_timeout is kept, and nil when the entry leaves it out" do
+      queues =
+        Queues.parse!(
+          default: 10,
+          mailers: [concurrency: 2],
+          layouts: [concurrency: 2, job_timeout: 300_000],
+          helpdesk: [concurrency: 1, job_timeout: :infinity],
+          wf: [prefix: "wf_abc", concurrency: 2, job_timeout: 300_000],
+          rtq: [prefix: "rtq_", concurrency: 2]
+        )
+
+      timeouts = for {queue, opts} <- queues.exact, into: %{}, do: {queue, opts[:job_timeout]}
+
+      assert timeouts == %{default: nil, mailers: nil, layouts: 300_000, helpdesk: :infinity}
+      assert Queues.prefix_match(queues, "wf_abc_1")[:job_timeout] == 300_000
+      assert Queues.prefix_match(queues, "rtq_1")[:job_timeout] == nil
+    end
+
+    test "a job_timeout must be a positive integer or :infinity" do
+      for timeout <- [0, -1, 1.5, "300000", :forever] do
+        assert_raise ArgumentError,
+                     ~r/invalid queue entry :layouts: :job_timeout must be a positive integer/,
+                     fn -> Queues.parse!(layouts: [concurrency: 2, job_timeout: timeout]) end
+
+        assert_raise ArgumentError, ~r/invalid queue entry :wf: :job_timeout/, fn ->
+          Queues.parse!(wf: [prefix: "wf_", job_timeout: timeout])
+        end
+      end
+    end
+
+    test "an entry's job_timeout overrides the global one" do
+      config = [
+        queues: [layouts: [concurrency: 1, job_timeout: 300_000], mailers: 2],
+        job_timeout: :infinity,
+        testing: nil
+      ]
+
+      with_config(config, fn ->
+        timeouts =
+          for {Producer, opts} <- PgQueue.child_specs(),
+              into: %{},
+              do: {opts[:queue], opts[:job_timeout]}
+
+        assert timeouts == %{layouts: 300_000, mailers: :infinity}
+      end)
+    end
   end
 
   describe "PgQueue.Discovery" do
@@ -148,6 +199,19 @@ defmodule PgQueue.RuntimeQueuesTest do
       assert running() == ["rtq_a", "rtq_big_b"]
       assert %{concurrency: 3, poll_interval: 60_000} = producer_state("rtq_a")
       assert %{concurrency: 7, poll_interval: 45_000} = producer_state("rtq_big_b")
+    end
+
+    test "starts a queue with its prefix entry's job_timeout, else the global one" do
+      Enum.each(~w(rtq_a rtq_slow_b), &Pgmq.create/1)
+
+      # discovery_opts/2 sets the global job_timeout to 60.
+      start_discovery(
+        rtq: [prefix: "rtq_", concurrency: 1],
+        rtq_slow: [prefix: "rtq_slow_", concurrency: 1, job_timeout: 300_000]
+      )
+
+      assert %{job_timeout: 60} = producer_state("rtq_a")
+      assert %{job_timeout: 300_000} = producer_state("rtq_slow_b")
     end
 
     test "runs the jobs on a queue it started" do
