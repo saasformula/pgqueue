@@ -43,27 +43,24 @@ defmodule PgQueue.Worker do
 
   ## Acknowledgement
 
-  A finished job — completed, cancelled or discarded — is acknowledged by
-  archiving its message (`ack: :archive`, the default): it moves to the
-  queue's archive with its outcome, where `PgQueue.Pgmq.archived/1` reports
-  it until `prune_max_age` trims it. That archived message is the only record
-  of a plain job.
+  `:ack` decides what happens to a completed job's message:
 
-  A job whose record lives elsewhere, or whose payload should not be kept,
-  can have its message deleted instead:
+    * `:archive` (default) — moved to the queue's archive as `completed`,
+      listed by `PgQueue.Pgmq.archived/1` until `prune_max_age` trims it.
+    * `:delete` — deleted; nothing is kept.
+    * `:ignore` — left alone, for a worker that deletes its message in the
+      transaction that records its work. A message the worker didn't delete
+      is delivered again when its visibility timeout runs out.
+
+  Set it on the worker or per job:
 
       use PgQueue.Worker, queue: :events, ack: :delete
-
-      # or per job, in either direction:
-      MyWorker.new(args, ack: :delete)
       MyWorker.new(args, ack: :archive)
 
-  The setting travels in the message, so the queue reads it from the claimed
-  job and does not need the worker module to be loaded. Retries and snoozes
-  are unaffected, and `on_discard/2` still runs before the message is
-  acknowledged. A deleted job leaves nothing behind: `PgQueue.Pgmq.archived/1`
-  never lists it. A message that cannot be decoded into a job has no setting
-  to read and is always archived `discarded`, so it stays inspectable.
+  A cancelled or discarded job, including one that used up its
+  `max_attempts` and a message that cannot be decoded, is always archived
+  with its outcome. The setting travels in the message, so the queue needs no
+  worker module to apply it.
   """
 
   alias PgQueue.Job
@@ -87,7 +84,7 @@ defmodule PgQueue.Worker do
   @doc """
   Called when the queue gives up on the job — its last attempt failed,
   crashed, timed out, or its task died before acking — right before the
-  message is archived `discarded` (or deleted, under `ack: :delete`). For
+  message is archived `discarded`, whatever its `ack`. For
   bookkeeping a run could not do itself (an extension settling state it
   keeps for the job). Raising leaves the message claimed, so it is
   redelivered and the discard tried again. Not called for a job that returns
@@ -128,7 +125,7 @@ defmodule PgQueue.Worker do
         * `:meta` - a metadata map stored alongside the args
         * `:schedule_in` - seconds to delay before the job becomes runnable
         * `:ack` - override the worker's acknowledgement, `:archive` or
-          `:delete` (see "Acknowledgement" in `PgQueue.Worker`)
+          `:delete` or `:ignore` (see "Acknowledgement" in `PgQueue.Worker`)
       """
       @spec new(map(), keyword()) :: PgQueue.Job.t()
       def new(args, opts \\ []) when is_map(args) do
@@ -157,10 +154,11 @@ defmodule PgQueue.Worker do
 
   @doc false
   @spec validate_ack!(term()) :: PgQueue.Job.ack()
-  def validate_ack!(ack) when ack in [:archive, :delete], do: ack
+  def validate_ack!(ack) when ack in [:archive, :delete, :ignore], do: ack
 
   def validate_ack!(ack) do
-    raise ArgumentError, "PgQueue: :ack must be :archive or :delete, got: #{inspect(ack)}"
+    raise ArgumentError,
+          "PgQueue: :ack must be :archive, :delete or :ignore, got: #{inspect(ack)}"
   end
 
   @doc """

@@ -42,5 +42,5 @@ defmodule PgQueue.Job do
           meta: map()
         }
 
-  @type ack :: :archive | :delete
+  @type ack :: :archive | :delete | :ignore
 end
