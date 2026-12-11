@@ -16,8 +16,8 @@ The decisions behind PgQueue and the reasons for them, grouped by concern.
 | `PgQueue.Config` | Reading `config :pgqueue, PgQueue`, and every default |
 | `PgQueue.Pgmq` | Calls to pgmq's SQL functions, plus what pgmq lacks: the archive stamp, snooze, the queue-created notify and the notify triggers |
 | `PgQueue.Migration` | Installing the vendored pgmq and the `cron_enqueuing` table, creating and dropping queues, and creating `worker_logs` |
-| `PgQueue.Queues` (internal) | Parsing the `queues:` config into exact and prefix entries |
 | `PgQueue.Initializer` | Creating the configured queues at boot |
+| `PgQueue.Queues` (internal) | Parsing the `queues:` config into exact and prefix entries |
 | `PgQueue.Discovery` | Starting and stopping the runtime queues that match a prefix entry |
 | `PgQueue.RuntimeQueues` (internal) | Supervising the runtime queues and discovery, so discovery restarts after its queue supervisor |
 | `PgQueue.Producer` | Claiming one queue's jobs and running each in its own task, within the queue's concurrency |
