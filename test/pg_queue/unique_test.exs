@@ -469,6 +469,18 @@ defmodule PgQueue.UniqueTest do
       assert {:ok, %{conflict?: false}} = enqueue(KeysWorker.new(%{attempt_id: 8, note: "first"}))
     end
 
+    test "as an Ecto.Multi step, returns the holder of a held key" do
+      multi =
+        Ecto.Multi.new()
+        |> PgQueue.insert(:first, SuccessfulWorker.new(%{n: 1}))
+        |> PgQueue.insert(:second, fn _changes -> SuccessfulWorker.new(%{n: 1}) end)
+
+      assert {:ok, %{first: %Job{id: id, conflict?: false}, second: second}} =
+               with_testing_mode(:manual, fn -> TestRepo.transact(multi) end)
+
+      assert %Job{id: ^id, conflict?: true} = second
+    end
+
     test "runs in the caller's transaction" do
       {:ok, {first, second}} =
         TestRepo.transact(fn ->
