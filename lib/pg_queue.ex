@@ -576,14 +576,11 @@ defmodule PgQueue do
     :retried
   end
 
-  # A completed job is acknowledged as its `ack` says: its message is archived
-  # — the only record a plain job has — removed outright under `ack: :delete`,
-  # or left alone under `ack: :ignore`, whose worker removed it in the
-  # transaction that recorded its work. A cancelled or discarded job is always
-  # archived with its outcome, so a failure stays inspectable whatever the
-  # ack. Archiving and deleting are no-ops on a message that already left the
-  # queue (an extension archived it externally, or the producer's :DOWN
-  # fallback re-applies an outcome), so the first acknowledgement stands.
+  # Only a completed job follows its `ack`: archived, deleted, or left to its
+  # worker under `:ignore`. A cancelled or discarded job is always archived.
+  # Archiving and deleting are no-ops on a message already gone (an extension
+  # archived it, or the producer's :DOWN fallback re-applies an outcome), so
+  # the first acknowledgement stands.
   defp acknowledge(_queue, %Job{ack: :ignore}, _status, _meta), do: :ok
 
   defp acknowledge(queue, %Job{ack: :delete} = job, _status, _meta),
