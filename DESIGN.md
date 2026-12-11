@@ -8,6 +8,33 @@ The decisions behind PgQueue and the reasons for them, grouped by concern.
 - **Few dependencies:** `ecto_sql`, `postgrex`, `jason` and `telemetry`, all already in a typical Ecto app. (`mix.exs`)
 - **The repo is configured through app env, not `start_link` opts.** The notifier builds its LISTEN connection from `repo.config/0`, which never sees `start_link` opts. (`PgQueue.Notifier`)
 
+## Responsibilities
+
+| Module | Responsible for |
+|---|---|
+| `PgQueue` | The public API: enqueueing (`insert`, `insert_all` and their `Ecto.Multi` steps), running a claimed job and acking its outcome, `drain_queue/2`, telemetry, and `child_specs/0`, the tree the host supervises |
+| `PgQueue.Config` | Reading `config :pgqueue, PgQueue`, and every default |
+| `PgQueue.Pgmq` | Calls to pgmq's SQL functions, plus what pgmq lacks: the archive stamp, snooze, the queue-created notify and the notify triggers |
+| `PgQueue.Migration` | Installing the vendored pgmq and the `cron_enqueuing` table, creating and dropping queues, and creating `worker_logs` |
+| `mix pgqueue.install` | Installing pgmq outside a migration |
+| `PgQueue.Queues` (internal) | Parsing the `queues:` config into exact and prefix entries |
+| `PgQueue.Initializer` | Creating the configured queues at boot |
+| `PgQueue.Discovery` | Starting and stopping the runtime queues that match a prefix entry |
+| `PgQueue.RuntimeQueues` (internal) | Supervising the runtime queues and discovery, so discovery restarts after its queue supervisor |
+| `PgQueue.Producer` | Claiming one queue's jobs and running each in its own task, within the queue's concurrency |
+| `PgQueue.Pruner` | Deleting archived jobs older than `prune_max_age`, and running each extension's pruning |
+| `PgQueue.Worker` | The worker behaviour and `use` macro: options, `new/2`, `backoff/1`, `timeout/1` and `on_discard/2` |
+| `PgQueue.Job` | The job struct |
+| `PgQueue.Chain` | Strict FIFO per partition: the group header, the execution gate and `:hold` policies |
+| `PgQueue.Snooze` | How long a gated job snoozes |
+| `PgQueue.Notifier` | LISTEN/NOTIFY: waking producers, passing new queues to discovery, repairing triggers and handing extension channels to their extension |
+| `PgQueue.Cron` | The scheduler: claiming each minute and enqueueing the due entries |
+| `PgQueue.Cron.Expression` | Parsing cron expressions and matching them against a time |
+| `PgQueue.WorkerLog` | The `worker_logs` table and writing its rows |
+| `PgQueue.WorkerLog.Maintenance` | Dropping past `worker_logs` partitions and creating upcoming ones |
+| `PgQueue.Extension` | The behaviour a library implements to plug in |
+| `PgQueue.Testing` | Test helpers: switching testing modes and asserting on enqueued jobs |
+
 ## Storage: pgmq
 
 - **pgmq does the queueing.** pgmq handles claiming (`FOR UPDATE SKIP LOCKED`), the visibility timeout and the delivery count (`read_ct`). `PgQueue.Pgmq` adds only what pgmq lacks: an Oban-style `status` and `meta` stamped on the archived row, and `snooze` (`set_vt` plus a `read_ct` rollback). (`PgQueue.Pgmq`)
