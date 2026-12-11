@@ -295,6 +295,18 @@ defmodule PgQueue.AckTest do
       assert %{discarded: 1} = PgQueue.drain_queue(@queue)
       assert [%{msg_id: ^msg_id, status: "discarded"}] = Pgmq.archived(@queue)
     end
+
+    test "includes one whose ack names no atom" do
+      {:ok, msg_id} =
+        Pgmq.send(@queue, %{
+          "worker" => to_string(ArchiveWorker),
+          "args" => %{"outcome" => "ok"},
+          "ack" => "pg_queue_ack_test_no_such_ack"
+        })
+
+      assert %{discarded: 1} = PgQueue.drain_queue(@queue)
+      assert [%{msg_id: ^msg_id, status: "discarded"}] = Pgmq.archived(@queue)
+    end
   end
 
   describe "compile-time options" do

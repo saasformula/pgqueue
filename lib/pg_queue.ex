@@ -706,17 +706,10 @@ defmodule PgQueue do
       max_attempts: message["max_attempts"] || PgQueue.Worker.default_max_attempts(),
       attempt: read_ct,
       enqueued_at: enqueued_at,
-      ack: to_ack(message["ack"]),
+      ack: String.to_existing_atom(message["ack"] || "archive"),
       meta: message["meta"] || %{}
     }
   end
-
-  # Anything but an explicit "delete" archives — messages from before the
-  # setting existed, and any value this node does not recognize, keep the
-  # record rather than lose it.
-  defp to_ack("delete"), do: :delete
-  defp to_ack("ignore"), do: :ignore
-  defp to_ack(_other), do: :archive
 
   # Workers are compiled modules, so their atoms already exist —
   # `to_existing_atom` avoids the unbounded-atom risk of `to_atom` on stored
