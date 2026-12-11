@@ -40,9 +40,10 @@ First adopter: `helpdesk`, which replaced its Oban instance with `PgQueue`.
   through `PgQueue.Extension`: supervised children, notifier channels and
   pruning, plus the worker hook `on_discard/2`.
 - Inline / manual **test modes** with `assert_enqueued` helpers.
-- A **LiveView dashboard**, in the spirit of Oban Web, as the separate
-  [`pgqueue_web`](pgqueue_web/README.md) package: jobs by state with search
-  and bulk actions, each job's attempts, queues, and the crontab.
+- A **LiveView dashboard**, in the spirit of Oban Web, in the separate
+  [`pgqueue_web`](https://github.com/saasformula/pgqueue_web) package: jobs
+  by state with search and bulk actions, each job's attempts, queues, and the
+  crontab.
 
 ## Adopting PgQueue in a host app
 
@@ -298,7 +299,6 @@ own.
 | `PgQueue.WorkerLog` | The `worker_logs` failure table: write, monthly partitions, DDL. |
 | `PgQueue.Testing` | `with_testing_mode/2`, `assert_enqueued/1`, `refute_enqueued/1`, `all_enqueued/1`. |
 | `mix pgqueue.install` | Standalone pgmq install task. |
-| `PgQueue.Web.*` (`pgqueue_web/`) | LiveView dashboard, a package of its own: `pgqueue_dashboard/2` router macro, jobs/queues/cron pages. |
 
 ## Testing
 
