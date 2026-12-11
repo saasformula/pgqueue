@@ -37,6 +37,22 @@ defmodule PgQueue.AckTest.DeleteWorker do
   end
 end
 
+defmodule PgQueue.AckTest.IgnoreWorker do
+  @moduledoc false
+  use PgQueue.Worker, queue: :acks, max_attempts: 1, ack: :ignore
+
+  # Removes its own message first, as a worker that settles it in its own
+  # transaction does, unless the test asks it not to.
+  @impl true
+  def perform(job) do
+    unless job.args["keep"], do: true = PgQueue.Pgmq.delete(job.queue, job.id)
+    PgQueue.AckTest.Outcome.of(job)
+  end
+
+  @impl true
+  def on_discard(job, _reason), do: send(:pg_queue_ack_test, {:on_discard, job.id})
+end
+
 defmodule PgQueue.AckTest do
   @moduledoc """
   Covers the per-job acknowledgement setting: a finished job's message is
@@ -53,6 +69,7 @@ defmodule PgQueue.AckTest do
 
   alias PgQueue.AckTest.ArchiveWorker
   alias PgQueue.AckTest.DeleteWorker
+  alias PgQueue.AckTest.IgnoreWorker
   alias PgQueue.Pgmq
 
   @queue :acks
@@ -146,6 +163,48 @@ defmodule PgQueue.AckTest do
     end
   end
 
+  describe "a job with ack: :ignore" do
+    test "is left to its worker when it completes, is cancelled or discards itself" do
+      for {outcome, tally} <- [
+            {"ok", :completed},
+            {"cancel", :cancelled},
+            {"discard", :discarded}
+          ] do
+        {:ok, _job} = enqueue(IgnoreWorker.new(%{outcome: outcome}))
+
+        assert %{^tally => 1} = PgQueue.drain_queue(@queue)
+      end
+
+      assert Pgmq.archived(@queue) == []
+      assert Pgmq.list(@queue) == []
+    end
+
+    test "stays claimed when its worker didn't remove it" do
+      {:ok, %{id: msg_id}} = enqueue(IgnoreWorker.new(%{outcome: "ok", keep: true}))
+
+      assert %{completed: 1} = PgQueue.drain_queue(@queue)
+      assert [%{msg_id: ^msg_id}] = Pgmq.list(@queue)
+      assert Pgmq.archived(@queue) == []
+    end
+
+    test "is deleted once it exhausts its attempts, after on_discard/2 ran" do
+      {:ok, %{id: msg_id}} = enqueue(IgnoreWorker.new(%{outcome: "error", keep: true}))
+
+      assert %{discarded: 1} = PgQueue.drain_queue(@queue)
+      assert_received {:on_discard, ^msg_id}
+      assert Pgmq.archived(@queue) == []
+      assert Pgmq.list(@queue) == []
+    end
+
+    test "still retries with attempts left" do
+      {:ok, %{id: msg_id}} =
+        enqueue(IgnoreWorker.new(%{outcome: "error", keep: true}, max_attempts: 2))
+
+      assert %{retried: 1} = PgQueue.drain_queue(@queue)
+      assert [%{msg_id: ^msg_id, read_ct: 1}] = Pgmq.list(@queue)
+    end
+  end
+
   describe "Pgmq.delete/3" do
     test "says whether it removed the message" do
       {:ok, [first, second]} = Pgmq.send_batch(@queue, [%{"n" => 1}, %{"n" => 2}])
@@ -186,8 +245,8 @@ defmodule PgQueue.AckTest do
       assert [%{msg_id: ^msg_id, status: "completed"}] = Pgmq.archived(@queue)
     end
 
-    test "accepts only :archive or :delete" do
-      assert_raise ArgumentError, ~r/:ack must be :archive or :delete/, fn ->
+    test "accepts only :archive, :delete or :ignore" do
+      assert_raise ArgumentError, ~r/:ack must be :archive, :delete or :ignore/, fn ->
         ArchiveWorker.new(%{}, ack: :drop)
       end
     end
@@ -197,6 +256,7 @@ defmodule PgQueue.AckTest do
     test "carries ack only when it is :delete" do
       refute Map.has_key?(PgQueue.encode(ArchiveWorker.new(%{})), "ack")
       assert %{"ack" => "delete"} = PgQueue.encode(DeleteWorker.new(%{}))
+      assert %{"ack" => "ignore"} = PgQueue.encode(IgnoreWorker.new(%{}))
     end
 
     test "decodes back to the job's ack, defaulting to :archive" do
@@ -219,7 +279,7 @@ defmodule PgQueue.AckTest do
 
   describe "compile-time options" do
     test "a worker rejects an unknown ack" do
-      assert_raise ArgumentError, ~r/:ack must be :archive or :delete/, fn ->
+      assert_raise ArgumentError, ~r/:ack must be :archive, :delete or :ignore/, fn ->
         Code.compile_quoted(
           quote do
             defmodule PgQueue.AckTest.BadAckWorker do

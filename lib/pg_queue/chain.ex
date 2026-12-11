@@ -166,10 +166,10 @@ defmodule PgQueue.Chain do
 
     # A `:hold` policy finds terminal predecessors in the archive, which a
     # deleted message never reaches — the combination would silently ignore.
-    if hold != [] and ack == :delete do
+    if hold != [] and ack in [:delete, :ignore] do
       raise ArgumentError,
             "PgQueue.Chain: an :on_cancelled/:on_discarded :hold policy needs archived " <>
-              "predecessors, so it cannot be combined with ack: :delete"
+              "predecessors, so it cannot be combined with ack: #{inspect(ack)}"
     end
 
     %{by: parse_by(chain[:by]), hold: hold, wait: wait!(Keyword.get(opts, :wait, @default_wait))}

@@ -521,21 +521,22 @@ defmodule PgQueue do
   Applies a `run_job/1` outcome to the queue: acknowledges terminal jobs,
   reschedules retries with backoff, and discards jobs that have exhausted
   `max_attempts`. A terminal job's message is archived with its outcome, or
-  deleted when the job carries `ack: :delete`.
+  deleted when the job carries `ack: :delete`, or left to the worker under
+  `ack: :ignore` when the worker returned the outcome itself.
   """
   @spec apply_result(Pgmq.queue(), Job.t(), tuple()) :: atom()
   def apply_result(queue, %Job{} = job, outcome) do
     case outcome do
       {:ok, _value} ->
-        acknowledge(queue, job, "completed", %{})
+        settle(queue, job, "completed", %{})
         :completed
 
       {:cancel, reason} ->
-        acknowledge(queue, job, "cancelled", %{reason: describe(reason)})
+        settle(queue, job, "cancelled", %{reason: describe(reason)})
         :cancelled
 
       {:discard, reason} ->
-        acknowledge(queue, job, "discarded", %{reason: describe(reason)})
+        settle(queue, job, "discarded", %{reason: describe(reason)})
         :discarded
 
       {:snooze, seconds} ->
@@ -579,7 +580,14 @@ defmodule PgQueue do
   # on a message that already left the queue (an extension archived it
   # externally, or the producer's :DOWN fallback re-applies an outcome), so
   # the first acknowledgement stands either way.
-  defp acknowledge(queue, %Job{ack: :delete} = job, _status, _meta),
+  # An outcome the worker returned itself: under `ack: :ignore` the worker
+  # has already removed its message, so the queue touches nothing.
+  defp settle(_queue, %Job{ack: :ignore}, _status, _meta), do: :ok
+  defp settle(queue, job, status, meta), do: acknowledge(queue, job, status, meta)
+
+  # A job the queue gives up on was never settled by its worker, so under
+  # `ack: :ignore` its message is deleted as under `ack: :delete`.
+  defp acknowledge(queue, %Job{ack: ack} = job, _status, _meta) when ack in [:delete, :ignore],
     do: Pgmq.delete(queue, job.id, same_message(job.enqueued_at))
 
   defp acknowledge(queue, %Job{} = job, status, meta),
@@ -679,6 +687,7 @@ defmodule PgQueue do
 
   defp put_ack(payload, :archive), do: payload
   defp put_ack(payload, :delete), do: Map.put(payload, "ack", "delete")
+  defp put_ack(payload, :ignore), do: Map.put(payload, "ack", "ignore")
 
   @doc """
   Rebuilds the `PgQueue.Job` a claimed pgmq `message` carries (the inverse of
@@ -708,6 +717,7 @@ defmodule PgQueue do
   # setting existed, and any value this node does not recognize, keep the
   # record rather than lose it.
   defp to_ack("delete"), do: :delete
+  defp to_ack("ignore"), do: :ignore
   defp to_ack(_other), do: :archive
 
   # Workers are compiled modules, so their atoms already exist —

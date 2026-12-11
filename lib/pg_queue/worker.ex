@@ -64,6 +64,20 @@ defmodule PgQueue.Worker do
   acknowledged. A deleted job leaves nothing behind: `PgQueue.Pgmq.archived/1`
   never lists it. A message that cannot be decoded into a job has no setting
   to read and is always archived `discarded`, so it stays inspectable.
+
+  A worker that removes its own message, in the same transaction as the work
+  it records, can tell the queue to leave the message alone:
+
+      use PgQueue.Worker, queue: :events, ack: :ignore
+
+  Under `ack: :ignore`, a job that returns `:ok`, `{:ok, value}`,
+  `{:cancel, reason}` or `{:discard, reason}` is not acknowledged: the worker
+  settled its message itself, and a second delete would only cost a
+  statement. A job the queue gives up on — its attempts used up — is still
+  deleted after `on_discard/2`, since the worker never settled it. Retries
+  and snoozes are unaffected. A worker that returns without removing its
+  message leaves it claimed, and it is delivered again once its visibility
+  timeout runs out.
   """
 
   alias PgQueue.Job
@@ -128,7 +142,7 @@ defmodule PgQueue.Worker do
         * `:meta` - a metadata map stored alongside the args
         * `:schedule_in` - seconds to delay before the job becomes runnable
         * `:ack` - override the worker's acknowledgement, `:archive` or
-          `:delete` (see "Acknowledgement" in `PgQueue.Worker`)
+          `:delete` or `:ignore` (see "Acknowledgement" in `PgQueue.Worker`)
       """
       @spec new(map(), keyword()) :: PgQueue.Job.t()
       def new(args, opts \\ []) when is_map(args) do
@@ -157,10 +171,11 @@ defmodule PgQueue.Worker do
 
   @doc false
   @spec validate_ack!(term()) :: PgQueue.Job.ack()
-  def validate_ack!(ack) when ack in [:archive, :delete], do: ack
+  def validate_ack!(ack) when ack in [:archive, :delete, :ignore], do: ack
 
   def validate_ack!(ack) do
-    raise ArgumentError, "PgQueue: :ack must be :archive or :delete, got: #{inspect(ack)}"
+    raise ArgumentError,
+          "PgQueue: :ack must be :archive, :delete or :ignore, got: #{inspect(ack)}"
   end
 
   @doc """

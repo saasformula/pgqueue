@@ -22,7 +22,8 @@ First adopter: `helpdesk`, which replaced its Oban instance with `PgQueue`.
   `backoff:` shape or `backoff/1`), per-attempt `timeout:`, plus
   `{:cancel, _}`, `{:discard, _}`, and attempt-neutral `{:snooze, _}`.
 - Finished jobs are archived as their record by default, or deleted outright
-  per worker or per job (`ack: :delete`) when the record lives elsewhere.
+  per worker or per job (`ack: :delete`) when the record lives elsewhere, or
+  left to a worker that removes its own message (`ack: :ignore`).
 - Poison-message safety: a job whose worker module no longer exists fails
   through the normal retry/discard path (a newer node can still claim it
   mid-rolling-deploy), and an undecodable message is archived `discarded` at
@@ -200,7 +201,9 @@ order).
   is archived with its outcome by default and kept for `prune_max_age`.
   `use PgQueue.Worker, ack: :delete`, or `MyWorker.new(args, ack: :delete)`
   per job, deletes its message instead — for jobs whose record lives elsewhere
-  or whose payload should not be kept. See "Acknowledgement" in
+  or whose payload should not be kept. `ack: :ignore` leaves the message to a
+  worker that removes it itself, in the transaction that records its work, so
+  pgqueue spends no statement on it. See "Acknowledgement" in
   `PgQueue.Worker`.
 - **`PgQueue.Chain`** — strict per-partition FIFO
   (`chain: [by: [args: :key]]`, with `:hold` policies). Jobs are stamped with
