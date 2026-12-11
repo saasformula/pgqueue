@@ -698,15 +698,18 @@ defmodule PgQueue do
         enqueued_at: enqueued_at,
         message: message
       }) do
+    max_attempts = Map.get(message, "max_attempts") || PgQueue.Worker.default_max_attempts()
+    ack = Map.get(message, "ack", "archive") |> String.to_existing_atom()
+
     %Job{
       id: msg_id,
       queue: queue,
       worker: to_worker(message["worker"]),
       args: message["args"] || %{},
-      max_attempts: message["max_attempts"] || PgQueue.Worker.default_max_attempts(),
+      max_attempts: max_attempts,
       attempt: read_ct,
       enqueued_at: enqueued_at,
-      ack: String.to_existing_atom(message["ack"] || "archive"),
+      ack: ack,
       meta: message["meta"] || %{}
     }
   end
