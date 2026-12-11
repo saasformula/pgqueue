@@ -80,7 +80,7 @@ defmodule PgQueue.MixProject do
     [
       main: "readme",
       source_ref: "v#{@version}",
-      extras: ["README.md", "CHANGELOG.md", "LICENSE"],
+      extras: ["README.md", "DESIGN.md", "CHANGELOG.md", "LICENSE"],
       groups_for_modules: [
         Jobs: [PgQueue, PgQueue.Worker, PgQueue.Job, PgQueue.Chain, PgQueue.Snooze],
         Scheduling: [PgQueue.Cron, PgQueue.Cron.Expression],
