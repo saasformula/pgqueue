@@ -4,14 +4,15 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 follows [Semantic Versioning](https://semver.org/).
 
-## [0.1.0] - Unreleased
+## [0.1.0] - 2026-12-11
 
 First release on hex.pm. Requires Elixir 1.18 or later.
 
 - Oban-style workers (`PgQueue.Worker`) backed by pgmq, running on stock
   PostgreSQL from a vendored pure-SQL pgmq install (no `CREATE EXTENSION`).
 - `PgQueue.insert/1` and `PgQueue.insert_all/2`, which batches consecutive
-  jobs for the same queue into one send.
+  jobs for the same queue into one send; `insert/3,4` and `insert_all/3,4`
+  add the insert as an `Ecto.Multi` step.
 - Retries with backoff, per-attempt timeouts, `{:cancel, _}`, `{:discard, _}`
   and attempt-neutral `{:snooze, _}`; on completion, archive, delete, or
   leave the message to the worker (`ack: :archive | :delete | :ignore`).
