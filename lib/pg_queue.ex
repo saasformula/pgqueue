@@ -203,8 +203,8 @@ defmodule PgQueue do
   def insert_all(%Ecto.Multi{} = multi, name, jobs_or_fun, opts \\ []) do
     Ecto.Multi.run(multi, name, fn _repo, changes ->
       resolve(jobs_or_fun, changes)
-      |> insert_all(, opts)
-      |> then(&{:ok, &1}}
+      |> insert_all(opts)
+      |> then(&{:ok, &1})
     end)
   end
 
