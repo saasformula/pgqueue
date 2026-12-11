@@ -13,7 +13,9 @@ defmodule PgQueue.Producer do
 
   A single periodic timer drives polling; finishing a job triggers an immediate
   top-up dispatch without stacking extra timers, and `PgQueue.Notifier` can
-  nudge the producer out-of-band.
+  nudge the producer out-of-band. Jobs that finish together share that top-up:
+  each frees its slot and queues a wake-up behind the results already waiting,
+  so one read claims for every slot they gave back.
 
   With `fifo: true`, claiming goes through `PgQueue.Pgmq.read_grouped_head/4`
   instead of plain reads: the strict per-group FIFO described there.
@@ -97,17 +99,23 @@ defmodule PgQueue.Producer do
     {:noreply, state}
   end
 
-  # An out-of-band nudge (PgQueue.Notifier, or dispatch itself after
-  # discarding an undecodable message): dispatch now, but do not schedule
+  # An out-of-band nudge (PgQueue.Notifier, a finished job, or dispatch itself
+  # after discarding an undecodable message): dispatch now, but do not schedule
   # another timer — the periodic :poll loop stays the only timer owner.
   def handle_info(:notify, state), do: {:noreply, dispatch(state)}
 
   # A job task finished, having already applied its own outcome: free the slot
-  # and top up — never apply again here.
+  # and wake ourselves to top up — never apply again here. The wake-up goes to
+  # the back of the inbox, behind every result already waiting there, so one
+  # read claims for all the slots they free instead of one read per result: a
+  # busy producer would otherwise spend a database round trip on every
+  # finished job, one at a time, while the others' slots sat idle. A wake-up
+  # that finds no free slot left reads nothing.
   def handle_info({ref, _outcome}, state) when is_map_key(state.running, ref) do
     Process.demonitor(ref, [:flush])
     {_job, running} = Map.pop(state.running, ref)
-    {:noreply, dispatch(%{state | running: running})}
+    send(self(), :notify)
+    {:noreply, %{state | running: running}}
   end
 
   # A job task went down abnormally — killed mid-run, since `run_job/1` traps
@@ -121,7 +129,8 @@ defmodule PgQueue.Producer do
       when is_map_key(state.running, ref) do
     {job, running} = Map.pop(state.running, ref)
     safe_apply_result(state.queue, job, {:error, {:down, reason}})
-    {:noreply, dispatch(%{state | running: running})}
+    send(self(), :notify)
+    {:noreply, %{state | running: running}}
   end
 
   def handle_info(_msg, state), do: {:noreply, state}

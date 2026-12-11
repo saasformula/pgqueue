@@ -132,6 +132,31 @@ defmodule PgQueue.ChainTest do
     end)
   end
 
+  test "holds the chain behind a cancelled predecessor whatever the ack", %{run_id: run_id} do
+    # A cancelled job is archived whatever its ack, so a hold finds it under
+    # ack: :delete and ack: :ignore too.
+    for {ack, account} <- [delete: 21, ignore: 22] do
+      manual(fn ->
+        {:ok, p} =
+          PgQueue.insert(
+            ChainHoldWorker.new(args(run_id, "p#{account}", account: account, outcome: "cancel"),
+              ack: ack
+            )
+          )
+
+        {:ok, s} =
+          PgQueue.insert(
+            ChainHoldWorker.new(args(run_id, "s#{account}", account: account), ack: ack)
+          )
+
+        drain(max_passes: 2)
+
+        assert state(p) == "cancelled"
+        assert state(s) == "pending"
+      end)
+    end
+  end
+
   test "a retrying predecessor still blocks its successor (no retry reordering)", %{
     run_id: run_id
   } do
