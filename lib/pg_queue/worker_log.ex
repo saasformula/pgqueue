@@ -16,7 +16,7 @@ defmodule PgQueue.WorkerLog do
 
   The row is written after `perform/1` has returned, so any transaction the
   job opened is over and its rollback cannot take the row with it. It goes
-  through the host's configured repo inside its own `repo.transaction/1` (a
+  through the host's configured repo inside its own `repo.transact/2` (a
   savepoint when a caller's transaction is open), and a failed write is
   logged, never raised: logging a failure must not fail the job.
 
@@ -98,8 +98,8 @@ defmodule PgQueue.WorkerLog do
   defp insert(job, result_kind, error_kind) do
     repo = Config.repo()
 
-    repo.transaction(fn ->
-      repo.query!(
+    repo.transact(fn ->
+      repo.query(
         "INSERT INTO #{@table} " <>
           "(msg_id, worker, queue, attempt, result_kind, error_kind, tenant_code, inserted_at) " <>
           "VALUES ($1, $2, $3, $4, $5, $6, $7, now())",
@@ -114,12 +114,18 @@ defmodule PgQueue.WorkerLog do
         ]
       )
     end)
-
-    :ok
+    |> case do
+      {:ok, _} -> :ok
+      {:error, error} -> insert_failed(error)
+    end
   rescue
-    error ->
-      Logger.warning("PgQueue: could not write a worker_logs row: " <> inspect(error.__struct__))
-      :ok
+    error -> insert_failed(error)
+  end
+
+  # Only the error's module: its message can quote the row's values.
+  defp insert_failed(error) do
+    Logger.warning("PgQueue: could not write a worker_logs row: " <> inspect(error.__struct__))
+    :ok
   end
 
   defp worker_name(worker) when is_atom(worker), do: inspect(worker)

@@ -161,7 +161,7 @@ defmodule PgQueue.Discovery do
        concurrency: opts[:concurrency],
        fifo: opts[:fifo],
        poll_interval: opts[:poll_interval] || state.poll_interval,
-       job_timeout: state.job_timeout,
+       job_timeout: opts[:job_timeout] || state.job_timeout,
        runtime: true}
 
     case DynamicSupervisor.start_child(@supervisor, queue_supervisor(queue, producer)) do

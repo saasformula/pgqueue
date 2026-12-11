@@ -13,8 +13,9 @@ defmodule PgQueue do
     * **cancellation** — a worker returning `{:cancel, reason}` archives the job
       as `cancelled` and never retries it;
     * **archive or delete** — a finished job's message is archived as its record
-      by default, or deleted outright for a job enqueued with `ack: :delete`
-      (see "Acknowledgement" in `PgQueue.Worker`);
+      by default; a completed job's is deleted outright under `ack: :delete`
+      or left to its worker under `ack: :ignore` (see "Acknowledgement" in
+      `PgQueue.Worker`);
     * **inline testing** — with `testing: :inline`, `insert/1` runs the job
       synchronously at enqueue time, exactly like Oban's inline test mode.
 
@@ -38,6 +39,16 @@ defmodule PgQueue do
   "FIFO queues" in `PgQueue.Chain`, whose workers stamp that group per
   partition). Bare `PgQueue.Worker` jobs on a fifo queue share pgmq's default
   group and so serialize — dedicate fifo queues to chained workloads.
+
+  Any entry may also set `poll_interval` and `job_timeout`, which override the
+  global ones for that queue's producers. `job_timeout` is how long a claimed
+  job stays hidden from other claimers: milliseconds (pgmq counts whole
+  seconds, at least one), or `:infinity` (the default, a 3-day claim). A job
+  whose runner died mid-run, in a crash or a deploy, is claimed again once it
+  passes, so it must outlast the queue's longest run. A queue whose jobs must
+  recover quickly sets its own:
+
+      queues: [default: 10, layouts: [concurrency: 2, job_timeout: :timer.minutes(5)]]
 
   The host app adds `PgQueue.child_specs/0` to its supervision tree, after its
   repo. `PgQueue.Migration` installs pgmq, which keeps every queue's tables in
@@ -88,6 +99,8 @@ defmodule PgQueue do
 
   require Logger
 
+  import PgQueue.Config, only: [repo: 0]
+
   alias PgQueue.Config
   alias PgQueue.Cron
   alias PgQueue.Initializer
@@ -122,10 +135,7 @@ defmodule PgQueue do
   """
   @spec insert(Job.t(), keyword()) :: {:ok, Job.t()}
   def insert(%Job{} = job, opts \\ []) do
-    # Normalize args/meta to string keys up front so a worker sees the same
-    # shape whether it runs inline (in-memory) or after a JSON/jsonb round-trip
-    # through the queue — matching how Oban stringifies args at build time.
-    job = %{job | args: json_normalize(job.args), meta: json_normalize(job.meta)}
+    job = normalize(job)
 
     case testing_mode() do
       :inline -> insert_inline(job)
@@ -133,12 +143,80 @@ defmodule PgQueue do
     end
   end
 
+  @doc """
+  Enqueues many `PgQueue.Job`s at once and returns them, in the order given,
+  each with its `id` — like `Oban.insert_all/2`, which also returns the list
+  rather than `{:ok, list}`.
+
+  Jobs may mix workers, queues and delays. Consecutive jobs that share a
+  queue and a delay go out together as one `pgmq.send_batch` statement (pgmq
+  takes one delay per batch); when the jobs need more than one batch, every
+  batch is sent in one transaction, so either every job is enqueued or none
+  is. The jobs of a queue get
+  `msg_id`s in the order given, so a `PgQueue.Chain` partition runs them in
+  that order, exactly as if each had been inserted with `insert/2`.
+
+  Honors the current testing mode like `insert/2`: under `:inline` each job
+  runs now, in order, and the first failure raises.
+
+  ## Options
+    * `:schedule_in` - seconds to delay every job before it becomes visible.
+      Takes precedence over a `schedule_in` carried by each job (from `new/2`).
+  """
+  @spec insert_all([Job.t()], keyword()) :: [Job.t()]
+  def insert_all(jobs, opts \\ []) when is_list(jobs) do
+    jobs = Enum.map(jobs, fn %Job{} = job -> normalize(job) end)
+
+    case testing_mode() do
+      :inline -> Enum.map(jobs, &elem(insert_inline(&1), 1))
+      _mode -> insert_all_enqueue(jobs, opts)
+    end
+  end
+
+  # Normalize args/meta to string keys up front so a worker sees the same
+  # shape whether it runs inline (in-memory) or after a JSON/jsonb round-trip
+  # through the queue — matching how Oban stringifies args at build time.
+  defp normalize(%Job{} = job),
+    do: %{job | args: json_normalize(job.args), meta: json_normalize(job.meta)}
+
   defp json_normalize(map) when is_map(map), do: Jason.decode!(Jason.encode!(map))
 
   defp insert_enqueue(%Job{} = job, opts) do
-    delay = Keyword.get(opts, :schedule_in) || job.schedule_in || 0
-    {:ok, msg_id} = Pgmq.send(job.queue, encode(job), delay: delay, group: chain_group(job))
+    {:ok, msg_id} =
+      Pgmq.send(job.queue, encode(job), delay: delay(job, opts), group: chain_group(job))
+
     {:ok, %{job | id: msg_id}}
+  end
+
+  defp delay(%Job{} = job, opts), do: Keyword.get(opts, :schedule_in) || job.schedule_in || 0
+
+  # Batching only consecutive jobs keeps each queue's `msg_id`s in the order
+  # given: grouping a job with a later one of the same queue and delay would
+  # number it ahead of a job in between that has another delay.
+  defp insert_all_enqueue(jobs, opts) do
+    case Enum.chunk_by(jobs, &{to_string(&1.queue), delay(&1, opts)}) do
+      [] ->
+        []
+
+      [_one_batch] ->
+        send_batch(jobs, opts)
+
+      batches ->
+        {:ok, jobs} =
+          repo().transact(fn -> {:ok, Enum.flat_map(batches, &send_batch(&1, opts))} end)
+
+        jobs
+    end
+  end
+
+  defp send_batch([first | _] = jobs, opts) do
+    {:ok, msg_ids} =
+      Pgmq.send_batch(first.queue, Enum.map(jobs, &encode/1),
+        delay: delay(first, opts),
+        groups: Enum.map(jobs, &chain_group/1)
+      )
+
+    Enum.zip_with(jobs, msg_ids, fn job, msg_id -> %{job | id: msg_id} end)
   end
 
   # A chained worker's jobs carry their partition as the pgmq FIFO group, so a
@@ -443,8 +521,9 @@ defmodule PgQueue do
   @doc """
   Applies a `run_job/1` outcome to the queue: acknowledges terminal jobs,
   reschedules retries with backoff, and discards jobs that have exhausted
-  `max_attempts`. A terminal job's message is archived with its outcome, or
-  deleted when the job carries `ack: :delete`.
+  `max_attempts`. A completed job's message is archived, deleted under
+  `ack: :delete`, or left to the worker under `ack: :ignore`; a cancelled or
+  discarded job's message is always archived with its outcome.
   """
   @spec apply_result(Pgmq.queue(), Job.t(), tuple()) :: atom()
   def apply_result(queue, %Job{} = job, outcome) do
@@ -454,11 +533,11 @@ defmodule PgQueue do
         :completed
 
       {:cancel, reason} ->
-        acknowledge(queue, job, "cancelled", %{reason: describe(reason)})
+        archive(queue, job, "cancelled", %{reason: describe(reason)})
         :cancelled
 
       {:discard, reason} ->
-        acknowledge(queue, job, "discarded", %{reason: describe(reason)})
+        archive(queue, job, "discarded", %{reason: describe(reason)})
         :discarded
 
       {:snooze, seconds} ->
@@ -481,7 +560,7 @@ defmodule PgQueue do
     # claimed and its redelivery discards it again, instead of an acknowledged
     # message leaving whatever the hook keeps in sync behind.
     on_discard(job, reason)
-    acknowledge(queue, job, "discarded", %{reason: describe(reason), attempts: attempt})
+    archive(queue, job, "discarded", %{reason: describe(reason), attempts: attempt})
     :discarded
   end
 
@@ -497,15 +576,19 @@ defmodule PgQueue do
     :retried
   end
 
-  # A finished job's message is archived with its outcome — the only record a
-  # plain job has — or, under `ack: :delete`, removed outright. Both are no-ops
-  # on a message that already left the queue (an extension archived it
-  # externally, or the producer's :DOWN fallback re-applies an outcome), so
-  # the first acknowledgement stands either way.
+  # Only a completed job follows its `ack`: archived, deleted, or left to its
+  # worker under `:ignore`. A cancelled or discarded job is always archived.
+  # Archiving and deleting are no-ops on a message already gone (an extension
+  # archived it, or the producer's :DOWN fallback re-applies an outcome), so
+  # the first acknowledgement stands.
+  defp acknowledge(_queue, %Job{ack: :ignore}, _status, _meta), do: :ok
+
   defp acknowledge(queue, %Job{ack: :delete} = job, _status, _meta),
     do: Pgmq.delete(queue, job.id, same_message(job.enqueued_at))
 
-  defp acknowledge(queue, %Job{} = job, status, meta),
+  defp acknowledge(queue, %Job{} = job, status, meta), do: archive(queue, job, status, meta)
+
+  defp archive(queue, %Job{} = job, status, meta),
     do: Pgmq.archive(queue, job.id, status, meta, same_message(job.enqueued_at))
 
   # An outcome is applied to the message that was claimed, told by its
@@ -601,7 +684,7 @@ defmodule PgQueue do
   end
 
   defp put_ack(payload, :archive), do: payload
-  defp put_ack(payload, :delete), do: Map.put(payload, "ack", "delete")
+  defp put_ack(payload, ack), do: Map.put(payload, "ack", Atom.to_string(ack))
 
   @doc """
   Rebuilds the `PgQueue.Job` a claimed pgmq `message` carries (the inverse of
@@ -614,24 +697,21 @@ defmodule PgQueue do
         enqueued_at: enqueued_at,
         message: message
       }) do
+    max_attempts = Map.get(message, "max_attempts") || PgQueue.Worker.default_max_attempts()
+    ack = Map.get(message, "ack", "archive") |> String.to_existing_atom()
+
     %Job{
       id: msg_id,
       queue: queue,
       worker: to_worker(message["worker"]),
       args: message["args"] || %{},
-      max_attempts: message["max_attempts"] || PgQueue.Worker.default_max_attempts(),
+      max_attempts: max_attempts,
       attempt: read_ct,
       enqueued_at: enqueued_at,
-      ack: to_ack(message["ack"]),
+      ack: ack,
       meta: message["meta"] || %{}
     }
   end
-
-  # Anything but an explicit "delete" archives — messages from before the
-  # setting existed, and any value this node does not recognize, keep the
-  # record rather than lose it.
-  defp to_ack("delete"), do: :delete
-  defp to_ack(_other), do: :archive
 
   # Workers are compiled modules, so their atoms already exist —
   # `to_existing_atom` avoids the unbounded-atom risk of `to_atom` on stored
@@ -676,7 +756,7 @@ defmodule PgQueue do
            concurrency: opts[:concurrency],
            fifo: opts[:fifo],
            poll_interval: opts[:poll_interval] || config[:poll_interval],
-           job_timeout: config[:job_timeout]}
+           job_timeout: opts[:job_timeout] || config[:job_timeout]}
         end
 
       pruner =

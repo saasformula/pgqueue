@@ -99,7 +99,7 @@ defmodule PgQueue.Migration do
   Installs the vendored pgmq SQL into `repo`'s database, in its own `pgmq`
   schema. Runs in a transaction: a no-op when pgmq is already installed, an
   all-or-nothing install when it is absent — so calling it repeatedly is safe.
-  Also creates pgqueue's `cron_logs` table (see `PgQueue.Cron.Worker`) when
+  Also creates pgqueue's `cron_enqueuing` table (see `PgQueue.Cron`) when
   it is missing, so run it again (or a migration calling `up/1`) to upgrade.
   Usable from a migration, a release `eval`, IEx, or `mix pgqueue.install`.
   `repo` must already be started.
@@ -107,20 +107,22 @@ defmodule PgQueue.Migration do
   @spec install_pgmq(module()) :: :ok
   def install_pgmq(repo) do
     {:ok, _} =
-      repo.transaction(
+      repo.transact(
         fn ->
-          if pgmq_installed?(repo) do
-            :already_installed
-          else
-            pgmq_sql()
-            |> split_statements()
-            |> Enum.each(&repo.query!(&1, [], timeout: 60_000))
+          install =
+            if pgmq_installed?(repo) do
+              :already_installed
+            else
+              pgmq_sql()
+              |> split_statements()
+              |> Enum.each(&repo.query!(&1, [], timeout: 60_000))
 
-            :installed
-          end
+              :installed
+            end
 
           # pgqueue's own tables, idempotent so existing installs get them too.
-          repo.query!(PgQueue.Cron.Worker.create_sql())
+          Enum.each(PgQueue.Cron.create_sql(), &repo.query!/1)
+          {:ok, install}
         end,
         timeout: 300_000
       )

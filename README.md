@@ -21,8 +21,10 @@ First adopter: `helpdesk`, which replaced its Oban instance with `PgQueue`.
 - Retries with exponential backoff (Oban-style `max_attempts`, a per-worker
   `backoff:` shape or `backoff/1`), per-attempt `timeout:`, plus
   `{:cancel, _}`, `{:discard, _}`, and attempt-neutral `{:snooze, _}`.
-- Finished jobs are archived as their record by default, or deleted outright
-  per worker or per job (`ack: :delete`) when the record lives elsewhere.
+- Finished jobs are archived as their record by default. A completed job can
+  instead be deleted outright, per worker or per job (`ack: :delete`), when
+  the record lives elsewhere, or left to a worker that removes its own message
+  (`ack: :ignore`); cancelled and discarded jobs are always archived.
 - Poison-message safety: a job whose worker module no longer exists fails
   through the normal retry/discard path (a newer node can still claim it
   mid-rolling-deploy), and an undecodable message is archived `discarded` at
@@ -62,12 +64,19 @@ First adopter: `helpdesk`, which replaced its Oban instance with `PgQueue`.
 
    A queue is `name: concurrency`, or `name: [concurrency: n, fifo: true]`
    for strict-FIFO claiming — dedicate `fifo` queues to `PgQueue.Chain`
-   workloads. Any entry may also set `poll_interval`, overriding the global
-   one. Other keys: `notify_throttle_ms` (default 250), `queue_scan_interval`
+   workloads. Any entry may also set `poll_interval` and `job_timeout` (how
+   long a claimed job stays hidden from other claimers: ms, or `:infinity`,
+   the default 3-day claim), each overriding the global one for that queue:
+   `layouts: [concurrency: 2, job_timeout: :timer.minutes(5)]` claims a dead
+   runner's job again within 5 minutes. Other keys: `notify_throttle_ms`
+   (default 250), `queue_scan_interval`
    (see below), `crontab` and `timezone` (see "Scheduled jobs"), `extensions`
    (see below), `testing` (`:inline` / `:manual`),
-   `db_worker_logs` (default `true`, see "Telemetry and worker_logs") and
-   `worker_logs_queue` (default `:default`).
+   `db_worker_logs` (default `true`, see "Telemetry and worker_logs"),
+   `worker_logs_queue` (default `:default`) and `prepared_statements`
+   (default `true`: claiming, sending and acknowledging run as named prepared
+   statements, one round trip each; set `false` behind a pooler in
+   transaction mode).
 
    **Queues created at runtime.** An entry with a `:prefix` option covers
    every queue whose name starts with that string, including queues created
@@ -174,9 +183,16 @@ end
 
 # enqueue
 %{user_id: user.id} |> MyApp.WelcomeEmail.new() |> PgQueue.insert()
+
+# enqueue many at once: returns the jobs, in order, with their ids
+users |> Enum.map(&MyApp.WelcomeEmail.new(%{user_id: &1.id})) |> PgQueue.insert_all()
 ```
 
-`insert/1` honors the configured test mode (inline / manual / real enqueue).
+`insert/1` and `insert_all/1` honor the configured test mode (inline / manual /
+real enqueue). `insert_all/2` sends consecutive jobs that share a queue and a
+delay as one `pgmq.send_batch`, every batch in one transaction, and numbers
+each queue's jobs in the order given (so a chain partition runs them in that
+order).
 
 ## Retries, timeouts, acknowledgement and chains
 
@@ -189,7 +205,11 @@ end
   is archived with its outcome by default and kept for `prune_max_age`.
   `use PgQueue.Worker, ack: :delete`, or `MyWorker.new(args, ack: :delete)`
   per job, deletes its message instead — for jobs whose record lives elsewhere
-  or whose payload should not be kept. See "Acknowledgement" in
+  or whose payload should not be kept. `ack: :ignore` leaves the message to a
+  worker that removes it itself, in the transaction that records its work, so
+  pgqueue spends no statement on it. Either applies only when the job
+  completes: a cancelled or discarded job is always archived with its
+  outcome. See "Acknowledgement" in
   `PgQueue.Worker`.
 - **`PgQueue.Chain`** — strict per-partition FIFO
   (`chain: [by: [args: :key]]`, with `:hold` policies). Jobs are stamped with
@@ -219,12 +239,15 @@ An entry is `{expression, worker}` or `{expression, worker, opts}`, where
 any other zone needs a time zone database). Each job carries `cron: true`
 and `cron_expr` in its meta.
 
-Every node runs the scheduler and, for each due entry, enqueues a builtin
-`PgQueue.Cron.Worker` job (on the entry's queue, with its options). That job
-claims the minute in the `cron_logs` table (one row per entry name, created
-by `PgQueue.Migration.install_pgmq/1`, so by `up/1` and `mix pgqueue.install`) and runs the entry's `perform/1` inline
-only if it wins, so the entry runs once per minute however many nodes there
-are; a retry of the winning job runs it again. A minute when no node runs is
+Every node runs the scheduler. For each due entry it claims the minute in
+the `cron_enqueuing` table (one row per entry name, created by
+`PgQueue.Migration.install_pgmq/1`, so by `up/1` and `mix pgqueue.install`)
+and enqueues the entry's job in the same transaction: the first node to
+claim the minute enqueues it, the others find it taken and enqueue nothing,
+and a failed enqueue gives the minute back. So the entry runs once per
+minute however many nodes there are. The job is the worker's own (built by
+its `new/2`), so the worker's `timeout/1`, `backoff/1` and `on_discard/2`
+apply, and its retries run like any job's. A minute when no node runs is
 skipped, not caught up.
 
 A library can start a scheduler of its own instead of adding to the host's
@@ -255,7 +278,7 @@ own.
 
 | Module | Responsibility |
 | --- | --- |
-| `PgQueue` | Engine: `insert/1`, job execution, retry/backoff, `drain_queue/2`, `child_specs/0`. |
+| `PgQueue` | Engine: `insert/1`, `insert_all/2`, job execution, retry/backoff, `drain_queue/2`, `child_specs/0`. |
 | `PgQueue.Config` | The one reader of `config :pgqueue, PgQueue` and the one table of defaults. |
 | `PgQueue.Pgmq` | Thin client over pgmq's `pgmq.*` functions (send/read/delete/archive/set_vt/metrics); adds Oban-style terminal `status`/`meta` and a `snooze`. |
 | `PgQueue.Worker` / `PgQueue.Job` | `Oban.Worker`-style behaviour + job struct. |
