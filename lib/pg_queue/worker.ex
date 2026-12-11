@@ -43,44 +43,24 @@ defmodule PgQueue.Worker do
 
   ## Acknowledgement
 
-  A finished job — completed, cancelled or discarded — is acknowledged by
-  archiving its message (`ack: :archive`, the default): it moves to the
-  queue's archive with its outcome, where `PgQueue.Pgmq.archived/1` reports
-  it until `prune_max_age` trims it. That archived message is the only record
-  of a plain job.
+  `:ack` decides what happens to a completed job's message:
 
-  The `:ack` setting applies only to a job that completes. A cancelled or
-  discarded job — one that returned `{:cancel, reason}` or
-  `{:discard, reason}`, or used up its `max_attempts` — is always archived
-  with its outcome, so a failure stays inspectable and a `PgQueue.Chain`
-  `:hold` policy finds it.
+    * `:archive` (default) — moved to the queue's archive as `completed`,
+      listed by `PgQueue.Pgmq.archived/1` until `prune_max_age` trims it.
+    * `:delete` — deleted; nothing is kept.
+    * `:ignore` — left alone, for a worker that deletes its message in the
+      transaction that records its work. A message the worker didn't delete
+      is delivered again when its visibility timeout runs out.
 
-  A completed job whose record lives elsewhere, or whose payload should not
-  be kept, can have its message deleted instead:
+  Set it on the worker or per job:
 
       use PgQueue.Worker, queue: :events, ack: :delete
-
-      # or per job, in either direction:
-      MyWorker.new(args, ack: :delete)
       MyWorker.new(args, ack: :archive)
 
-  The setting travels in the message, so the queue reads it from the claimed
-  job and does not need the worker module to be loaded. Retries and snoozes
-  are unaffected. A deleted job leaves nothing behind:
-  `PgQueue.Pgmq.archived/1` never lists it. A message that cannot be decoded
-  into a job is archived `discarded` like any other failure.
-
-  A worker that removes its own message, in the same transaction as the work
-  it records, can tell the queue to leave the message alone:
-
-      use PgQueue.Worker, queue: :events, ack: :ignore
-
-  Under `ack: :ignore`, a job that returns `:ok` or `{:ok, value}` is not
-  acknowledged: the worker removed its message itself, and a second delete
-  would only cost a statement. Such a worker removes its message only when it
-  succeeds; a cancelled or discarded job is archived, as under any ack. A
-  worker that returns `:ok` without removing its message leaves it claimed,
-  and it is delivered again once its visibility timeout runs out.
+  A cancelled or discarded job, including one that used up its
+  `max_attempts` and a message that cannot be decoded, is always archived
+  with its outcome. The setting travels in the message, so the queue needs no
+  worker module to apply it.
   """
 
   alias PgQueue.Job
