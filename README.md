@@ -18,6 +18,8 @@ First adopter: `helpdesk`, which replaced its Oban instance with `PgQueue`.
 ## Features
 
 - At-least-once delivery with per-queue concurrency limits.
+- `Ecto.Multi` steps (`insert/3,4`, `insert_all/3,4`) that enqueue jobs with
+  the rest of a transaction.
 - Retries with exponential backoff (Oban-style `max_attempts`, a per-worker
   `backoff:` shape or `backoff/1`), per-attempt `timeout:`, plus
   `{:cancel, _}`, `{:discard, _}`, and attempt-neutral `{:snooze, _}`.
