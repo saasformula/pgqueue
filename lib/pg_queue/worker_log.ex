@@ -98,25 +98,23 @@ defmodule PgQueue.WorkerLog do
   defp insert(job, result_kind, error_kind) do
     repo = Config.repo()
 
-    result =
-      repo.transact(fn ->
-        repo.query(
-          "INSERT INTO #{@table} " <>
-            "(msg_id, worker, queue, attempt, result_kind, error_kind, tenant_code, inserted_at) " <>
-            "VALUES ($1, $2, $3, $4, $5, $6, $7, now())",
-          [
-            job.id,
-            worker_name(job.worker),
-            to_string(job.queue),
-            job.attempt,
-            result_kind,
-            error_kind,
-            tenant_code(job.args)
-          ]
-        )
-      end)
-
-    case result do
+    repo.transact(fn ->
+      repo.query(
+        "INSERT INTO #{@table} " <>
+          "(msg_id, worker, queue, attempt, result_kind, error_kind, tenant_code, inserted_at) " <>
+          "VALUES ($1, $2, $3, $4, $5, $6, $7, now())",
+        [
+          job.id,
+          worker_name(job.worker),
+          to_string(job.queue),
+          job.attempt,
+          result_kind,
+          error_kind,
+          tenant_code(job.args)
+        ]
+      )
+    end)
+    |> case do
       {:ok, _} -> :ok
       {:error, error} -> insert_failed(error)
     end
