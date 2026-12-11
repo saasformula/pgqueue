@@ -1,0 +1,52 @@
+defmodule PgQueue.PreparedStatementsTest do
+  @moduledoc """
+  Covers `prepared_statements`: claiming, sending and acknowledging run as
+  statements prepared once per connection and reused, and none is prepared
+  when the setting is off.
+  """
+  use PgQueue.QueueCase, async: false
+
+  alias PgQueue.Pgmq
+  alias PgQueue.TestRepo
+
+  @queue :prepared
+
+  setup do
+    Pgmq.create(@queue)
+    :ok
+  end
+
+  defp prepared do
+    TestRepo.query!("SELECT name FROM pg_prepared_statements WHERE name LIKE 'pgqueue_%'").rows
+    |> List.flatten()
+    |> MapSet.new()
+  end
+
+  defp exercise do
+    {:ok, _id} = Pgmq.send(@queue, %{"n" => 1})
+    {:ok, _ids} = Pgmq.send_batch(@queue, [%{"n" => 2}, %{"n" => 3}])
+    [first, second | _] = Pgmq.read(@queue, 30, 3)
+    true = Pgmq.delete(@queue, first.msg_id)
+    true = Pgmq.delete(@queue, second.msg_id, enqueued_at: second.enqueued_at)
+    :ok = Pgmq.set_vt(@queue, first.msg_id + 2, 0)
+  end
+
+  test "the hot calls are prepared once per connection and reused" do
+    exercise()
+    names = prepared()
+    # send, send_batch, read, delete, delete matched by enqueued_at, set_vt
+    assert MapSet.size(names) == 6
+
+    exercise()
+    assert prepared() == names
+  end
+
+  test "nothing is prepared with prepared_statements: false" do
+    previous = Application.get_env(:pgqueue, PgQueue, [])
+    Application.put_env(:pgqueue, PgQueue, Keyword.put(previous, :prepared_statements, false))
+    on_exit(fn -> Application.put_env(:pgqueue, PgQueue, previous) end)
+
+    exercise()
+    assert prepared() == MapSet.new()
+  end
+end

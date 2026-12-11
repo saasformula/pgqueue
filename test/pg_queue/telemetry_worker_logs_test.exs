@@ -20,9 +20,9 @@ defmodule PgQueue.TelemetryTest.Worker do
 
   # Opens a transaction, writes, and fails it: the log row must survive.
   defp rollback do
-    PgQueue.TestRepo.transaction(fn ->
+    PgQueue.TestRepo.transact(fn ->
       PgQueue.TestRepo.query!("SELECT 1")
-      PgQueue.TestRepo.rollback(:rolled_back)
+      {:error, :rolled_back}
     end)
   end
 end
