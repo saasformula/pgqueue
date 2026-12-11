@@ -46,7 +46,7 @@ First adopter: `helpdesk`, which replaced its Oban instance with `PgQueue`.
 1. Add the dependency:
 
    ```elixir
-   {:pgqueue, git: "https://github.com/saasformula/pgqueue.git"}
+   {:pgqueue, "~> 0.1"}
    ```
 
 2. Configure it against the host's repo — **via app env, not repo
@@ -322,5 +322,14 @@ synchronously at enqueue time, or use `PgQueue.Testing.assert_enqueued/1`
 under `:manual`. `PgQueue.drain_queue/2` runs a queue's jobs synchronously
 (with `with_scheduled: true`, gated and scheduled ones too).
 
-See [`CLAUDE.md`](CLAUDE.md) for the full configuration reference and internal
-semantics.
+The full configuration reference is the "Configuration" section of `PgQueue`'s
+docs; each module documents its own semantics.
+
+## License
+
+Copyright 2026 the PgQueue authors. Released under the Apache License 2.0;
+see [`LICENSE`](LICENSE).
+
+The vendored pgmq install script (`priv/sql/pgmq.sql`) is
+[pgmq](https://github.com/pgmq/pgmq)'s own, under the PostgreSQL License; its
+notice ships beside it in `priv/sql/LICENSE-pgmq`.
