@@ -10,9 +10,11 @@ First release on hex.pm.
 
 - Oban-style workers (`PgQueue.Worker`) backed by pgmq, running on stock
   PostgreSQL from a vendored pure-SQL pgmq install (no `CREATE EXTENSION`).
+- `PgQueue.insert/1` and `PgQueue.insert_all/2`, which batches consecutive
+  jobs for the same queue into one send.
 - Retries with backoff, per-attempt timeouts, `{:cancel, _}`, `{:discard, _}`
-  and attempt-neutral `{:snooze, _}`; archive or delete on completion
-  (`ack:`).
+  and attempt-neutral `{:snooze, _}`; on completion, archive, delete, or
+  leave the message to the worker (`ack: :archive | :delete | :ignore`).
 - Strict per-partition FIFO chains (`PgQueue.Chain`) on `fifo: true` queues.
 - Runtime queues discovered by name prefix (`PgQueue.Discovery`).
 - LISTEN/NOTIFY wake-ups with polling as a fallback (`PgQueue.Notifier`).
