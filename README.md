@@ -70,8 +70,11 @@ First adopter: `helpdesk`, which replaced its Oban instance with `PgQueue`.
    (default 250), `queue_scan_interval`
    (see below), `crontab` and `timezone` (see "Scheduled jobs"), `extensions`
    (see below), `testing` (`:inline` / `:manual`),
-   `db_worker_logs` (default `true`, see "Telemetry and worker_logs") and
-   `worker_logs_queue` (default `:default`).
+   `db_worker_logs` (default `true`, see "Telemetry and worker_logs"),
+   `worker_logs_queue` (default `:default`) and `prepared_statements`
+   (default `true`: claiming, sending and acknowledging run as named prepared
+   statements, one round trip each; set `false` behind a pooler in
+   transaction mode).
 
    **Queues created at runtime.** An entry with a `:prefix` option covers
    every queue whose name starts with that string, including queues created

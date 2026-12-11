@@ -161,7 +161,8 @@ defmodule PgQueue.Pgmq do
       query!(
         "SELECT pgmq.send($1, $2::jsonb, $3::jsonb, " <>
           "clock_timestamp() + make_interval(secs => $4::integer))",
-        [name, payload, headers, to_int(delay)]
+        [name, payload, headers, to_int(delay)],
+        :cached
       )
 
     {:ok, msg_id}
@@ -198,7 +199,8 @@ defmodule PgQueue.Pgmq do
     %{rows: rows} =
       query!(
         "SELECT pgmq.send_batch($1, $2::jsonb[], $3::jsonb[], $4::integer)",
-        [name, payloads, headers, to_int(delay)]
+        [name, payloads, headers, to_int(delay)],
+        :cached
       )
 
     {:ok, Enum.map(rows, fn [msg_id] -> msg_id end)}
@@ -249,7 +251,8 @@ defmodule PgQueue.Pgmq do
   defp claim(function, queue, vt_seconds, qty) do
     messages(
       "SELECT #{@message_columns} FROM pgmq.#{function}($1, $2::integer, $3::integer)",
-      [to_string(queue), to_int(vt_seconds), qty]
+      [to_string(queue), to_int(vt_seconds), qty],
+      :cached
     )
   end
 
@@ -369,13 +372,14 @@ defmodule PgQueue.Pgmq do
   defp on_message(name, call, params, opts) do
     case Keyword.get(opts, :enqueued_at) do
       nil ->
-        query!("SELECT " <> call, params)
+        query!("SELECT " <> call, params, :cached)
 
       %DateTime{} = enqueued_at ->
         query!(
           "SELECT #{call} FROM pgmq.#{queue_table(name)} " <>
             "WHERE msg_id = $2::bigint AND enqueued_at = $#{length(params) + 1}",
-          params ++ [enqueued_at]
+          params ++ [enqueued_at],
+          :cached
         )
     end
   end
@@ -628,8 +632,8 @@ defmodule PgQueue.Pgmq do
 
   # ── Row decoding ──
 
-  defp messages(sql, params \\ []),
-    do: Enum.map(soft_query(sql, params).rows, &row_to_message/1)
+  defp messages(sql, params \\ [], cache \\ nil),
+    do: Enum.map(soft_query(sql, params, cache).rows, &row_to_message/1)
 
   defp archived_messages(sql, params \\ []),
     do: Enum.map(soft_query(sql, params).rows, &row_to_archived/1)
@@ -666,7 +670,20 @@ defmodule PgQueue.Pgmq do
 
   # ── Helpers ──
 
-  defp query!(sql, params), do: repo().query!(sql, params)
+  defp query!(sql, params, cache \\ nil), do: repo().query!(sql, params, opts(sql, cache))
+
+  # A hot statement (`:cached`) is prepared once per connection, under a name
+  # taken from its text, and runs in one round trip from then on: an unnamed
+  # one takes two, a Parse/Describe and then a Bind/Execute. Off with
+  # `prepared_statements: false`, as behind a pooler in transaction mode,
+  # which can't keep a connection's prepared statements.
+  defp opts(sql, :cached) do
+    if Config.fetch!(:prepared_statements),
+      do: [cache_statement: "pgqueue_" <> Base.encode16(:erlang.md5(sql), case: :lower)],
+      else: []
+  end
+
+  defp opts(_sql, nil), do: []
 
   # What a query finds on a queue that is not there: no rows, nothing touched.
   @absent %{rows: [], num_rows: 0}
@@ -674,8 +691,8 @@ defmodule PgQueue.Pgmq do
   # Runs a query, treating "the queue's table doesn't exist yet" (a queue not
   # yet provisioned by `PgQueue.Initializer`) — or pgmq not being installed at
   # all — as an empty result rather than an error.
-  defp soft_query(sql, params \\ []) do
-    case repo().query(sql, params) do
+  defp soft_query(sql, params \\ [], cache \\ nil) do
+    case repo().query(sql, params, opts(sql, cache)) do
       {:ok, result} ->
         result
 
