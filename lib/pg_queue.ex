@@ -40,15 +40,29 @@ defmodule PgQueue do
   partition). Bare `PgQueue.Worker` jobs on a fifo queue share pgmq's default
   group and so serialize — dedicate fifo queues to chained workloads.
 
-  Any entry may also set `poll_interval` and `job_timeout`, which override the
-  global ones for that queue's producers. `job_timeout` is how long a claimed
-  job stays hidden from other claimers: milliseconds (pgmq counts whole
-  seconds, at least one), or `:infinity` (the default, a 3-day claim). A job
-  whose runner died mid-run, in a crash or a deploy, is claimed again once it
-  passes, so it must outlast the queue's longest run. A queue whose jobs must
-  recover quickly sets its own:
+  Any entry may also set `poll_interval`, `job_timeout` and `heartbeat`, which
+  override the global ones for that queue's producers.
 
-      queues: [default: 10, layouts: [concurrency: 2, job_timeout: :timer.minutes(5)]]
+  `job_timeout` is how long a claimed job stays hidden from other claimers:
+  milliseconds (pgmq counts whole seconds, at least one), or `:infinity` (the
+  default, a 3-day claim). Without a `heartbeat`, a job whose runner died
+  mid-run, as in a crash, is claimed again once it passes, so it must outlast
+  the queue's longest run.
+
+  `heartbeat` (milliseconds, off by default) renews a running job's claim
+  that often, each time for `job_timeout` more. The claim then lasts as long
+  as the job runs, however long that is, and a job whose runner died is
+  claimed again within `job_timeout`. A renewal is one small `UPDATE` of the
+  job's message, and a job that ends before its first beat makes none. It
+  must be shorter than `job_timeout`; a few times shorter lets a claim survive
+  a missed beat:
+
+      queues: [default: 10, layouts: [concurrency: 2, job_timeout: 90_000, heartbeat: 20_000]]
+
+  A producer that shuts down, as in a deploy, stops the jobs it is running and
+  makes their messages visible again at once, without counting the attempt
+  the shutdown cut short, then notifies the queue, so another instance runs
+  them right away whatever their `job_timeout`.
 
   The host app adds `PgQueue.child_specs/0` to its supervision tree, after its
   repo. `PgQueue.Migration` installs pgmq, which keeps every queue's tables in
@@ -103,6 +117,7 @@ defmodule PgQueue do
 
   alias PgQueue.Config
   alias PgQueue.Cron
+  alias PgQueue.Heartbeat
   alias PgQueue.Initializer
   alias PgQueue.Job
   alias PgQueue.Notifier
@@ -315,10 +330,19 @@ defmodule PgQueue do
   leaving the message claimed keeps the record truthful, and the visibility
   timeout re-delivers it exactly as it always re-delivered unacknowledged
   jobs.
+
+  ## Options
+
+    * `:heartbeat` - renews the job's claim every this many milliseconds
+      while it runs, and stops before the outcome is applied (the queue's
+      `heartbeat`). Off when `nil`, the default.
+    * `:claim` - with `:heartbeat`, the seconds each renewal hides the
+      message for, counted from the renewal (the queue's `job_timeout`).
   """
-  @spec execute_claimed(Pgmq.queue(), Job.t()) :: atom()
-  def execute_claimed(queue, %Job{} = job) do
-    apply_claimed_result(queue, job, run_job(job))
+  @spec execute_claimed(Pgmq.queue(), Job.t(), keyword()) :: atom()
+  def execute_claimed(queue, %Job{} = job, opts \\ []) do
+    outcome = Heartbeat.around(queue, job, opts, fn -> run_job(job) end)
+    apply_claimed_result(queue, job, outcome)
   end
 
   defp apply_claimed_result(queue, job, outcome) do
@@ -746,6 +770,7 @@ defmodule PgQueue do
     else
       config = Config.all()
       queues = Queues.parse!(config[:queues])
+      :ok = Queues.check_heartbeats!(queues, config)
       queue_names = Enum.map(queues.exact, fn {queue, _opts} -> queue end)
       discovery = queues.prefixes != []
 
@@ -756,7 +781,8 @@ defmodule PgQueue do
            concurrency: opts[:concurrency],
            fifo: opts[:fifo],
            poll_interval: opts[:poll_interval] || config[:poll_interval],
-           job_timeout: opts[:job_timeout] || config[:job_timeout]}
+           job_timeout: opts[:job_timeout] || config[:job_timeout],
+           heartbeat: opts[:heartbeat] || config[:heartbeat]}
         end
 
       pruner =
@@ -789,6 +815,7 @@ defmodule PgQueue do
              scan_interval: config[:queue_scan_interval],
              poll_interval: config[:poll_interval],
              job_timeout: config[:job_timeout],
+             heartbeat: config[:heartbeat],
              notify: config[:notify]}
           ]
         else

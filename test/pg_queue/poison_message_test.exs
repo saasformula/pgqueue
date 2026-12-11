@@ -94,9 +94,10 @@ defmodule PgQueue.PoisonMessageTest do
       # poison messages can only come from dispatch itself (the discard
       # re-claim and the completion top-up), which is exactly the behavior
       # under test.
-      start_supervised!(
-        {Producer, queue: @queue, concurrency: 1, poll_interval: 60_000, job_timeout: 60}
-      )
+      producer =
+        start_supervised!(
+          {Producer, queue: @queue, concurrency: 1, poll_interval: 60_000, job_timeout: 60}
+        )
 
       assert_receive {:ran, "good"}, 5_000
       assert_receive {:ran, "trailer"}, 5_000
@@ -114,6 +115,19 @@ defmodule PgQueue.PoisonMessageTest do
       assert malformed_reason =~ "undecodable"
 
       assert %{status: "completed"} = archived[good_id]
+
+      # The trailer acknowledged before the test ends: shutting the producer
+      # down kills a job still running, and one killed holding the sandbox's
+      # connection takes it down.
+      assert wait_until(fn -> :sys.get_state(producer).running == %{} end)
+    end
+  end
+
+  defp wait_until(fun, attempts \\ 100) do
+    cond do
+      fun.() -> true
+      attempts == 0 -> false
+      true -> Process.sleep(20) && wait_until(fun, attempts - 1)
     end
   end
 end

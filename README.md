@@ -64,11 +64,17 @@ First adopter: `helpdesk`, which replaced its Oban instance with `PgQueue`.
 
    A queue is `name: concurrency`, or `name: [concurrency: n, fifo: true]`
    for strict-FIFO claiming — dedicate `fifo` queues to `PgQueue.Chain`
-   workloads. Any entry may also set `poll_interval` and `job_timeout` (how
+   workloads. Any entry may also set `poll_interval`, `job_timeout` (how
    long a claimed job stays hidden from other claimers: ms, or `:infinity`,
-   the default 3-day claim), each overriding the global one for that queue:
-   `layouts: [concurrency: 2, job_timeout: :timer.minutes(5)]` claims a dead
-   runner's job again within 5 minutes. Other keys: `notify_throttle_ms`
+   the default 3-day claim) and `heartbeat` (how often a running job renews
+   its claim, for `job_timeout` more: ms, off by default), each overriding
+   the global one for that queue. With a heartbeat a claim lasts as long as
+   its job runs, and lapses once its runner is gone:
+   `layouts: [concurrency: 2, job_timeout: 90_000, heartbeat: 20_000]` runs
+   a job for as long as it needs, and claims a crashed runner's job again
+   within 90 seconds. A producer that shuts down, as in a deploy, stops its
+   running jobs and makes them visible again at once, without counting the
+   attempt, so another instance runs them right away. Other keys: `notify_throttle_ms`
    (default 250), `queue_scan_interval`
    (see below), `crontab` and `timezone` (see "Scheduled jobs"), `extensions`
    (see below), `testing` (`:inline` / `:manual`),
@@ -199,8 +205,8 @@ order).
 - **Backoff and timeouts** — `use PgQueue.Worker, backoff: [initial: 1,
   factor: 2, max: 60, jitter: false]` shapes the retry delay (or define
   `backoff/1`); `timeout: ms` (or `timeout/1`) kills an attempt that runs too
-  long, failing it with `{:error, {:timeout, ms}}`. Keep timeouts below the
-  queue's `job_timeout`.
+  long, failing it with `{:error, {:timeout, ms}}`. On a queue without a
+  `heartbeat`, keep timeouts below its `job_timeout`.
 - **Archive or delete** — a finished job (completed, cancelled or discarded)
   is archived with its outcome by default and kept for `prune_max_age`.
   `use PgQueue.Worker, ack: :delete`, or `MyWorker.new(args, ack: :delete)`

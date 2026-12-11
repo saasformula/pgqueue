@@ -60,6 +60,7 @@ defmodule PgQueue.Discovery do
       scan_interval: Keyword.get(opts, :scan_interval, Config.fetch!(:queue_scan_interval)),
       poll_interval: Keyword.get(opts, :poll_interval, Config.fetch!(:poll_interval)),
       job_timeout: Keyword.get(opts, :job_timeout, Config.fetch!(:job_timeout)),
+      heartbeat: Keyword.get(opts, :heartbeat, Config.fetch!(:heartbeat)),
       notify: Keyword.get(opts, :notify, Config.fetch!(:notify))
     }
 
@@ -162,6 +163,7 @@ defmodule PgQueue.Discovery do
        fifo: opts[:fifo],
        poll_interval: opts[:poll_interval] || state.poll_interval,
        job_timeout: opts[:job_timeout] || state.job_timeout,
+       heartbeat: opts[:heartbeat] || state.heartbeat,
        runtime: true}
 
     case DynamicSupervisor.start_child(@supervisor, queue_supervisor(queue, producer)) do

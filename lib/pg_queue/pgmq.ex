@@ -24,6 +24,10 @@ defmodule PgQueue.Pgmq do
       keys) and read back by `archived/1`;
     * `set_vt/3` / `snooze/3` — `pgmq.set_vt` (snooze also rolls back the `read_ct`
       the claim added, since pgmq has no snooze primitive);
+    * `renew/4` / `release/2` — a running job's claim, kept alive by its
+      heartbeat and handed back when its producer shuts down: each one
+      `UPDATE` of the queue's table, since `pgmq.set_vt` reads the message back
+      and takes one message at a time;
     * `purge/1` / `metrics/1` — `pgmq.purge_queue` / `pgmq.metrics`;
     * `enable_notify/2` / `notify/1` / `notify_channel/1` — pgmq's throttled
       insert NOTIFY trigger (`pgmq.enable_notify_insert`) plus a manual nudge on
@@ -367,6 +371,66 @@ defmodule PgQueue.Pgmq do
     :ok
   end
 
+  @doc """
+  Keeps a claimed message hidden for `vt_seconds` more, counted from now:
+  what a running job's heartbeat does to its claim (the queue's `heartbeat`,
+  see `PgQueue`). Unlike `set_vt/4` it is one `UPDATE` on the queue's table
+  that reads nothing back, so it costs the same whatever the message's size.
+
+  Takes `:enqueued_at` (see `delete/3`) and `:read_ct`: given the claim's
+  `read_ct`, it touches the message only while nobody has claimed it since.
+  Returns whether it touched it.
+  """
+  @spec renew(queue(), integer(), pos_integer(), keyword()) :: boolean()
+  def renew(queue, msg_id, vt_seconds, opts \\ []) do
+    {same_claim, params} = same_claim(opts, [msg_id, to_int(vt_seconds)])
+
+    %{num_rows: rows} =
+      query!(
+        "UPDATE pgmq.#{queue_table(queue)} " <>
+          "SET vt = clock_timestamp() + $2::integer * interval '1 second' " <>
+          "WHERE msg_id = $1#{same_claim}",
+        params
+      )
+
+    rows == 1
+  end
+
+  @doc """
+  Makes claimed messages visible again now, and takes back the `read_ct` each
+  claim added, as `snooze/4` does: what a producer does for the jobs it stops
+  as it shuts down, so another instance runs them at once, and the attempt
+  they lost to the shutdown isn't counted. One `UPDATE` for them all.
+
+  Each claim is `{msg_id, enqueued_at, read_ct}`, as the claimed job has
+  them; `nil` for either of the last two matches any. A message that left the
+  queue, or that someone claimed since (its `read_ct` moved on), is left
+  alone. Returns how many messages it released.
+  """
+  @spec release(queue(), [{integer(), DateTime.t() | nil, non_neg_integer() | nil}]) ::
+          non_neg_integer()
+  def release(_queue, []), do: 0
+
+  def release(queue, claims) when is_list(claims) do
+    %{num_rows: rows} =
+      query!(
+        "UPDATE pgmq.#{queue_table(queue)} AS q " <>
+          "SET vt = clock_timestamp(), read_ct = GREATEST(q.read_ct - 1, 0) " <>
+          "FROM unnest($1::bigint[], $2::timestamptz[], $3::integer[]) " <>
+          "AS c(msg_id, enqueued_at, read_ct) " <>
+          "WHERE q.msg_id = c.msg_id " <>
+          "AND (c.enqueued_at IS NULL OR q.enqueued_at = c.enqueued_at) " <>
+          "AND (c.read_ct IS NULL OR q.read_ct = c.read_ct)",
+        [
+          Enum.map(claims, &elem(&1, 0)),
+          Enum.map(claims, &elem(&1, 1)),
+          Enum.map(claims, &elem(&1, 2))
+        ]
+      )
+
+    rows
+  end
+
   # Runs a pgmq function on message $2 of queue $1: on that `msg_id` alone, or,
   # given `:enqueued_at`, only when the message is also the one enqueued then.
   defp on_message(name, call, params, opts) do
@@ -389,6 +453,16 @@ defmodule PgQueue.Pgmq do
     case Keyword.get(opts, :enqueued_at) do
       nil -> {"", params}
       %DateTime{} = at -> {" AND enqueued_at = $#{length(params) + 1}", params ++ [at]}
+    end
+  end
+
+  # The same check, narrowed to one claim of the message by its `read_ct`.
+  defp same_claim(opts, params) do
+    {same_message, params} = same_message(opts, params)
+
+    case Keyword.get(opts, :read_ct) do
+      nil -> {same_message, params}
+      read_ct -> {same_message <> " AND read_ct = $#{length(params) + 1}", params ++ [read_ct]}
     end
   end
 
