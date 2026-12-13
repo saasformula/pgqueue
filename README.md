@@ -305,6 +305,40 @@ under `:manual`. `PgQueue.drain_queue/2` runs a queue's jobs synchronously
 them. The full configuration reference is the "Configuration" section of
 `PgQueue`'s docs; each module documents its own semantics.
 
+## Roadmap
+
+What is planned after 0.1. None of it is in a release yet, and the order and
+details may change; [`CHANGELOG.md`](CHANGELOG.md) records what ships.
+
+**In progress**
+
+- **Unique jobs** — a `unique:` option, per worker or per job: while a job
+  with the same key counts, enqueuing another returns the existing job instead
+  of adding a duplicate.
+- **Pausing queues** — `PgQueue.pause_queue/1` and `resume_queue/1` stop and
+  restart claiming on every node. A pause outlasts restarts and deploys, until
+  someone resumes the queue.
+- **Claim heartbeat** — `heartbeat:` renews a job's claim while it runs, so a
+  crashed node's jobs run again within `job_timeout`, however long the queue's
+  jobs take. A node that shuts down hands its running jobs back at once.
+- **Inserts that never wait on each other** — with `notify: true`, a send no
+  longer waits for another open transaction sending to the same queue.
+
+**Next**
+
+- **Scaling queues at runtime** — change a queue's concurrency without a
+  deploy.
+- **Global concurrency limits** — cap a queue's running jobs across all nodes
+  (`concurrency` applies to each node). This builds on the claim heartbeat,
+  which frees a crashed node's share of the limit.
+
+**Later**
+
+- **Rate limits** — cap how many of a queue's jobs start per time window,
+  across all nodes.
+- **Per-partition limits** — cap the running jobs per tenant or other key
+  (`PgQueue.Chain` allows exactly one).
+
 ## License
 
 Copyright 2026 the PgQueue authors. Released under the Apache License 2.0;
