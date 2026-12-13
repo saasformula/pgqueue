@@ -309,6 +309,7 @@ them. The full configuration reference is the "Configuration" section of
 
 What PgQueue already does, and what comes next, roughly in order:
 
+- [x] Thin wrapper on PGMQ
 - [x] Workers with retries, backoff and per-attempt timeouts
 - [x] Bulk inserts and `Ecto.Multi` steps
 - [x] Archive, delete or self-acknowledge a completed job (`ack:`)
