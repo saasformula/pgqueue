@@ -14,8 +14,7 @@ follows [Semantic Versioning](https://semver.org/).
   with `conflict?: true`; `insert_all/2`, Multi steps and cron entries do the
   same. Enforced by a partial unique index per queue, which every queue gets
   when it is created. Queues created by an earlier version get theirs at
-  the next boot,
-  or without holding their writes from a migration calling
+  the next boot, or without holding their writes from a migration calling
   `PgQueue.Migration.up_unique_indexes/1` with `concurrently: true`.
 
 ## [0.1.1] - 2026-12-16
