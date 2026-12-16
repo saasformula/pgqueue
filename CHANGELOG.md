@@ -13,9 +13,25 @@ follows [Semantic Versioning](https://semver.org/).
   or finished within `period`. `insert/2` returns the job holding the key,
   with `conflict?: true`; `insert_all/2`, Multi steps and cron entries do the
   same. Enforced by a partial unique index per queue, which every queue gets
-  when it is created. Queues created by 0.1.0 get theirs at the next boot,
+  when it is created. Queues created by an earlier version get theirs at
+  the next boot,
   or without holding their writes from a migration calling
   `PgQueue.Migration.up_unique_indexes/1` with `concurrently: true`.
+
+## [0.1.1] - 2026-12-16
+
+### Fixed
+
+- A claimed message whose `"ack"` mode is not recognized is no longer
+  destroyed at claim time. `decode/2` read it with
+  `String.to_existing_atom/1`, which raised on a mode with no live atom —
+  archiving the message `discarded` as undecodable, so a rolling deploy
+  could permanently drop a valid job enqueued by a newer node — and let a
+  stray value pass as whatever atom happened to be loaded. An unrecognized
+  ack now decodes as `:invalid`, and the job fails
+  `{:error, {:unknown_ack, :invalid}}` through the ordinary retry/discard
+  path, like an unknown worker, instead of running under acknowledgement
+  semantics the node cannot honor.
 
 ## [0.1.0] - 2026-12-11
 
@@ -37,4 +53,6 @@ First release on hex.pm. Requires Elixir 1.18 or later.
   month.
 - Inline and manual test modes with `assert_enqueued` helpers.
 
+[Unreleased]: https://github.com/saasformula/pgqueue/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/saasformula/pgqueue/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/saasformula/pgqueue/releases/tag/v0.1.0

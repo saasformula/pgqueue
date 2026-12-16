@@ -12,7 +12,9 @@ defmodule PgQueue.Job do
   `PgQueue.run_job/1` fails the job with `{:error, {:unknown_worker, name}}`.
 
   `ack` is how the queue acknowledges the finished job: `:archive` (the
-  default) or `:delete`. See "Acknowledgement" in `PgQueue.Worker`.
+  default), `:delete` or `:ignore` — see "Acknowledgement" in
+  `PgQueue.Worker`. It's assigned to `:invalid` when the dev sets an
+  unknown value.
 
   `unique` holds the job's unique options (see `PgQueue.Unique`), `nil` for
   a job that has none. `conflict?` is `true` on the job `PgQueue.insert/2`
@@ -51,5 +53,5 @@ defmodule PgQueue.Job do
           conflict?: boolean()
         }
 
-  @type ack :: :archive | :delete | :ignore
+  @type ack :: :archive | :delete | :ignore | :invalid
 end
