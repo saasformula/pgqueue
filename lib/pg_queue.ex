@@ -390,9 +390,9 @@ defmodule PgQueue do
   `{:error, {:unknown_worker, name}}`: it retries with backoff — during a
   rolling deploy a newer node that has the module can claim it meanwhile — and
   a worker that no longer exists anywhere discards after `max_attempts`. A job
-  whose stored ack mode this node does not recognize (its `ack` is still a
-  string) fails with `{:error, {:unknown_ack, mode}}` the same way, instead of
-  running under acknowledgement semantics it cannot honor.
+  whose stored ack mode is not recognized decodes with `ack: :invalid` and
+  fails with `{:error, {:unknown_ack, :invalid}}` the same way, instead of
+  running under acknowledgement semantics this node cannot honor.
   """
   @spec run_job(Job.t()) ::
           {:ok, term()}
@@ -407,7 +407,7 @@ defmodule PgQueue do
 
   def run_job(%Job{worker: worker, ack: :invalid}) do
     Logger.warning("PgQueue: invalid ack mode set on worker #{worker}")
-    {:error, {:unknown_ack, ack}}
+    {:error, {:unknown_ack, :invalid}}
   end
 
   def run_job(%Job{worker: worker} = job) do
@@ -768,7 +768,7 @@ defmodule PgQueue do
   defp to_ack("archive"), do: :archive
   defp to_ack("delete"), do: :delete
   defp to_ack("ignore"), do: :ignore
-  defp to_ack(ack), do: :invalid
+  defp to_ack(_unknown_mode), do: :invalid
 
   # ── Supervision / config ──
 
