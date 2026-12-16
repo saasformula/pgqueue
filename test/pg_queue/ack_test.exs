@@ -291,16 +291,44 @@ defmodule PgQueue.AckTest do
       assert [%{msg_id: ^msg_id, status: "discarded"}] = Pgmq.archived(@queue)
     end
 
-    test "includes one whose ack names no atom" do
+    test "includes one whose ack is not even a string" do
+      {:ok, msg_id} =
+        Pgmq.send(@queue, %{"worker" => to_string(ArchiveWorker), "args" => %{}, "ack" => 42})
+
+      assert %{discarded: 1} = PgQueue.drain_queue(@queue)
+
+      assert [%{msg_id: ^msg_id, status: "discarded", meta: %{"reason" => reason}}] =
+               Pgmq.archived(@queue)
+
+      assert reason =~ "undecodable"
+    end
+  end
+
+  describe "a job whose ack mode this node does not recognize" do
+    # A newer node's job claimed mid-rolling-deploy: the retry keeps it
+    # claimable by a node that understands the mode, instead of discarding a
+    # valid job at claim time — same contract as an unknown worker.
+    test "fails and retries without running the worker, then discards" do
       {:ok, msg_id} =
         Pgmq.send(@queue, %{
           "worker" => to_string(ArchiveWorker),
           "args" => %{"outcome" => "ok"},
+          "max_attempts" => 2,
           "ack" => "pg_queue_ack_test_no_such_ack"
         })
 
+      # Ran, the "ok" outcome would complete the job; it is retried instead.
+      assert %{retried: 1} = PgQueue.drain_queue(@queue)
+
+      # The retry backoff has not elapsed; wake the message for its last attempt.
+      Pgmq.make_all_visible(@queue)
       assert %{discarded: 1} = PgQueue.drain_queue(@queue)
-      assert [%{msg_id: ^msg_id, status: "discarded"}] = Pgmq.archived(@queue)
+
+      assert [%{msg_id: ^msg_id, status: "discarded", meta: %{"reason" => reason}}] =
+               Pgmq.archived(@queue)
+
+      assert reason =~ "unknown_ack"
+      assert reason =~ "pg_queue_ack_test_no_such_ack"
     end
   end
 

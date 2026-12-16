@@ -12,7 +12,11 @@ defmodule PgQueue.Job do
   `PgQueue.run_job/1` fails the job with `{:error, {:unknown_worker, name}}`.
 
   `ack` is how the queue acknowledges the finished job: `:archive` (the
-  default) or `:delete`. See "Acknowledgement" in `PgQueue.Worker`.
+  default), `:delete` or `:ignore` — see "Acknowledgement" in
+  `PgQueue.Worker`. Like `worker`, when a claimed message carries an ack mode
+  this node does not recognize (only a newer node has it), it stays the raw
+  string and `PgQueue.run_job/1` fails the job with
+  `{:error, {:unknown_ack, mode}}`.
   """
 
   @enforce_keys [:queue, :worker, :args, :max_attempts]
@@ -38,7 +42,7 @@ defmodule PgQueue.Job do
           attempt: pos_integer() | nil,
           enqueued_at: DateTime.t() | nil,
           schedule_in: non_neg_integer() | nil,
-          ack: ack(),
+          ack: ack() | String.t(),
           meta: map()
         }
 

@@ -389,7 +389,10 @@ defmodule PgQueue do
   decoded (its `worker` is still a string) fails with
   `{:error, {:unknown_worker, name}}`: it retries with backoff — during a
   rolling deploy a newer node that has the module can claim it meanwhile — and
-  a worker that no longer exists anywhere discards after `max_attempts`.
+  a worker that no longer exists anywhere discards after `max_attempts`. A job
+  whose stored ack mode this node does not recognize (its `ack` is still a
+  string) fails with `{:error, {:unknown_ack, mode}}` the same way, instead of
+  running under acknowledgement semantics it cannot honor.
   """
   @spec run_job(Job.t()) ::
           {:ok, term()}
@@ -400,6 +403,11 @@ defmodule PgQueue do
   def run_job(%Job{worker: worker}) when is_binary(worker) do
     Logger.warning("PgQueue: unknown worker #{worker} (module not loaded on this node)")
     {:error, {:unknown_worker, worker}}
+  end
+
+  def run_job(%Job{ack: ack}) when is_binary(ack) do
+    Logger.warning("PgQueue: unknown ack mode #{ack} (not supported on this node)")
+    {:error, {:unknown_ack, ack}}
   end
 
   def run_job(%Job{worker: worker} = job) do
@@ -731,7 +739,6 @@ defmodule PgQueue do
         message: message
       }) do
     max_attempts = Map.get(message, "max_attempts") || PgQueue.Worker.default_max_attempts()
-    ack = Map.get(message, "ack", "archive") |> String.to_existing_atom()
 
     %Job{
       id: msg_id,
@@ -741,7 +748,7 @@ defmodule PgQueue do
       max_attempts: max_attempts,
       attempt: read_ct,
       enqueued_at: enqueued_at,
-      ack: ack,
+      ack: to_ack(Map.get(message, "ack")),
       meta: message["meta"] || %{}
     }
   end
@@ -756,6 +763,20 @@ defmodule PgQueue do
   rescue
     ArgumentError -> worker
   end
+
+  # The ack modes are the closed set of `t:PgQueue.Job.ack/0`, spelled out
+  # rather than read with `String.to_existing_atom/1`, which would raise the
+  # decoder on stored data — and map a stray value onto whichever atom happens
+  # to be loaded. A mode this node does not recognize (a newer node's job
+  # claimed mid-rolling-deploy) keeps its string, and `run_job/1` fails the job
+  # through the ordinary retry/discard path, like an unknown worker: it is
+  # never run under acknowledgement semantics this node cannot honor, and never
+  # discarded at claim time while a newer node may still understand it.
+  defp to_ack(nil), do: :archive
+  defp to_ack("archive"), do: :archive
+  defp to_ack("delete"), do: :delete
+  defp to_ack("ignore"), do: :ignore
+  defp to_ack(ack) when is_binary(ack), do: ack
 
   # ── Supervision / config ──
 
