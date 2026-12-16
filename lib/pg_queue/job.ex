@@ -13,7 +13,8 @@ defmodule PgQueue.Job do
 
   `ack` is how the queue acknowledges the finished job: `:archive` (the
   default), `:delete` or `:ignore` — see "Acknowledgement" in
-  `PgQueue.Worker`.
+  `PgQueue.Worker`. It's assigned to `:invalid` when the dev sets an
+  unknown value.
   """
 
   @enforce_keys [:queue, :worker, :args, :max_attempts]
@@ -43,5 +44,5 @@ defmodule PgQueue.Job do
           meta: map()
         }
 
-  @type ack :: :archive | :delete | :ignore
+  @type ack :: :archive | :delete | :ignore | :invalid
 end
