@@ -12,7 +12,9 @@ defmodule PgQueue.Job do
   `PgQueue.run_job/1` fails the job with `{:error, {:unknown_worker, name}}`.
 
   `ack` is how the queue acknowledges the finished job: `:archive` (the
-  default) or `:delete`. See "Acknowledgement" in `PgQueue.Worker`.
+  default), `:delete` or `:ignore` — see "Acknowledgement" in
+  `PgQueue.Worker`. It's assigned to `:invalid` when the dev sets an
+  unknown value.
   """
 
   @enforce_keys [:queue, :worker, :args, :max_attempts]
@@ -42,5 +44,5 @@ defmodule PgQueue.Job do
           meta: map()
         }
 
-  @type ack :: :archive | :delete | :ignore
+  @type ack :: :archive | :delete | :ignore | :invalid
 end

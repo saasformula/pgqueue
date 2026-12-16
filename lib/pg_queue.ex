@@ -389,7 +389,10 @@ defmodule PgQueue do
   decoded (its `worker` is still a string) fails with
   `{:error, {:unknown_worker, name}}`: it retries with backoff — during a
   rolling deploy a newer node that has the module can claim it meanwhile — and
-  a worker that no longer exists anywhere discards after `max_attempts`.
+  a worker that no longer exists anywhere discards after `max_attempts`. A job
+  whose stored ack mode is not recognized decodes with `ack: :invalid` and
+  fails with `{:error, {:unknown_ack, :invalid}}` the same way, instead of
+  running under acknowledgement semantics this node cannot honor.
   """
   @spec run_job(Job.t()) ::
           {:ok, term()}
@@ -400,6 +403,11 @@ defmodule PgQueue do
   def run_job(%Job{worker: worker}) when is_binary(worker) do
     Logger.warning("PgQueue: unknown worker #{worker} (module not loaded on this node)")
     {:error, {:unknown_worker, worker}}
+  end
+
+  def run_job(%Job{worker: worker, ack: :invalid}) do
+    Logger.warning("PgQueue: invalid ack mode set on worker #{worker}")
+    {:error, {:unknown_ack, :invalid}}
   end
 
   def run_job(%Job{worker: worker} = job) do
@@ -731,7 +739,6 @@ defmodule PgQueue do
         message: message
       }) do
     max_attempts = Map.get(message, "max_attempts") || PgQueue.Worker.default_max_attempts()
-    ack = Map.get(message, "ack", "archive") |> String.to_existing_atom()
 
     %Job{
       id: msg_id,
@@ -741,7 +748,7 @@ defmodule PgQueue do
       max_attempts: max_attempts,
       attempt: read_ct,
       enqueued_at: enqueued_at,
-      ack: ack,
+      ack: to_ack(message["ack"]),
       meta: message["meta"] || %{}
     }
   end
@@ -756,6 +763,12 @@ defmodule PgQueue do
   rescue
     ArgumentError -> worker
   end
+
+  defp to_ack(nil), do: :archive
+  defp to_ack("archive"), do: :archive
+  defp to_ack("delete"), do: :delete
+  defp to_ack("ignore"), do: :ignore
+  defp to_ack(_unknown_mode), do: :invalid
 
   # ── Supervision / config ──
 
