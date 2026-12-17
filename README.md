@@ -305,6 +305,39 @@ under `:manual`. `PgQueue.drain_queue/2` runs a queue's jobs synchronously
 them. The full configuration reference is the "Configuration" section of
 `PgQueue`'s docs; each module documents its own semantics.
 
+## Roadmap
+
+What PgQueue already does, and what comes next, roughly in order:
+
+- [x] Thin wrapper over PGMQ
+- [x] Workers with retries, backoff and per-attempt timeouts
+- [x] Bulk inserts and `Ecto.Multi` steps
+- [x] Archive, delete or self-acknowledge a completed job (`ack:`)
+- [x] Strict FIFO per partition (`PgQueue.Chain`)
+- [x] Queues created at runtime, matched by name prefix
+- [x] LISTEN/NOTIFY wake-ups, with polling as the fallback
+- [x] Scheduled jobs (`crontab:`)
+- [x] Telemetry events and the `worker_logs` failure table
+- [x] Extension hooks for libraries built on the queue
+- [x] Inline and manual test modes
+- [ ] **Unique jobs** — while a job with the same key counts, enqueuing
+  another returns the existing job instead of adding a duplicate
+- [ ] **Pausing queues** — stop and resume claiming on every node, with a
+  pause that outlasts restarts and deploys
+- [ ] **Claim heartbeat** — renew a job's claim while it runs, so a crashed
+  node's jobs run again soon, however long the queue's jobs take
+- [ ] **Inserts that never wait on each other** — with `notify: true`, a send
+  no longer waits for another open transaction sending to the same queue
+- [ ] **Scaling queues at runtime** — change a queue's concurrency without a
+  deploy
+- [ ] **Global concurrency limits** — cap a queue's running jobs across all
+  nodes
+- [ ] **Rate limits** — cap how many of a queue's jobs start per time window,
+  across all nodes
+- [ ] **Per-partition limits** — cap the running jobs per tenant or other key
+
+[`CHANGELOG.md`](CHANGELOG.md) records what ships in each release.
+
 ## License
 
 Copyright 2026 the PgQueue authors. Released under the Apache License 2.0;
