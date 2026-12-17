@@ -68,6 +68,54 @@ defmodule PgQueue.ProducerTest do
       assert_received {:read, 3}
       refute_received {:read, _}
     end
+
+    test "queue one wake-up between them, not one each" do
+      with_testing_mode(:manual, fn ->
+        for _ <- 1..6, do: {:ok, _} = PgQueue.insert(BlockingWorker.new(%{}))
+      end)
+
+      producer =
+        start_supervised!(
+          {Producer, queue: @queue, concurrency: 3, poll_interval: 60_000, job_timeout: 60}
+        )
+
+      first = for _ <- 1..3, do: assert_running()
+
+      :sys.suspend(producer)
+      Enum.each(first, &send(&1, :continue))
+      wait_for_results(producer, 3)
+
+      # Every message the producer takes from its inbox from here on comes to
+      # this test as a trace.
+      :erlang.trace(producer, true, [:receive])
+
+      on_exit(fn ->
+        if Process.alive?(producer), do: :erlang.trace(producer, false, [:receive])
+      end)
+
+      :sys.resume(producer)
+
+      for _ <- 1..3, do: assert_running()
+      :sys.get_state(producer)
+      :erlang.trace(producer, false, [:receive])
+
+      assert wake_ups(producer) == 1
+    end
+  end
+
+  # The wake-ups the producer received, from the traces sent to this test:
+  # `:claim`, or `:notify`, which it sent itself before wake-ups were
+  # coalesced (no notifier runs here).
+  defp wake_ups(producer, count \\ 0) do
+    receive do
+      {:trace, ^producer, :receive, wake_up} when wake_up in [:claim, :notify] ->
+        wake_ups(producer, count + 1)
+
+      {:trace, ^producer, :receive, _message} ->
+        wake_ups(producer, count)
+    after
+      0 -> count
+    end
   end
 
   defp assert_running do

@@ -4,6 +4,18 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 follows [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Changed
+
+- A busy producer claims far more jobs per read. A finished job used to
+  queue the producer a wake-up of its own, and each wake-up read for the
+  one or two slots freed since the last read, while the results behind it
+  waited with their slots idle. Now the producer keeps at most one wake-up
+  waiting, and results that arrive meanwhile only free their slots, so one
+  read claims for all of them. On a Mergefold workflow benchmark, reads went
+  from about 3 jobs to about 34, and throughput rose 22%.
+
 ## [0.1.1] - 2026-12-16
 
 ### Fixed
