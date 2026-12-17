@@ -6,6 +6,10 @@ follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-17
+
+The producer is optimized for bursts of 10,000+ messages.
+
 ### Changed
 
 - A busy producer claims far more jobs per read. A finished job used to
@@ -59,5 +63,7 @@ First release on hex.pm. Requires Elixir 1.18 or later.
   month.
 - Inline and manual test modes with `assert_enqueued` helpers.
 
+[Unreleased]: https://github.com/saasformula/pgqueue/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/saasformula/pgqueue/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/saasformula/pgqueue/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/saasformula/pgqueue/releases/tag/v0.1.0
