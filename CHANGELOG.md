@@ -6,6 +6,20 @@ follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-17
+
+The producer is optimized for bursts of jobs and spends far fewer database
+reads on them:
+
+- When many jobs finish at once, the producer replaces them all with one
+  read. It used to make one read per finished job.
+- When jobs are enqueued while that read is still waiting to run, the
+  notification adds no read of its own: the waiting read picks up the new
+  jobs too.
+
+Every read spared is a round trip to Postgres that the next jobs no longer
+wait behind, so a burst clears faster.
+
 ### Changed
 
 - A busy producer claims far more jobs per read. A finished job used to
@@ -15,6 +29,14 @@ follows [Semantic Versioning](https://semver.org/).
   waiting, and results that arrive meanwhile only free their slots, so one
   read claims for all of them. On a Mergefold workflow benchmark, reads went
   from about 3 jobs to about 34, and throughput rose 22%.
+- A wake-up from the notifier now queues the producer's own wake-up, like
+  a finished job, instead of reading at once. A wake-up already waiting
+  reads for every free slot when it comes up, the new messages included, so
+  reading at the notifier's wake-up as well made two reads where one would
+  do. With a notification per insert (`notify_throttle_ms: 0`), 4 slots and
+  jobs that do nothing, each read claimed 1.25 jobs instead of 1.14, and
+  throughput rose 6%. With fewer notifications or 2 slots, nothing changed
+  beyond noise.
 
 ## [0.1.1] - 2026-12-16
 
@@ -51,5 +73,7 @@ First release on hex.pm. Requires Elixir 1.18 or later.
   month.
 - Inline and manual test modes with `assert_enqueued` helpers.
 
+[Unreleased]: https://github.com/saasformula/pgqueue/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/saasformula/pgqueue/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/saasformula/pgqueue/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/saasformula/pgqueue/releases/tag/v0.1.0
