@@ -103,6 +103,63 @@ defmodule PgQueue.ProducerTest do
     end
   end
 
+  describe "a wake-up from the notifier" do
+    test "reads at once when no claim is waiting" do
+      producer =
+        start_supervised!(
+          {Producer, queue: @queue, concurrency: 3, poll_interval: 60_000, job_timeout: 60}
+        )
+
+      # Its first read, at boot, found the queue empty; the next poll is a
+      # minute away.
+      :sys.get_state(producer)
+
+      with_testing_mode(:manual, fn ->
+        {:ok, _} = PgQueue.insert(BlockingWorker.new(%{}))
+      end)
+
+      report_reads()
+      send(producer, :notify)
+
+      assert_running()
+      assert_received {:read, 3}
+    end
+
+    test "reads nothing of its own while a claim is waiting" do
+      with_testing_mode(:manual, fn ->
+        for _ <- 1..6, do: {:ok, _} = PgQueue.insert(BlockingWorker.new(%{}))
+      end)
+
+      producer =
+        start_supervised!(
+          {Producer, queue: @queue, concurrency: 3, poll_interval: 60_000, job_timeout: 60}
+        )
+
+      [first | rest] = for _ <- 1..3, do: assert_running()
+
+      # The inbox, once resumed: a result, the notifier's wake-up, then two
+      # more results. The first result queues a :claim behind them all, so
+      # the wake-up comes up with a claim waiting, and a slot already free.
+      :sys.suspend(producer)
+      send(first, :continue)
+      wait_for_results(producer, 1)
+      send(producer, :notify)
+      Enum.each(rest, &send(&1, :continue))
+      wait_for_results(producer, 3)
+
+      report_reads()
+      :sys.resume(producer)
+
+      for _ <- 1..3, do: assert_running()
+      :sys.get_state(producer)
+
+      # Reading for the free slot at the wake-up would have left the claim
+      # to read again for the other two.
+      assert_received {:read, 3}
+      refute_received {:read, _}
+    end
+  end
+
   # The wake-ups the producer received, from the traces sent to this test:
   # `:claim`, or `:notify`, which it sent itself before wake-ups were
   # coalesced (no notifier runs here).

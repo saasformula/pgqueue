@@ -15,6 +15,14 @@ follows [Semantic Versioning](https://semver.org/).
   waiting, and results that arrive meanwhile only free their slots, so one
   read claims for all of them. On a Mergefold workflow benchmark, reads went
   from about 3 jobs to about 34, and throughput rose 22%.
+- A wake-up from the notifier no longer reads while the producer's own
+  wake-up is already waiting. That one reads for every free slot when it
+  comes up, the new messages included, so reading at the notifier's wake-up
+  as well made two reads where one would do. With none waiting, a
+  notifier's wake-up still reads at once. With a notification per insert
+  (`notify_throttle_ms: 0`), 4 slots and jobs that do nothing, each read
+  claimed 1.25 jobs instead of 1.14, and throughput rose 4%. With a 10 ms
+  throttle, or 2 slots, nothing changed measurably.
 
 ## [0.1.1] - 2026-12-16
 
