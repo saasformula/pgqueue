@@ -39,6 +39,18 @@ First adopter: `helpdesk`, which replaced its Oban instance with `PgQueue`.
   plugin, enqueued once per minute however many nodes run it.
 - Opt-in **LISTEN/NOTIFY** wakes so jobs start in milliseconds instead of on
   the next poll tick; polling remains the self-healing fallback.
+- **Built for bursts** — since 0.2 the producer spends far fewer database
+  reads on a burst of jobs:
+  - When many jobs finish at once, it replaces them all with one read,
+    where it used to make one read per finished job.
+  - When jobs are enqueued while that read is still waiting to run, the
+    notification adds no read of its own: the waiting read picks up the new
+    jobs too.
+
+  Every read spared is a round trip to Postgres that the next jobs no
+  longer wait behind. On a workflow benchmark of 10,000-run bursts (five
+  jobs a run, 100 slots), each read claims about 34 jobs instead of about
+  3, and throughput rose 22%.
 - **Extensions** — libraries built on the queue plug in through
   `PgQueue.Extension`: supervised children, notifier channels and pruning,
   plus the worker hook `on_discard/2`.
@@ -49,7 +61,7 @@ First adopter: `helpdesk`, which replaced its Oban instance with `PgQueue`.
 1. Add the dependency:
 
    ```elixir
-   {:pgqueue, "~> 0.1"}
+   {:pgqueue, "~> 0.2"}
    ```
 
 2. Configure it against the host's repo — **via app env, not repo

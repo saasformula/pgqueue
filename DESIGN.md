@@ -93,6 +93,7 @@ Grouped by concern. Each decision gives its reason and ends with the modules beh
 ### Wake-ups
 
 - **Polling is the source of truth; LISTEN/NOTIFY is an opt-in speed-up.** With `notify: true`, pgmq's throttled per-queue insert trigger and explicit wakes nudge the producer, so jobs start within milliseconds. A lost notify costs at most one poll interval. (`PgQueue.Notifier`, `PgQueue.Producer`)
+- **A freed slot and a new message wake the producer the same way.** Both queue the producer's own wake-up behind the results already in its inbox, unless one is already waiting (`queue_claim/1`): that one reads for every free slot when it comes up, the new messages included. Reading at the notifier's wake-up as well made two reads where one would do. Measured against a separate path that read at once when no wake-up was waiting, this one did as well on throughput and kept the time from insert to start steadier when the producer keeps up. (`PgQueue.Producer`)
 - **The notifier repairs its own triggers.** A crash or failover empties pgmq's unlogged throttle table. So once a minute, one query finds covered queues that lost their trigger or throttle row and turns notify back on for them. The notifier also nudges each producer once its LISTEN starts, for jobs inserted before the trigger existed. (`PgQueue.Notifier`, `PgQueue.Pgmq`)
 
 ### Scheduling
