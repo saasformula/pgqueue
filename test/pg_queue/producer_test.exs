@@ -104,11 +104,11 @@ defmodule PgQueue.ProducerTest do
   end
 
   # The wake-ups the producer received, from the traces sent to this test:
-  # `:refill`, or `:notify`, which it sent itself before wake-ups were
+  # `:claim`, or `:notify`, which it sent itself before wake-ups were
   # coalesced (no notifier runs here).
   defp wake_ups(producer, count \\ 0) do
     receive do
-      {:trace, ^producer, :receive, wake_up} when wake_up in [:refill, :notify] ->
+      {:trace, ^producer, :receive, wake_up} when wake_up in [:claim, :notify] ->
         wake_ups(producer, count + 1)
 
       {:trace, ^producer, :receive, _message} ->

@@ -14,7 +14,7 @@ defmodule PgQueue.Producer do
   A single periodic timer drives polling; finishing a job triggers an immediate
   top-up dispatch without stacking extra timers, and `PgQueue.Notifier` can
   nudge the producer out-of-band. Jobs that finish together share that top-up:
-  the first to free its slot queues one `:refill` behind the results already
+  the first to free its slot queues one `:claim` behind the results already
   waiting, the others queue nothing while it waits, and that one read claims
   for every slot they gave back.
 
@@ -78,8 +78,8 @@ defmodule PgQueue.Producer do
       job_timeout: Keyword.get(opts, :job_timeout, Config.fetch!(:job_timeout)),
       # task ref => the Job it is running
       running: %{},
-      # Whether a :refill is waiting in the inbox (`queue_refill/1`).
-      refill_queued: false
+      # Whether a :claim is waiting in the inbox (`queue_claim/1`).
+      claim_queued: false
     }
 
     {:ok, state, {:continue, :poll}}
@@ -103,16 +103,16 @@ defmodule PgQueue.Producer do
   # schedule another timer — the periodic :poll loop stays the only timer owner.
   def handle_info(:notify, state), do: {:noreply, dispatch(state)}
 
-  # Our own wake-up after slots were freed (`queue_refill/1`): from here on, a
+  # Our own wake-up after slots were freed (`queue_claim/1`): from here on, a
   # freed slot queues the next one.
-  def handle_info(:refill, state), do: {:noreply, dispatch(%{state | refill_queued: false})}
+  def handle_info(:claim, state), do: {:noreply, dispatch(%{state | claim_queued: false})}
 
   # A job task finished, having already applied its own outcome: free the slot
   # and wake ourselves to top up — never apply again here.
   def handle_info({ref, _outcome}, state) when is_map_key(state.running, ref) do
     Process.demonitor(ref, [:flush])
     {_job, running} = Map.pop(state.running, ref)
-    {:noreply, queue_refill(%{state | running: running})}
+    {:noreply, queue_claim(%{state | running: running})}
   end
 
   # A job task went down abnormally — killed mid-run, since `run_job/1` traps
@@ -126,7 +126,7 @@ defmodule PgQueue.Producer do
       when is_map_key(state.running, ref) do
     {job, running} = Map.pop(state.running, ref)
     safe_apply_result(state.queue, job, {:error, {:down, reason}})
-    {:noreply, queue_refill(%{state | running: running})}
+    {:noreply, queue_claim(%{state | running: running})}
   end
 
   def handle_info(_msg, state), do: {:noreply, state}
@@ -165,24 +165,24 @@ defmodule PgQueue.Producer do
       # back up. Wake ourselves, so the jobs behind it are claimed now rather
       # than on the next poll tick.
       state = %{state | running: running}
-      if discarded?, do: queue_refill(state), else: state
+      if discarded?, do: queue_claim(state), else: state
     else
       state
     end
   end
 
   # Wakes the producer to claim for the slots freed so far, unless a wake-up
-  # is already waiting in its inbox. The :refill goes to the back, behind every
+  # is already waiting in its inbox. The :claim goes to the back, behind every
   # result already there, so one read claims for all the slots they free, and
   # results arriving while it waits only free their slots: it claims for those
   # too. A busy producer would otherwise queue a wake-up per finished job and
   # handle each in turn, reading for the one or two slots freed since the last
   # read while the results behind them waited, their slots idle.
-  defp queue_refill(%{refill_queued: true} = state), do: state
+  defp queue_claim(%{claim_queued: true} = state), do: state
 
-  defp queue_refill(state) do
-    send(self(), :refill)
-    %{state | refill_queued: true}
+  defp queue_claim(state) do
+    send(self(), :claim)
+    %{state | claim_queued: true}
   end
 
   # A failed read (the database restarting, a failover, a queue this role may
