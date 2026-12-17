@@ -104,7 +104,7 @@ defmodule PgQueue.ProducerTest do
   end
 
   describe "a wake-up from the notifier" do
-    test "reads at once when no claim is waiting" do
+    test "reads for new messages when no claim is waiting" do
       producer =
         start_supervised!(
           {Producer, queue: @queue, concurrency: 3, poll_interval: 60_000, job_timeout: 60}
@@ -125,7 +125,7 @@ defmodule PgQueue.ProducerTest do
       assert_received {:read, 3}
     end
 
-    test "reads nothing of its own while a claim is waiting" do
+    test "adds no read of its own while a claim is waiting" do
       with_testing_mode(:manual, fn ->
         for _ <- 1..6, do: {:ok, _} = PgQueue.insert(BlockingWorker.new(%{}))
       end)
@@ -154,7 +154,8 @@ defmodule PgQueue.ProducerTest do
       :sys.get_state(producer)
 
       # Reading for the free slot at the wake-up would have left the claim
-      # to read again for the other two.
+      # to read again for the other two. The wake-up queues no second claim
+      # either, or that one would read again too.
       assert_received {:read, 3}
       refute_received {:read, _}
     end

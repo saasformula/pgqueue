@@ -16,9 +16,9 @@ defmodule PgQueue.Producer do
   nudge the producer out-of-band. Jobs that finish together share that top-up:
   the first to free its slot queues one `:claim` behind the results already
   waiting, the others queue nothing while it waits, and that one read claims
-  for every slot they gave back. A nudge from the notifier (`:notify`) reads
-  at once, unless that `:claim` is already waiting: it will claim the new
-  messages too.
+  for every slot they gave back. A nudge from the notifier (`:notify`) takes
+  the same path: it queues that `:claim` unless one is already waiting, which
+  will claim the new messages too.
 
   With `fifo: true`, claiming goes through `PgQueue.Pgmq.read_grouped_head/3`
   instead of plain reads: the strict per-group FIFO described there.
@@ -101,13 +101,15 @@ defmodule PgQueue.Producer do
     {:noreply, state}
   end
 
-  # An out-of-band nudge from PgQueue.Notifier, for new messages in the queue
-  # (`queue_notify/1`). It schedules no timer: the periodic :poll loop stays
-  # the only timer owner.
-  def handle_info(:notify, state), do: {:noreply, queue_notify(state)}
+  # An out-of-band nudge from PgQueue.Notifier, for new messages in the queue.
+  # It wakes the producer like a freed slot (`queue_claim/1`): a :claim
+  # already waiting will read for the new messages too, so reading now as well
+  # would make two reads where one would do. It schedules no timer: the
+  # periodic :poll loop stays the only timer owner.
+  def handle_info(:notify, state), do: {:noreply, queue_claim(state)}
 
-  # Our own wake-up after slots were freed (`queue_claim/1`): from here on, a
-  # freed slot queues the next one.
+  # Our own wake-up, after slots were freed or new messages were reported
+  # (`queue_claim/1`): from here on, either queues the next one.
   def handle_info(:claim, state), do: {:noreply, dispatch(%{state | claim_queued: false})}
 
   # A job task finished, having already applied its own outcome: free the slot
@@ -174,8 +176,8 @@ defmodule PgQueue.Producer do
     end
   end
 
-  # Wakes the producer to claim for the slots freed so far, unless a wake-up
-  # is already waiting in its inbox. The :claim goes to the back, behind every
+  # Wakes the producer to claim for the slots freed so far and the messages
+  # the notifier reported, unless a wake-up is already waiting in its inbox. The :claim goes to the back, behind every
   # result already there, so one read claims for all the slots they free, and
   # results arriving while it waits only free their slots: it claims for those
   # too. A busy producer would otherwise queue a wake-up per finished job and
@@ -187,14 +189,6 @@ defmodule PgQueue.Producer do
     send(self(), :claim)
     %{state | claim_queued: true}
   end
-
-  # Claims the messages the notifier reported, at once, unless a :claim is
-  # already waiting in the inbox. That claim reads for every free slot when
-  # it comes up, the new messages included, so reading now as well would make
-  # two reads where one would do. Without one waiting, nothing else would read
-  # for them before the next poll.
-  defp queue_notify(%{claim_queued: true} = state), do: state
-  defp queue_notify(state), do: dispatch(state)
 
   # A failed read (the database restarting, a failover, a queue this role may
   # not read) is an empty one: the next poll tries again. A crash would not fix
