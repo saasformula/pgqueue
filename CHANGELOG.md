@@ -9,11 +9,16 @@ follows [Semantic Versioning](https://semver.org/).
 ## [0.2.0] - 2026-12-17
 
 The producer is optimized for bursts of jobs and spends far fewer database
-reads on them. When many jobs finish at once, one read claims the next jobs
-for all of their places, where it used to make one read per finished job,
-and a notification of newly enqueued jobs adds no read while that one is
-pending. Every read spared is a round trip to Postgres that the next jobs no
-longer wait behind, so a burst clears faster.
+reads on them:
+
+- When many jobs finish at once, the producer replaces them all with one
+  read. It used to make one read per finished job.
+- When jobs are enqueued while that read is still waiting to run, the
+  notification adds no read of its own: the waiting read picks up the new
+  jobs too.
+
+Every read spared is a round trip to Postgres that the next jobs no longer
+wait behind, so a burst clears faster.
 
 ### Changed
 
