@@ -8,8 +8,8 @@ follows [Semantic Versioning](https://semver.org/).
 
 ## [0.2.0] - 2026-12-17
 
-The producer is optimized for bursts of messages: when many jobs finish or
-arrive at once, it claims them in fewer, larger reads instead of one small
+The producer is optimized for bursts of messages: when many jobs are enqueued
+or finish at once, it claims them in fewer, larger reads instead of one small
 read per wake-up. A job that finishes is replaced by the next one sooner,
 instead of its place sitting idle while the producer works through one small
 read after another, so a burst clears faster.
