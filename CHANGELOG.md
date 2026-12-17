@@ -8,7 +8,10 @@ follows [Semantic Versioning](https://semver.org/).
 
 ## [0.2.0] - 2026-12-17
 
-The producer is optimized for bursts of 10,000+ messages.
+The producer is optimized for bursts of messages: when many jobs finish or
+arrive at once, it claims them in fewer, larger reads instead of one small
+read per wake-up, so a busy queue keeps its slots filled and gets through a
+burst faster.
 
 ### Changed
 
