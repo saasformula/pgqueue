@@ -1,6 +1,9 @@
 .elixir_ls
 /_build
 /deps
+/doc
+erl_crash.dump
+/pgqueue-*.tar
 
 # graphify knowledge graph (rebuilt locally with `graphify update .`)
 /graphify-out/

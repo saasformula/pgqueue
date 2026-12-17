@@ -56,11 +56,9 @@ defmodule PgQueue.Chain do
       use PgQueue.Chain,
         chain: [by: [args: :account_id], on_cancelled: :hold, on_discarded: :hold]
 
-  A hold reads the predecessor's archived record, so it needs the default
-  `ack: :archive`: a chained worker cannot combine `ack: :delete` with a
-  `:hold` policy (it fails to compile), and a single job enqueued with
-  `ack: :delete` leaves no record to hold on — the chain moves past it as
-  under `:ignore`.
+  A hold reads the predecessor's archived record. A cancelled or discarded job
+  is archived whatever its `ack`, so a hold works under `ack: :delete` and
+  `ack: :ignore` too.
 
   ## How it works (and how it differs from Oban Pro)
 
@@ -135,7 +133,7 @@ defmodule PgQueue.Chain do
 
       @behaviour PgQueue.Chain
 
-      @__chain__ PgQueue.Chain.__options__(unquote(chain_opts), unquote(worker_opts[:ack]))
+      @__chain__ PgQueue.Chain.__options__(unquote(chain_opts))
 
       # PgQueue.insert/2 stamps this as the message's `x-pgmq-group`, so fifo
       # queues claim the chain strictly in order.
@@ -152,8 +150,8 @@ defmodule PgQueue.Chain do
   end
 
   @doc false
-  @spec __options__(keyword(), Job.ack() | nil) :: chain()
-  def __options__(opts, ack) do
+  @spec __options__(keyword()) :: chain()
+  def __options__(opts) do
     chain =
       opts
       |> Keyword.get(:chain, [])
@@ -163,14 +161,6 @@ defmodule PgQueue.Chain do
       for {policy, status} <- [on_cancelled: "cancelled", on_discarded: "discarded"],
           hold?(policy, chain[policy]),
           do: status
-
-    # A `:hold` policy finds terminal predecessors in the archive, which a
-    # deleted message never reaches — the combination would silently ignore.
-    if hold != [] and ack == :delete do
-      raise ArgumentError,
-            "PgQueue.Chain: an :on_cancelled/:on_discarded :hold policy needs archived " <>
-              "predecessors, so it cannot be combined with ack: :delete"
-    end
 
     %{by: parse_by(chain[:by]), hold: hold, wait: wait!(Keyword.get(opts, :wait, @default_wait))}
   end

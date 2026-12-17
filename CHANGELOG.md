@@ -1,0 +1,79 @@
+# Changelog
+
+All notable changes to this project are documented here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
+follows [Semantic Versioning](https://semver.org/).
+
+## [Unreleased]
+
+## [0.2.0] - 2026-12-17
+
+The producer is optimized for bursts of jobs and spends far fewer database
+reads on them:
+
+- When many jobs finish at once, the producer replaces them all with one
+  read. It used to make one read per finished job.
+- When jobs are enqueued while that read is still waiting to run, the
+  notification adds no read of its own: the waiting read picks up the new
+  jobs too.
+
+Every read spared is a round trip to Postgres that the next jobs no longer
+wait behind, so a burst clears faster.
+
+### Changed
+
+- A busy producer claims far more jobs per read. A finished job used to
+  queue the producer a wake-up of its own, and each wake-up read for the
+  one or two slots freed since the last read, while the results behind it
+  waited with their slots idle. Now the producer keeps at most one wake-up
+  waiting, and results that arrive meanwhile only free their slots, so one
+  read claims for all of them. On a Mergefold workflow benchmark, reads went
+  from about 3 jobs to about 34, and throughput rose 22%.
+- A wake-up from the notifier now queues the producer's own wake-up, like
+  a finished job, instead of reading at once. A wake-up already waiting
+  reads for every free slot when it comes up, the new messages included, so
+  reading at the notifier's wake-up as well made two reads where one would
+  do. With a notification per insert (`notify_throttle_ms: 0`), 4 slots and
+  jobs that do nothing, each read claimed 1.25 jobs instead of 1.14, and
+  throughput rose 6%. With fewer notifications or 2 slots, nothing changed
+  beyond noise.
+
+## [0.1.1] - 2026-12-16
+
+### Fixed
+
+- A claimed message whose `"ack"` mode is not recognized is no longer
+  destroyed at claim time. `decode/2` read it with
+  `String.to_existing_atom/1`, which raised on a mode with no live atom —
+  archiving the message `discarded` as undecodable, so a rolling deploy
+  could permanently drop a valid job enqueued by a newer node — and let a
+  stray value pass as whatever atom happened to be loaded. An unrecognized
+  ack now decodes as `:invalid`, and the job fails
+  `{:error, {:unknown_ack, :invalid}}` through the ordinary retry/discard
+  path, like an unknown worker, instead of running under acknowledgement
+  semantics the node cannot honor.
+
+## [0.1.0] - 2026-12-11
+
+First release on hex.pm. Requires Elixir 1.18 or later.
+
+- Oban-style workers (`PgQueue.Worker`) backed by pgmq, running on stock
+  PostgreSQL from a vendored pure-SQL pgmq install (no `CREATE EXTENSION`).
+- `PgQueue.insert/1` and `PgQueue.insert_all/2`, which batches consecutive
+  jobs for the same queue into one send; `insert/3,4` and `insert_all/3,4`
+  add the insert as an `Ecto.Multi` step.
+- Retries with backoff, per-attempt timeouts, `{:cancel, _}`, `{:discard, _}`
+  and attempt-neutral `{:snooze, _}`; on completion, archive, delete, or
+  leave the message to the worker (`ack: :archive | :delete | :ignore`).
+- Strict per-partition FIFO chains (`PgQueue.Chain`) on `fifo: true` queues.
+- Runtime queues discovered by name prefix (`PgQueue.Discovery`).
+- LISTEN/NOTIFY wake-ups with polling as a fallback (`PgQueue.Notifier`).
+- Cron scheduling with one run per minute across nodes (`PgQueue.Cron`).
+- Telemetry events per job and a `worker_logs` failure table, partitioned by
+  month.
+- Inline and manual test modes with `assert_enqueued` helpers.
+
+[Unreleased]: https://github.com/saasformula/pgqueue/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/saasformula/pgqueue/compare/v0.1.1...v0.2.0
+[0.1.1]: https://github.com/saasformula/pgqueue/compare/v0.1.0...v0.1.1
+[0.1.0]: https://github.com/saasformula/pgqueue/releases/tag/v0.1.0

@@ -2,8 +2,7 @@
 
 A reusable, dependency-light background-job library backed by
 [pgmq](https://github.com/pgmq/pgmq) — Oban-style ergonomics, self-contained
-implementation. Workflows (LangGraph-style graphs of jobs) live in their own
-library built on it: [pgmq_workflow](https://github.com/saasformula/pgmq_workflow).
+implementation.
 
 Reach for it when an app needs durable background jobs but you don't want to
 pull in Oban. `PgQueue` is a **pure library**: it has no OTP
@@ -18,11 +17,15 @@ First adopter: `helpdesk`, which replaced its Oban instance with `PgQueue`.
 ## Features
 
 - At-least-once delivery with per-queue concurrency limits.
+- `Ecto.Multi` steps (`insert/3,4`, `insert_all/3,4`) that enqueue jobs with
+  the rest of a transaction.
 - Retries with exponential backoff (Oban-style `max_attempts`, a per-worker
   `backoff:` shape or `backoff/1`), per-attempt `timeout:`, plus
   `{:cancel, _}`, `{:discard, _}`, and attempt-neutral `{:snooze, _}`.
-- Finished jobs are archived as their record by default, or deleted outright
-  per worker or per job (`ack: :delete`) when the record lives elsewhere.
+- Finished jobs are archived as their record by default. A completed job can
+  instead be deleted outright, per worker or per job (`ack: :delete`), when
+  the record lives elsewhere, or left to a worker that removes its own message
+  (`ack: :ignore`); cancelled and discarded jobs are always archived.
 - Poison-message safety: a job whose worker module no longer exists fails
   through the normal retry/discard path (a newer node can still claim it
   mid-rolling-deploy), and an undecodable message is archived `discarded` at
@@ -32,9 +35,21 @@ First adopter: `helpdesk`, which replaced its Oban instance with `PgQueue`.
   plugin, enqueued once per minute however many nodes run it.
 - Opt-in **LISTEN/NOTIFY** wakes so jobs start in milliseconds instead of on
   the next poll tick; polling remains the self-healing fallback.
-- **Extensions** — libraries built on the queue (`pgmq_workflow`) plug in
-  through `PgQueue.Extension`: supervised children, notifier channels and
-  pruning, plus the worker hook `on_discard/2`.
+- **Built for bursts** — since 0.2 the producer spends far fewer database
+  reads on a burst of jobs:
+  - When many jobs finish at once, it replaces them all with one read,
+    where it used to make one read per finished job.
+  - When jobs are enqueued while that read is still waiting to run, the
+    notification adds no read of its own: the waiting read picks up the new
+    jobs too.
+
+  Every read spared is a round trip to Postgres that the next jobs no
+  longer wait behind. On a workflow benchmark of 10,000-run bursts (five
+  jobs a run, 100 slots), each read claims about 34 jobs instead of about
+  3, and throughput rose 22%.
+- **Extensions** — libraries built on the queue plug in through
+  `PgQueue.Extension`: supervised children, notifier channels and pruning,
+  plus the worker hook `on_discard/2`.
 - Inline / manual **test modes** with `assert_enqueued` helpers.
 
 ## Adopting PgQueue in a host app
@@ -42,7 +57,7 @@ First adopter: `helpdesk`, which replaced its Oban instance with `PgQueue`.
 1. Add the dependency:
 
    ```elixir
-   {:pgqueue, git: "https://github.com/saasformula/pgqueue.git"}
+   {:pgqueue, "~> 0.2"}
    ```
 
 2. Configure it against the host's repo — **via app env, not repo
@@ -70,8 +85,11 @@ First adopter: `helpdesk`, which replaced its Oban instance with `PgQueue`.
    (default 250), `queue_scan_interval`
    (see below), `crontab` and `timezone` (see "Scheduled jobs"), `extensions`
    (see below), `testing` (`:inline` / `:manual`),
-   `db_worker_logs` (default `true`, see "Telemetry and worker_logs") and
-   `worker_logs_queue` (default `:default`).
+   `db_worker_logs` (default `true`, see "Telemetry and worker_logs"),
+   `worker_logs_queue` (default `:default`) and `prepared_statements`
+   (default `true`: claiming, sending and acknowledging run as named prepared
+   statements, one round trip each; set `false` behind a pooler in
+   transaction mode).
 
    **Queues created at runtime.** An entry with a `:prefix` option covers
    every queue whose name starts with that string, including queues created
@@ -200,7 +218,11 @@ order).
   is archived with its outcome by default and kept for `prune_max_age`.
   `use PgQueue.Worker, ack: :delete`, or `MyWorker.new(args, ack: :delete)`
   per job, deletes its message instead — for jobs whose record lives elsewhere
-  or whose payload should not be kept. See "Acknowledgement" in
+  or whose payload should not be kept. `ack: :ignore` leaves the message to a
+  worker that removes it itself, in the transaction that records its work, so
+  pgqueue spends no statement on it. Either applies only when the job
+  completes: a cancelled or discarded job is always archived with its
+  outcome. See "Acknowledgement" in
   `PgQueue.Worker`.
 - **`PgQueue.Chain`** — strict per-partition FIFO
   (`chain: [by: [args: :key]]`, with `:hold` policies). Jobs are stamped with
@@ -253,7 +275,7 @@ children = [{PgQueue.Cron, name: MyLib.Cron, crontab: [{"*/5 * * * *", MyLib.Syn
 A library built on the queue plugs in without the queue knowing about it:
 
 ```elixir
-config :pgqueue, PgQueue, extensions: [PgWorkflow.Extension]
+config :pgqueue, PgQueue, extensions: [MyLib.Extension]
 ```
 
 A `PgQueue.Extension` can contribute children (started by
@@ -264,26 +286,6 @@ before the message is archived (a raise leaves it claimed for redelivery).
 `PgQueue.encode/1` / `decode/2` and `PgQueue.Pgmq.queue_table/1` /
 `archive_table/1` are public for extensions that enqueue or query on their
 own.
-
-## Module map
-
-| Module | Responsibility |
-| --- | --- |
-| `PgQueue` | Engine: `insert/1`, `insert_all/2`, job execution, retry/backoff, `drain_queue/2`, `child_specs/0`. |
-| `PgQueue.Config` | The one reader of `config :pgqueue, PgQueue` and the one table of defaults. |
-| `PgQueue.Pgmq` | Thin client over pgmq's `pgmq.*` functions (send/read/delete/archive/set_vt/metrics); adds Oban-style terminal `status`/`meta` and a `snooze`. |
-| `PgQueue.Worker` / `PgQueue.Job` | `Oban.Worker`-style behaviour + job struct. |
-| `PgQueue.Chain` / `PgQueue.Snooze` | FIFO chains, snooze semantics. |
-| `PgQueue.Extension` | Hooks for libraries built on the queue (children, notifier channels, pruning). |
-| `PgQueue.Cron` / `PgQueue.Cron.Expression` | Enqueues a crontab's jobs once per minute across nodes; cron expressions. |
-| `PgQueue.Discovery` | Starts and stops the producers of queues created at runtime that match a prefix entry. |
-| `PgQueue.Producer` / `PgQueue.Pruner` | Per-queue poller + top-up dispatch; archive trimming. |
-| `PgQueue.Notifier` | Opt-in LISTEN/NOTIFY wakes. |
-| `PgQueue.Initializer` | Creates configured queues at boot. |
-| `PgQueue.Migration` | Installs vendored pgmq; creates/drops queues; `up_worker_logs/0` / `down_worker_logs/0`. |
-| `PgQueue.WorkerLog` | The `worker_logs` failure table: write, monthly partitions, DDL. |
-| `PgQueue.Testing` | `with_testing_mode/2`, `assert_enqueued/1`, `refute_enqueued/1`, `all_enqueued/1`. |
-| `mix pgqueue.install` | Standalone pgmq install task. |
 
 ## Testing
 
@@ -311,5 +313,15 @@ synchronously at enqueue time, or use `PgQueue.Testing.assert_enqueued/1`
 under `:manual`. `PgQueue.drain_queue/2` runs a queue's jobs synchronously
 (with `with_scheduled: true`, gated and scheduled ones too).
 
-See [`CLAUDE.md`](CLAUDE.md) for the full configuration reference and internal
-semantics.
+[`DESIGN.md`](DESIGN.md) gives the design decisions and the modules behind
+them. The full configuration reference is the "Configuration" section of
+`PgQueue`'s docs; each module documents its own semantics.
+
+## License
+
+Copyright 2026 the PgQueue authors. Released under the Apache License 2.0;
+see [`LICENSE`](LICENSE).
+
+The vendored pgmq install script (`priv/sql/pgmq.sql`) is
+[pgmq](https://github.com/pgmq/pgmq)'s own, under the PostgreSQL License; its
+notice ships beside it in `priv/sql/LICENSE-pgmq`.
