@@ -17,6 +17,19 @@ follows [Semantic Versioning](https://semver.org/).
   the next boot, or without holding their writes from a migration calling
   `PgQueue.Migration.up_unique_indexes/1` with `concurrently: true`.
 
+## [0.2.1] - 2026-12-17
+
+### Fixed
+
+- Sending a message no longer waits for another transaction sending to the
+  same queue. pgmq's insert trigger updated the queue's throttle row on
+  every insert, so once the throttle interval had passed, every insert
+  waited for the transaction holding that row to commit, only to find the
+  interval no longer passed. pgqueue now installs, over pgmq's, a version
+  that skips the row while another transaction holds it; that transaction
+  notifies when it commits. Producers are still woken at most once per
+  throttle interval. Existing installs get it from `install_pgmq/1`.
+
 ## [0.2.0] - 2026-12-17
 
 The producer is optimized for bursts of jobs and spends far fewer database
@@ -84,7 +97,8 @@ First release on hex.pm. Requires Elixir 1.18 or later.
   month.
 - Inline and manual test modes with `assert_enqueued` helpers.
 
-[Unreleased]: https://github.com/saasformula/pgqueue/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/saasformula/pgqueue/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/saasformula/pgqueue/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/saasformula/pgqueue/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/saasformula/pgqueue/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/saasformula/pgqueue/releases/tag/v0.1.0

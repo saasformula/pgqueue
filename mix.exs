@@ -1,7 +1,7 @@
 defmodule PgQueue.MixProject do
   use Mix.Project
 
-  @version "0.2.0"
+  @version "0.2.1"
   @source_url "https://github.com/saasformula/pgqueue"
 
   def project do
@@ -81,6 +81,9 @@ defmodule PgQueue.MixProject do
       main: "readme",
       source_ref: "v#{@version}",
       extras: ["README.md", "DESIGN.md", "CHANGELOG.md", "LICENSE"],
+      # DESIGN.md names these internal (@moduledoc false) modules: show them
+      # as code without linking to a page that doesn't exist.
+      skip_code_autolink_to: ["PgQueue.Queues", "PgQueue.RuntimeQueues"],
       groups_for_modules: [
         Jobs: [PgQueue, PgQueue.Worker, PgQueue.Job, PgQueue.Chain, PgQueue.Snooze],
         Scheduling: [PgQueue.Cron, PgQueue.Cron.Expression],

@@ -154,6 +154,9 @@ defmodule PgQueue.Migration do
 
           # pgqueue's own tables, idempotent so existing installs get them too.
           Enum.each(PgQueue.Cron.create_sql(), &repo.query!/1)
+          # And its version of pgmq's insert trigger, which existing installs
+          # get the same way.
+          repo.query!(notify_queue_listeners_sql())
           {:ok, install}
         end,
         timeout: 300_000
@@ -172,6 +175,55 @@ defmodule PgQueue.Migration do
       )
 
     installed
+  end
+
+  @doc """
+  pgqueue's version of pgmq's `notify_queue_listeners()`, the trigger
+  function that `enable_notify_insert` puts on a queue's table, which
+  `install_pgmq/1` applies over the vendored one, on new and existing
+  installs alike.
+
+  pgmq's version updates the queue's throttle row on every insert. Once the
+  throttle interval has passed, the first insert updates the row and keeps
+  its lock until its transaction commits, and every insert into that queue
+  meanwhile waits for that lock, only to find the interval no longer passed.
+  A message sent in a long transaction, as a workflow's task sends its next
+  messages, so holds up every other sender. This version skips the row
+  while another transaction holds it: that transaction notifies when it
+  commits, which is all the throttle allows anyway. Should it roll back,
+  the queue's poll picks the messages up.
+  """
+  @spec notify_queue_listeners_sql() :: String.t()
+  def notify_queue_listeners_sql do
+    """
+    CREATE OR REPLACE FUNCTION pgmq.notify_queue_listeners()
+    RETURNS TRIGGER AS $$
+    DECLARE
+      queue_name_extracted TEXT := substring(TG_TABLE_NAME from 3);
+      updated_count        INTEGER;
+    BEGIN
+      UPDATE pgmq.notify_insert_throttle AS t
+      SET last_notified_at = clock_timestamp()
+      FROM (
+        SELECT queue_name FROM pgmq.notify_insert_throttle
+        WHERE queue_name = queue_name_extracted
+          AND (throttle_interval_ms = 0
+               OR clock_timestamp() - last_notified_at >=
+                  (throttle_interval_ms * INTERVAL '1 millisecond'))
+        FOR UPDATE SKIP LOCKED
+      ) AS due
+      WHERE t.queue_name = due.queue_name;
+
+      GET DIAGNOSTICS updated_count = ROW_COUNT;
+
+      IF updated_count > 0 THEN
+        PERFORM PG_NOTIFY('pgmq.' || TG_TABLE_NAME || '.' || TG_OP, NULL);
+      END IF;
+
+      RETURN NEW;
+    END;
+    $$ LANGUAGE plpgsql
+    """
   end
 
   @doc "The vendored pgmq install SQL, read from `priv/sql/pgmq.sql`."
