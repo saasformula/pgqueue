@@ -39,6 +39,10 @@ First adopter: `helpdesk`, which replaced its Oban instance with `PgQueue`.
   `PgQueue.Extension`: supervised children, notifier channels and pruning,
   plus the worker hook `on_discard/2`.
 - Inline / manual **test modes** with `assert_enqueued` helpers.
+- A **LiveView dashboard**, in the separate
+  [`pgqueue_web`](https://github.com/saasformula/pgqueue_web) package: jobs
+  by state with search and bulk actions, each job's attempts, queues, and the
+  crontab.
 
 ## Adopting PgQueue in a host app
 
