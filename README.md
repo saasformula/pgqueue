@@ -30,6 +30,10 @@ First adopter: `helpdesk`, which replaced its Oban instance with `PgQueue`.
   through the normal retry/discard path (a newer node can still claim it
   mid-rolling-deploy), and an undecodable message is archived `discarded` at
   claim time — neither can crash a producer.
+- **Unique jobs** — Oban's `unique:` option (fields, keys, period, states),
+  enforced by a partial unique index on each queue: no advisory lock, one
+  `INSERT ... ON CONFLICT` statement when only queued jobs count, and
+  nothing extra for jobs without it.
 - **Chains** — strict per-partition FIFO ordering via `PgQueue.Chain`.
 - **Scheduled jobs** — a `crontab:` of cron expressions, like Oban's Cron
   plugin, enqueued once per minute however many nodes run it.
@@ -205,7 +209,7 @@ users |> Enum.map(&MyApp.WelcomeEmail.new(%{user_id: &1.id})) |> PgQueue.insert_
 real enqueue). `insert_all/2` sends consecutive jobs that share a queue and a
 delay as one `pgmq.send_batch`, every batch in one transaction, and numbers
 each queue's jobs in the order given (so a chain partition runs them in that
-order).
+order). A unique job goes alone through the unique insert (see "Unique jobs").
 
 ## Retries, timeouts, acknowledgement and chains
 
@@ -228,6 +232,43 @@ order).
   (`chain: [by: [args: :key]]`, with `:hold` policies). Jobs are stamped with
   pgmq's `x-pgmq-group` header per partition; on a `fifo: true` queue the
   producer claims one in-flight message per group.
+
+## Unique jobs
+
+`unique:` keeps a job from being enqueued while another with the same key
+counts, as Oban's option does:
+
+```elixir
+use PgQueue.Worker, queue: :sync, unique: [period: :infinity, states: :incomplete]
+
+# or per job, replacing the worker's (`unique: false` turns it off):
+MyApp.SyncJob.new(%{account_id: 42}, unique: [keys: [:account_id], period: 300])
+```
+
+`PgQueue.insert/2` then returns `{:ok, job}` with `conflict?: true` and the
+`id` of the job holding the key, and `PgQueue.insert_all/2` checks each unique
+job the same way, one at a time between the batches of the others. The options are Oban's: `fields` (`:worker`,
+`:args`, `:meta`), `keys`, `period` (seconds, `{n, :hour}` or `:infinity`),
+`states` (`:incomplete`, `:successful` — the default — or `:all`) and
+`timestamp: :inserted_at`. Two things differ:
+
+- A job still on the queue — waiting, scheduled, running, retrying or
+  snoozed — always counts, however old; `period` only bounds finished jobs,
+  which count while the archive keeps them (`prune_max_age`).
+- `states` that count completed jobs need archived ones: they refuse
+  `ack: :delete` and `ack: :ignore`, which leave a completed job no archive
+  row. `states: :incomplete`, or a list adding only `:cancelled` and
+  `:discarded` to the queued states, works with any `ack`.
+
+The key, a hash of the covered fields, rides in the message's
+`x-pgqueue-unique` header. A partial unique index on the queue table holds
+one queued job per key and a partial index on the archive finds the finished
+ones, so a unique insert is a single statement when only queued jobs count,
+and adds one re-check otherwise. Jobs without `unique:` are untouched.
+`PgQueue.Pgmq.create/1` builds the indexes, at boot for configured queues;
+on a large archive, build them first with
+`PgQueue.Migration.up_unique_indexes(queues: [...], concurrently: true)`.
+See `PgQueue.Unique` for the details.
 
 ## Scheduled jobs
 
@@ -298,14 +339,16 @@ database on first run:
 mix test
 ```
 
-Three scripts cover what the sandboxed suite cannot — committed transactions,
-real clocks, a live producer and notifier, schedulers racing for a minute —
-against the same database unless `DATABASE_URL` names another:
+Four scripts cover what the sandboxed suite cannot — committed transactions,
+real clocks, a live producer and notifier, schedulers racing for a minute,
+unique inserts racing each other and the acknowledgements of their
+duplicates — against the same database unless `DATABASE_URL` names another:
 
 ```sh
 mix run --no-start scripts/real_pgmq_smoke.exs
 mix run --no-start scripts/real_producer_e2e.exs
 mix run --no-start scripts/real_cron_e2e.exs
+mix run --no-start scripts/real_unique_e2e.exs
 ```
 
 In host apps, set `config :pgqueue, PgQueue, testing: :inline` to run jobs

@@ -61,6 +61,21 @@ defmodule PgQueue.Worker do
   `max_attempts` and a message that cannot be decoded, is always archived
   with its outcome. The setting travels in the message, so the queue needs no
   worker module to apply it.
+
+  ## Unique jobs
+
+  `unique:` keeps a job from being enqueued while another with the same key
+  counts — Oban's option of the same name, enforced by an index on the
+  queue's table:
+
+      use PgQueue.Worker, queue: :sync, unique: [period: :infinity, states: :incomplete]
+
+      # or per job, replacing the worker's (`unique: false` turns it off):
+      MyWorker.new(args, unique: [keys: [:account_id], period: 300])
+
+  `PgQueue.insert/2` then returns the job with `conflict?: true` and the id
+  of the job that holds the key. See `PgQueue.Unique` for the options and
+  what counts.
   """
 
   alias PgQueue.Job
@@ -106,9 +121,13 @@ defmodule PgQueue.Worker do
     backoff = Keyword.get(opts, :backoff, [])
     timeout = Keyword.get(opts, :timeout, :infinity)
     ack = validate_ack!(Keyword.get(opts, :ack, :archive))
+    unique = Keyword.get(opts, :unique)
 
     quote do
       @behaviour PgQueue.Worker
+
+      # Checked and normalized once, as the worker compiles.
+      @__unique__ PgQueue.Unique.normalize!(unquote(unique), unquote(ack))
 
       @doc false
       def __queue__, do: unquote(queue)
@@ -126,9 +145,13 @@ defmodule PgQueue.Worker do
         * `:schedule_in` - seconds to delay before the job becomes runnable
         * `:ack` - override the worker's acknowledgement, `:archive` or
           `:delete` or `:ignore` (see "Acknowledgement" in `PgQueue.Worker`)
+        * `:unique` - replace the worker's unique options, or turn them off
+          with `false` (see `PgQueue.Unique`)
       """
       @spec new(map(), keyword()) :: PgQueue.Job.t()
       def new(args, opts \\ []) when is_map(args) do
+        ack = PgQueue.Worker.validate_ack!(Keyword.get(opts, :ack, unquote(ack)))
+
         %PgQueue.Job{
           queue: Keyword.get(opts, :queue, unquote(queue)),
           worker: __MODULE__,
@@ -136,7 +159,8 @@ defmodule PgQueue.Worker do
           max_attempts: Keyword.get(opts, :max_attempts, unquote(max_attempts)),
           meta: Keyword.get(opts, :meta, %{}),
           schedule_in: Keyword.get(opts, :schedule_in),
-          ack: PgQueue.Worker.validate_ack!(Keyword.get(opts, :ack, unquote(ack)))
+          ack: ack,
+          unique: PgQueue.Unique.__resolve__(Keyword.fetch(opts, :unique), @__unique__, ack)
         }
       end
 
