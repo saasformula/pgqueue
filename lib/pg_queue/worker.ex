@@ -19,7 +19,8 @@ defmodule PgQueue.Worker do
     * `{:snooze, seconds}` — rescheduled `seconds` later without consuming an attempt
 
   `use` also defines `new/1,2`, which builds an unsaved `PgQueue.Job` to enqueue
-  with `PgQueue.insert/1`.
+  with `PgQueue.insert/1`. A `:queue` that is not a valid name (see "Queue
+  names" in `PgQueue`) raises an `ArgumentError`.
 
   ## Retries and timeouts
 
@@ -64,6 +65,7 @@ defmodule PgQueue.Worker do
   """
 
   alias PgQueue.Job
+  alias PgQueue.Queues
 
   @type result ::
           :ok
@@ -107,6 +109,10 @@ defmodule PgQueue.Worker do
     timeout = Keyword.get(opts, :timeout, :infinity)
     ack = validate_ack!(Keyword.get(opts, :ack, :archive))
 
+    # A name written out is checked as the worker compiles; one given by an
+    # expression only when `new/2` builds a job.
+    if is_atom(queue) or is_binary(queue), do: Queues.validate_name!(queue)
+
     quote do
       @behaviour PgQueue.Worker
 
@@ -130,7 +136,7 @@ defmodule PgQueue.Worker do
       @spec new(map(), keyword()) :: PgQueue.Job.t()
       def new(args, opts \\ []) when is_map(args) do
         %PgQueue.Job{
-          queue: Keyword.get(opts, :queue, unquote(queue)),
+          queue: PgQueue.Queues.validate_name!(Keyword.get(opts, :queue, unquote(queue))),
           worker: __MODULE__,
           args: args,
           max_attempts: Keyword.get(opts, :max_attempts, unquote(max_attempts)),

@@ -91,6 +91,12 @@ First adopter: `helpdesk`, which replaced its Oban instance with `PgQueue`.
    statements, one round trip each; set `false` behind a pooler in
    transaction mode).
 
+   A queue's name is a lowercase letter, then lowercase letters, digits and
+   `_`, 47 characters at most. pgmq accepts others (`"My_Queue"`,
+   `"my-queue"`), but pgqueue could not acknowledge their jobs, so an entry
+   with such a name or `:prefix` raises at boot, and so does building or
+   inserting a job for such a queue.
+
    **Queues created at runtime.** An entry with a `:prefix` option covers
    every queue whose name starts with that string, including queues created
    after boot (one per workflow, tenant or integration). Its key only names
