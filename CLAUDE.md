@@ -1,6 +1,6 @@
 # PgQueue App Guidelines
 
-Dependency-light background-job library (namespace `PgQueue.*`) backed by [pgmq](https://github.com/pgmq/pgmq), in the spirit of Oban but self-contained; first used to replace Oban in `helpdesk`. The workflow engine built on it lives in the separate `pgmq_workflow` repo. It is a **pure library** — no OTP `mod:`, no repo of its own; it talks to a repo supplied by the host. The repo is a runtime atom, so pgqueue has **no compile dependency** on its host. Depends only on `:ecto_sql`, `:postgrex` + `:jason`.
+Dependency-light background-job library (namespace `PgQueue.*`) backed by [pgmq](https://github.com/pgmq/pgmq), in the spirit of Oban but self-contained. The workflow engine built on it lives in the separate `pgmq_workflow` repo. It is a **pure library** — no OTP `mod:`, no repo of its own; it talks to a repo supplied by the host. The repo is a runtime atom, so pgqueue has **no compile dependency** on its host. Depends only on `:ecto_sql`, `:postgrex` + `:jason`.
 
 ## Adopting PgQueue in a Host App
 
