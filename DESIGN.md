@@ -6,7 +6,7 @@ What each module is responsible for, then the decisions behind PgQueue's design.
 
 | Module | Responsible for |
 |---|---|
-| `PgQueue` | The public API: enqueueing (`insert`, `insert_all` and their `Ecto.Multi` steps), running a claimed job and acking its outcome, pausing queues, `drain_queue/2`, telemetry, and `child_specs/0`, the tree the host supervises |
+| `PgQueue` | The public API: enqueueing (`insert`, `insert_all` and their `Ecto.Multi` steps), running a claimed job and acking its outcome, pausing, starting and stopping queues, `drain_queue/2`, telemetry, and `child_specs/0`, the tree the host supervises |
 | `PgQueue.Config` | Reading `config :pgqueue, PgQueue`, and every default |
 | `PgQueue.Pgmq` | Calls to pgmq's SQL functions, plus what pgmq lacks: the archive stamp, snooze, the queue-created notify and the notify triggers |
 | `PgQueue.Migration` | Installing the vendored pgmq and the `cron_enqueuing` and `paused_queues` tables, creating and dropping queues, and creating `worker_logs` |
@@ -16,12 +16,13 @@ What each module is responsible for, then the decisions behind PgQueue's design.
 | `PgQueue.Job` | The job struct |
 | `PgQueue.Pruner` | Deleting archived jobs older than `prune_max_age`, and running each extension's pruning |
 | `PgQueue.Queues` (internal) | Parsing the `queues:` config into exact entries, each naming one queue, and prefix entries, each covering the runtime queues whose name starts with its prefix |
-| `PgQueue.Discovery` | Starting and stopping the runtime queues that match a prefix entry, and creating `paused_queues` when it is missing |
-| `PgQueue.RuntimeQueues` (internal) | Supervising the runtime queues and discovery, so discovery restarts after its queue supervisor |
-| `PgQueue.Pause` (internal) | The `paused_queues` table: pausing and resuming a queue, and waking its producers on resume |
+| `PgQueue.QueueManager` (internal) | Which queues run on this node: starting the configured ones, `start_queue/2` and `stop_queue/2` here and from other nodes, and starting again a queue that crashed too often |
+| `PgQueue.Discovery` | Finding the runtime queues that match a prefix entry and those that were dropped, for the queue manager to start and stop, and creating `paused_queues` when it is missing |
+| `PgQueue.LocalQueues` (internal) | Supervising this node's queues, their manager and discovery, and owning the manager's table |
+| `PgQueue.Pause` (internal) | The `paused_queues` table: pausing and resuming one queue or all, and waking its producers on resume |
 | `PgQueue.Chain` | Strict FIFO per partition: the group header, the execution gate and `:hold` policies |
 | `PgQueue.Snooze` | How long a gated job snoozes |
-| `PgQueue.Notifier` | LISTEN/NOTIFY: waking producers, passing new queues to discovery, repairing triggers and handing extension channels to their extension |
+| `PgQueue.Notifier` | LISTEN/NOTIFY: waking producers, passing new queues to discovery and other nodes' starts and stops to the queue manager, repairing triggers and handing extension channels to their extension |
 | `PgQueue.Cron` | The scheduler: claiming each minute and enqueueing the due entries |
 | `PgQueue.Cron.Expression` | Parsing cron expressions and matching them against a time |
 | `PgQueue.WorkerLog` | The `worker_logs` table and writing its rows |
@@ -52,10 +53,13 @@ Grouped by concern. Each decision gives its reason and ends with the modules beh
 - **Configured queues are created at boot.** This happens synchronously, before any producer or the notifier starts, because pgmq can't send to a queue that doesn't exist. Listing queues in a migration is optional. (`PgQueue.Initializer`, `PgQueue`, `PgQueue.Migration`)
 - **Queue names pgqueue can't acknowledge are refused up front.** pgmq accepts names such as `"My_Queue"` and `"my-queue"`, but an ack needs the table's name, which `safe_name!/1` refuses to build from them, so a job there would run again and again. The `queues:` config, a crontab entry, `new/2` and the insert functions raise on them instead. The `PgQueue.Pgmq` functions that work on such a queue still do, so a host can empty or drop one. (`PgQueue.Queues`, `PgQueue.Worker`, `PgQueue`)
 - **Runtime queues are matched by prefix, never created by pgqueue.** A `prefix:` entry covers queues created after boot (one per tenant, workflow or integration). Their owner may drop one at any moment, and creating it again would bring it back for good. So discovery starts a queue only if it exists. (`PgQueue.Queues`, `PgQueue.Discovery`)
-- **Discovery uses a notify, with a scan as the fallback.** `Pgmq.create/1` sends a `pg_notify` with the new name, so with `notify: true` every instance picks the queue up within milliseconds. The scan, every `queue_scan_interval`, also stops queues that were dropped. Discovery keeps no list of its own: each scan reads its supervisor's children and the registry, so a restart can't start a queue twice. (`PgQueue.Pgmq`, `PgQueue.Notifier`, `PgQueue.Discovery`)
-- **Each runtime queue has its own restart budget.** One that keeps crashing stops alone, and the next scan starts it again. (`PgQueue.Discovery`, `PgQueue.RuntimeQueues`)
+- **Discovery uses a notify, with a scan as the fallback.** `Pgmq.create/1` sends a `pg_notify` with the new name, so with `notify: true` every instance picks the queue up within milliseconds. The scan, every `queue_scan_interval`, also stops queues that were dropped. Discovery keeps no list of its own: each scan asks the queue manager what runs, so a restart can't start a queue twice. (`PgQueue.Pgmq`, `PgQueue.Notifier`, `PgQueue.Discovery`)
+- **Each queue has its own restart budget**, configured or not. One that keeps crashing stops alone, without spending the host's budget, and is started again within `queue_scan_interval`. (`PgQueue.QueueManager`, `PgQueue.LocalQueues`)
+- **One process starts and stops every queue.** The configured queues, the ones discovery finds, `start_queue/2`, `stop_queue/2` and other nodes' signals all go through it, so a scan can't undo a stop. What should run is kept in a table its supervisor owns, so a stop also holds when the manager, discovery or a producer crashes. (`PgQueue.QueueManager`, `PgQueue.LocalQueues`)
+- **A stopped queue finishes its running jobs.** Its producer claims nothing more and exits after the last one. If the queue is started again first, the same producer carries on, so it never exceeds its concurrency. (`PgQueue.Producer`, `PgQueue.QueueManager`)
+- **A start or stop is not stored**, as in free Oban: the config says what a node runs, and a restart goes back to it. It reaches the other nodes as a notification, so only with `notify: true`. A node ignores a signal it doesn't know, which a newer version may send during a rolling deploy. (`PgQueue.QueueManager`, `PgQueue.Notifier`)
 - **Reads on a missing queue return nothing.** A dropped queue's producer just idles until discovery stops it. (`PgQueue.Pgmq`, `PgQueue.Producer`)
-- **A pause is a row, read by the claim itself.** Every producer's claim asks for no messages while its queue is in `paused_queues`. So a pause needs no message to reach the other nodes, costs no extra round trip, and also holds on nodes started later and across restarts and deploys. Jobs already running finish, and enqueueing still works. A resume deletes the row and notifies the queue's channel, so with `notify: true` every node claims again at once. (`PgQueue.Pause`, `PgQueue.Pgmq`, `PgQueue.Producer`)
+- **A pause is a row, read by the claim itself.** Every producer's claim asks for no messages while its queue is in `paused_queues`. So a pause needs no message to reach the other nodes, costs no extra round trip, and also holds on nodes started later and across restarts and deploys. Jobs already running finish, and enqueueing still works. A resume deletes the row and notifies the queue's channel, so with `notify: true` every node claims again at once. Pausing all queues adds a row for each existing one, so one can still be resumed alone; a queue created later isn't paused. (`PgQueue.Pause`, `PgQueue.Pgmq`, `PgQueue.Producer`)
 
 ### Delivery and execution
 
@@ -64,7 +68,7 @@ Grouped by concern. Each decision gives its reason and ends with the modules beh
 - **One producer per queue, one task per job.** The producer polls, and fills freed slots again as jobs finish. A finished job queues the producer one wake-up, unless one is already waiting, so jobs that finish together are refilled by one read. A busy queue isn't held back by one claim per finished job, each for the few slots freed since the last. (`PgQueue.Producer`)
 - **The task acks its own outcome** (`execute_claimed/2`). When the producer did the acking, a producer restart orphaned every in-flight result. Now only the death of a node can cause a duplicate run. The producer uses the completion report only to track capacity. (`PgQueue`, `PgQueue.Producer`)
 - **Acks are idempotent, and the first archive stamp wins.** So the producer's `:DOWN` handler can apply a retryable error to a task killed before it acks, even if the ack already happened. If the ack fails after a successful run, it is logged and the message is left for redelivery, not stamped as a failure. (`PgQueue`, `PgQueue.Producer`, `PgQueue.Pgmq`)
-- **Failures mean "try again later", never a crash.** A failed read counts as an empty read. A crash would only use up a supervisor's restart budget, and for a configured queue that budget is the host's. (`PgQueue.Producer`)
+- **Failures mean "try again later", never a crash.** A failed read counts as an empty read. A crash would only use up the queue's restart budget, leaving it down until the manager's next check. (`PgQueue.Producer`)
 - **Finished jobs are archived, then pruned** after `prune_max_age`. (`PgQueue.Pruner`)
 
 ### Job semantics

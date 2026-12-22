@@ -24,7 +24,9 @@ defmodule PgQueue.Producer do
   instead of plain reads: the strict per-group FIFO described there.
 
   While its queue is paused (`PgQueue.pause_queue/1`) a producer claims
-  nothing; the jobs it is running finish.
+  nothing; the jobs it is running finish. Once its queue is stopped on this
+  node (`PgQueue.stop_queue/2`) it claims nothing either, and exits when the
+  last of them is done.
   """
 
   use GenServer
@@ -33,6 +35,7 @@ defmodule PgQueue.Producer do
 
   alias PgQueue.Config
   alias PgQueue.Pgmq
+  alias PgQueue.QueueManager
 
   @doc false
   def child_spec(opts) do
@@ -57,7 +60,8 @@ defmodule PgQueue.Producer do
 
   @doc false
   # The queues that have a producer on this instance, configured or started
-  # by `PgQueue.Discovery`; `[]` while `PgQueue.Registry` is not running.
+  # at runtime, including one still finishing its jobs after a stop; `[]`
+  # while `PgQueue.Registry` is not running.
   @spec running_queues() :: [PgQueue.Pgmq.queue()]
   def running_queues do
     Registry.select(PgQueue.Registry, [{{{:producer, :"$1"}, :_, :_}, [], [:"$1"]}])
@@ -67,41 +71,59 @@ defmodule PgQueue.Producer do
 
   @impl true
   def init(opts) do
-    queue = Keyword.fetch!(opts, :queue)
-    fifo = Keyword.get(opts, :fifo, false)
-    # A queue PgQueue.Discovery started: its owner may drop it at any time, so
-    # nothing here may create it.
-    runtime = Keyword.get(opts, :runtime, false)
-
-    if fifo, do: ensure_fifo_index(queue, create: not runtime)
+    # After a crash, the options and the stop may be newer than what the
+    # supervisor starts it with.
+    {status, opts} = QueueManager.current(opts)
 
     state = %{
-      queue: queue,
-      fifo: fifo,
-      concurrency: Keyword.get(opts, :concurrency, 1),
-      poll_interval: Keyword.get(opts, :poll_interval, Config.fetch!(:poll_interval)),
-      job_timeout: Keyword.get(opts, :job_timeout, Config.fetch!(:job_timeout)),
+      queue: Keyword.fetch!(opts, :queue),
+      # Whether the queue is stopped here: claim nothing, exit once idle.
+      draining: status == :stopped,
       # task ref => the Job it is running
       running: %{},
+      poll_timer: nil,
       # Whether a :claim is waiting in the inbox (`queue_claim/1`).
       claim_queued: false
     }
 
-    {:ok, state, {:continue, :poll}}
+    {:ok, configure(state, opts), {:continue, :poll}}
   end
 
-  @impl true
-  def handle_continue(:poll, state) do
-    state = dispatch(state)
-    schedule_poll(state.poll_interval)
-    {:noreply, state}
+  defp configure(state, opts) do
+    fifo = Keyword.get(opts, :fifo, false)
+    # A queue the config does not name: its owner may drop it at any time, so
+    # nothing here may create it.
+    runtime = Keyword.get(opts, :runtime, false)
+
+    if fifo and not state.draining, do: ensure_fifo_index(state.queue, create: not runtime)
+
+    Map.merge(state, %{
+      fifo: fifo,
+      concurrency: Keyword.get(opts, :concurrency, 1),
+      poll_interval: Keyword.get(opts, :poll_interval, Config.fetch!(:poll_interval)),
+      job_timeout: Keyword.get(opts, :job_timeout, Config.fetch!(:job_timeout))
+    })
   end
 
+  # Restarted while its queue was stopping: the jobs it ran before the crash
+  # acknowledge themselves, so there is nothing to wait for.
   @impl true
-  def handle_info(:poll, state) do
-    state = dispatch(state)
-    schedule_poll(state.poll_interval)
-    {:noreply, state}
+  def handle_continue(:poll, %{draining: true} = state), do: {:stop, :normal, state}
+  def handle_continue(:poll, state), do: {:noreply, state |> dispatch() |> schedule_poll()}
+
+  @impl true
+  def handle_info(:poll, state), do: {:noreply, state |> dispatch() |> schedule_poll()}
+
+  # The queue was stopped on this node.
+  def handle_info(:drain, state), do: continue(%{state | draining: true})
+
+  # It was started again before the running jobs finished, maybe with other
+  # options, which apply from now on: hence the new timer. A timer that has
+  # fired already has its :poll waiting here, which sets the next one.
+  def handle_info({:reopen, opts}, state) do
+    state = configure(%{state | draining: false}, opts)
+    pending? = state.poll_timer != nil and Process.cancel_timer(state.poll_timer) == false
+    continue(if pending?, do: state, else: schedule_poll(state))
   end
 
   # An out-of-band nudge from PgQueue.Notifier, for new messages in the queue.
@@ -120,7 +142,7 @@ defmodule PgQueue.Producer do
   def handle_info({ref, _outcome}, state) when is_map_key(state.running, ref) do
     Process.demonitor(ref, [:flush])
     {_job, running} = Map.pop(state.running, ref)
-    {:noreply, queue_claim(%{state | running: running})}
+    continue(%{state | running: running})
   end
 
   # A job task went down abnormally — killed mid-run, since `run_job/1` traps
@@ -134,12 +156,23 @@ defmodule PgQueue.Producer do
       when is_map_key(state.running, ref) do
     {job, running} = Map.pop(state.running, ref)
     safe_apply_result(state.queue, job, {:error, {:down, reason}})
-    {:noreply, queue_claim(%{state | running: running})}
+    continue(%{state | running: running})
   end
 
   def handle_info(_msg, state), do: {:noreply, state}
 
+  # After a slot was freed, or the queue stopped or started: claim, or while
+  # draining exit once idle. That exit is the only normal one, and takes the
+  # queue's supervisor down (see `PgQueue.QueueManager`).
+  defp continue(%{draining: true, running: running} = state) when running == %{},
+    do: {:stop, :normal, state}
+
+  defp continue(%{draining: true} = state), do: {:noreply, state}
+  defp continue(state), do: {:noreply, queue_claim(state)}
+
   # Claims up to the free capacity and starts a task per claimed job.
+  defp dispatch(%{draining: true} = state), do: state
+
   defp dispatch(state) do
     capacity = state.concurrency - map_size(state.running)
 
@@ -180,8 +213,9 @@ defmodule PgQueue.Producer do
   end
 
   # Wakes the producer to claim for the slots freed so far and the messages
-  # the notifier reported, unless a wake-up is already waiting in its inbox. The :claim goes to the back, behind every
-  # result already there, so one read claims for all the slots they free, and
+  # the notifier reported, unless a wake-up is already waiting in its inbox.
+  # The :claim goes to the back, behind every result already there, so one read
+  # claims for all the slots they free, and
   # results arriving while it waits only free their slots: it claims for those
   # too. A busy producer would otherwise queue a wake-up per finished job and
   # handle each in turn, reading for the one or two slots freed since the last
@@ -195,8 +229,9 @@ defmodule PgQueue.Producer do
 
   # A failed read (the database restarting, a failover, a queue this role may
   # not read) is an empty one: the next poll tries again. A crash would not fix
-  # it, only spend a restart budget: for a configured queue that is the host's
-  # own supervisor's, which a database outage would use up within seconds.
+  # it, only spend the queue's restart budget, which a database outage would
+  # use up within seconds, leaving the queue down until `PgQueue.QueueManager`'s
+  # next check.
   defp safe_claim(state, capacity) do
     claim(state, capacity)
   rescue
@@ -236,5 +271,6 @@ defmodule PgQueue.Producer do
       Logger.error("PgQueue: apply_result failed for msg_id=#{job.id}: #{inspect(error)}")
   end
 
-  defp schedule_poll(interval), do: Process.send_after(self(), :poll, interval)
+  defp schedule_poll(state),
+    do: %{state | poll_timer: Process.send_after(self(), :poll, state.poll_interval)}
 end

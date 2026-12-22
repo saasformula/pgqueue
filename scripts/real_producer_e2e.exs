@@ -15,6 +15,9 @@
 #     each partition strictly in insertion order despite producer concurrency
 #   * a paused queue (PgQueue.pause_queue/1) claiming nothing over committed
 #     rows, and its resume waking the producer and NOTIFYing other instances
+#   * another node's PgQueue.start_queue/2 and stop_queue/2, over a real NOTIFY:
+#     the queue starts and is woken by its inserts, then finishes its running
+#     job and claims no more
 #
 # Runs on STOCK Postgres: installs pgmq from the vendored pure-SQL file
 # (`PgQueue.Migration.install_pgmq/1`), so no `CREATE EXTENSION` is required. Run
@@ -99,7 +102,8 @@ queues = [
   :val_cancel,
   :val_notify,
   :val_chain,
-  :val_pause
+  :val_pause,
+  :val_start
 ]
 
 # Configure the repo through the application env (not start_link opts) so
@@ -357,6 +361,54 @@ try do
   )
 
   GenServer.stop(listener)
+
+  # 9. Start and stop from another node: its signals, as `pg_notify` sends
+  # them, reach this node's manager through the notifier. The poll interval is
+  # 10s, so only the insert trigger can start the jobs this fast.
+  IO.puts("-- start and stop a queue from another node (poll interval 10s) --")
+  q = "val_start"
+
+  {:ok, tree} =
+    PgQueue.LocalQueues.start_link(
+      queues: PgQueue.Queues.parse!([]),
+      poll_interval: 10_000,
+      notify: true
+    )
+
+  signal = fn action, opts ->
+    Pgmq.signal(Jason.encode!(%{action: action, queue: q, opts: opts, origin: "elsewhere"}))
+  end
+
+  runs? = fn -> q in PgQueue.Producer.running_queues() end
+
+  signal.("start_queue", %{concurrency: 1})
+  wait_until.(runs?, 5_000)
+  check.("another node's start: the queue runs here", runs?.())
+  _ = :sys.get_state(notifier)
+
+  t0 = System.monotonic_time(:millisecond)
+  {:ok, _} = PgQueue.insert(Worker.new(%{"outcome" => "ok"}, queue: q))
+  wait_until.(fn -> count.(q, "completed") == 1 end, 8_000)
+  elapsed = System.monotonic_time(:millisecond) - t0
+
+  check.(
+    "started queue: its job was picked up via NOTIFY in #{elapsed}ms",
+    count.(q, "completed") == 1 and elapsed < 5_000
+  )
+
+  {:ok, _} = PgQueue.insert(Worker.new(%{"outcome" => "sleep", "ms" => 1_500}, queue: q))
+  wait_until.(fn -> match?([%{read_ct: 1}], Pgmq.list(q)) end, 5_000)
+  signal.("stop_queue", %{})
+  wait_until.(fn -> PgQueue.QueueManager.stopped?(q) end, 5_000)
+  {:ok, _} = PgQueue.insert(Worker.new(%{"outcome" => "ok"}, queue: q))
+  wait_until.(fn -> not runs?.() end, 8_000)
+
+  check.(
+    "another node's stop: the running job finished, the next was not claimed",
+    not runs?.() and count.(q, "completed") == 2 and match?([%{read_ct: 0}], Pgmq.list(q))
+  )
+
+  Supervisor.stop(tree)
 rescue
   e ->
     IO.puts("  \e[31m✗ EXCEPTION:\e[0m " <> Exception.format(:error, e, __STACKTRACE__))

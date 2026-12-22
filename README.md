@@ -42,6 +42,9 @@ install (100% pl/pgSQL, no `CREATE EXTENSION`).
   plugin, enqueued once per minute however many nodes run it.
 - **Pausing queues** — `PgQueue.pause_queue/1` / `resume_queue/1` stop and
   restart claiming on every node, and the pause outlasts restarts and deploys.
+  `pause_all_queues/0` / `resume_all_queues/0` do it for every queue.
+- **Starting and stopping queues** — `PgQueue.start_queue/2` /
+  `stop_queue/2` change which queues the nodes run, without a deploy.
 - Opt-in **LISTEN/NOTIFY** wakes so jobs start in milliseconds instead of on
   the next poll tick; polling remains the self-healing fallback.
 - **Built for bursts** — the producer spends few database reads on a burst of
@@ -263,8 +266,33 @@ once on this node, and on every node with `notify: true` (otherwise at their
 next poll). `pause_queue/1` returns `{:error, :unknown_queue}` for a queue
 pgmq does not have. `PgQueue.drain_queue/2` ignores pauses.
 
+`PgQueue.pause_all_queues/0` pauses every queue in the database at once, those
+created at runtime included, and `PgQueue.resume_all_queues/0` resumes every
+paused queue. A queue created after `pause_all_queues/0` is not paused.
+
 `PgQueue.Migration.install_pgmq/1` creates the table, and so does
 `PgQueue.child_specs/0` at boot when it is missing.
+
+## Starting and stopping queues
+
+```elixir
+# run a queue the config doesn't, with any option of a queues: entry
+:ok = PgQueue.start_queue("imports", concurrency: 5)
+
+# stop running a queue, on this node only
+:ok = PgQueue.stop_queue(:mailers, local_only: true)
+```
+
+A stopped queue claims nothing more; its running jobs finish and its messages
+stay. With `notify: true` a start or stop reaches every node, unless
+`local_only: true`. Without `notify: true` only the calling node changes.
+
+Neither is stored: a node that restarts goes back to the queues in its config,
+so use `pause_queue/1` for a stop that must outlast a deploy. Starting a queue
+that already runs changes nothing, and neither does stopping one that doesn't.
+`start_queue/2` returns `{:error, :unknown_queue}` for a queue pgmq does not
+have (create it with `PgQueue.Pgmq.create/1`), and both return
+`{:error, :not_running}` on a node without `PgQueue.child_specs/0`.
 
 ## Scheduled jobs
 

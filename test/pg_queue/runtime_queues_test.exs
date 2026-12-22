@@ -21,10 +21,11 @@ defmodule PgQueue.RuntimeQueuesTest do
   import PgQueue.Testing, only: [with_testing_mode: 2]
 
   alias PgQueue.Discovery
+  alias PgQueue.LocalQueues
   alias PgQueue.Pgmq
   alias PgQueue.Producer
+  alias PgQueue.QueueManager
   alias PgQueue.Queues
-  alias PgQueue.RuntimeQueues
   alias PgQueue.RuntimeQueuesTest.Echo
 
   @moduletag :capture_log
@@ -86,10 +87,10 @@ defmodule PgQueue.RuntimeQueuesTest do
       end
     end
 
-    test "child_specs/0 starts discovery only with a prefix entry" do
+    test "child_specs/0 runs the queues, and discovery only with a prefix entry" do
       with_config([queues: [default: 10], testing: nil], fn ->
-        specs = PgQueue.child_specs()
-        refute Enum.any?(specs, &match?({RuntimeQueues, _}, &1))
+        assert [opts] = for({LocalQueues, opts} <- PgQueue.child_specs(), do: opts)
+        refute Discovery in child_ids(opts)
       end)
 
       with_config(
@@ -97,13 +98,12 @@ defmodule PgQueue.RuntimeQueuesTest do
         fn ->
           specs = PgQueue.child_specs()
 
-          # The initializer creates no queue for the prefix entry, and only the
-          # exact entry gets a producer at boot.
+          # The initializer creates no queue for the prefix entry.
           assert {PgQueue.Initializer, queues: [:default]} in specs
-          assert [:default] == for({Producer, opts} <- specs, do: opts[:queue])
 
-          assert [opts] = for({RuntimeQueues, opts} <- specs, do: opts)
+          assert [opts] = for({LocalQueues, opts} <- specs, do: opts)
           assert opts[:scan_interval] == 30_000
+          assert Discovery in child_ids(opts)
         end
       )
     end
@@ -116,12 +116,8 @@ defmodule PgQueue.RuntimeQueuesTest do
       ]
 
       with_config(config, fn ->
-        polls =
-          for {Producer, opts} <- PgQueue.child_specs(),
-              into: %{},
-              do: {opts[:queue], opts[:poll_interval]}
-
-        assert polls == %{default: 7_000, mailers: 1_000}
+        assert configured_opt("default", :poll_interval) == 7_000
+        assert configured_opt("mailers", :poll_interval) == 1_000
       end)
     end
 
@@ -163,12 +159,8 @@ defmodule PgQueue.RuntimeQueuesTest do
       ]
 
       with_config(config, fn ->
-        timeouts =
-          for {Producer, opts} <- PgQueue.child_specs(),
-              into: %{},
-              do: {opts[:queue], opts[:job_timeout]}
-
-        assert timeouts == %{layouts: 300_000, mailers: :infinity}
+        assert configured_opt("layouts", :job_timeout) == 300_000
+        assert configured_opt("mailers", :job_timeout) == :infinity
       end)
     end
   end
@@ -177,13 +169,6 @@ defmodule PgQueue.RuntimeQueuesTest do
     setup do
       start_supervised!({Task.Supervisor, name: PgQueue.TaskSupervisor})
       start_supervised!({Registry, keys: :unique, name: PgQueue.Registry})
-
-      start_supervised!(
-        Supervisor.child_spec(
-          {DynamicSupervisor, name: PgQueue.QueueSupervisor, strategy: :one_for_one},
-          id: PgQueue.QueueSupervisor
-        )
-      )
 
       :ok
     end
@@ -243,7 +228,8 @@ defmodule PgQueue.RuntimeQueuesTest do
 
       start_discovery(rtq_exact: 1, rtq: [prefix: "rtq", concurrency: 1])
 
-      assert running() == []
+      # Run as configured, under the entry's own name, and only once.
+      assert running() == [:rtq_exact]
     end
 
     test "stops the producer of a dropped queue and leaves the others running" do
@@ -323,11 +309,7 @@ defmodule PgQueue.RuntimeQueuesTest do
     test "starts its queues again as soon as the supervisor is back" do
       Enum.each(~w(rtq_one rtq_two), &Pgmq.create/1)
 
-      # The subtree child_specs/0 starts, in place of the bare supervisor the
-      # other tests use.
-      stop_supervised!(PgQueue.QueueSupervisor)
-      start_supervised!({RuntimeQueues, discovery_opts(rtq: [prefix: "rtq_", concurrency: 1])})
-      :sys.get_state(Discovery)
+      start_discovery(rtq: [prefix: "rtq_", concurrency: 1])
       old = producer("rtq_one")
 
       # Idle first: a producer killed in the middle of a read would take the
@@ -342,9 +324,8 @@ defmodule PgQueue.RuntimeQueuesTest do
              end)
     end
 
-    # A configured producer as much as one discovery started: crashing on
-    # every read would spend the host's restart budget while the database is
-    # away.
+    # Crashing on every read would spend the queue's restart budget while the
+    # database is away.
     test "a producer outlives a failing read" do
       opts = [queue: "rtq$unreadable", concurrency: 1, poll_interval: 60_000, job_timeout: 60]
       producer = start_supervised!({Producer, opts})
@@ -360,8 +341,12 @@ defmodule PgQueue.RuntimeQueuesTest do
       start_discovery(rtq: [prefix: "rtq_", concurrency: 1])
       pid = producer("rtq_once")
 
-      stop_supervised!(Discovery)
-      start_discovery(rtq: [prefix: "rtq_", concurrency: 1])
+      # Takes discovery, started after it, down with it.
+      manager = Process.whereis(QueueManager)
+      GenServer.stop(manager, :crash)
+      assert eventually(fn -> Process.whereis(QueueManager) not in [nil, manager] end)
+      assert eventually(fn -> Process.whereis(Discovery) != nil end)
+      :sys.get_state(Discovery)
 
       assert producer("rtq_once") == pid
       assert DynamicSupervisor.count_children(PgQueue.QueueSupervisor).active == 1
@@ -649,14 +634,26 @@ defmodule PgQueue.RuntimeQueuesTest do
   # --- helpers ------------------------------------------------------------
 
   defp start_discovery(entries, opts \\ []) do
-    discovery = start_supervised!({Discovery, discovery_opts(entries, opts)})
+    start_supervised!({LocalQueues, discovery_opts(entries, opts)})
 
     # The first scan runs in handle_continue, before this call is served.
-    :sys.get_state(discovery)
-    discovery
+    :sys.get_state(Discovery)
+    Process.whereis(Discovery)
   end
 
-  defp discovery_opts(entries, opts \\ []) do
+  defp child_ids(opts) do
+    {:ok, {_flags, children}} = LocalQueues.init(opts)
+    :ets.delete(QueueManager)
+    Enum.map(children, & &1.id)
+  end
+
+  # What the producer of a queue in the config is started with.
+  defp configured_opt(name, key) do
+    [opts] = for({LocalQueues, opts} <- PgQueue.child_specs(), do: opts)
+    QueueManager.producer_opts(Map.new(opts), name)[key]
+  end
+
+  defp discovery_opts(entries, opts) do
     [
       queues: Queues.parse!(entries),
       scan_interval: :timer.hours(1),
