@@ -14,6 +14,11 @@ defmodule PgQueue.Queues do
   # exact entry wins over any prefix entry, and the longest prefix wins
   # between prefix entries.
 
+  alias PgQueue.Pgmq
+
+  # `PgQueue.Pgmq.valid_name?/1` in words.
+  @name_rule "a lowercase letter, then lowercase letters, digits and _, 47 characters at most"
+
   @type opts :: [
           concurrency: non_neg_integer(),
           fifo: boolean(),
@@ -38,7 +43,7 @@ defmodule PgQueue.Queues do
       # Longest first, so the first prefix that matches is the most specific.
       |> Enum.sort_by(fn {prefix, _opts} -> byte_size(prefix) end, :desc)
 
-    exact = Enum.map(exact, fn {key, value} -> {key, normalize!(key, value)} end)
+    exact = Enum.map(exact, fn {key, value} -> {exact_name!(key), normalize!(key, value)} end)
 
     %{exact: exact, prefixes: prefixes}
   end
@@ -54,14 +59,45 @@ defmodule PgQueue.Queues do
     Enum.find_value(prefixes, fn {prefix, opts} -> String.starts_with?(queue, prefix) && opts end)
   end
 
-  defp prefix!(key, value) do
-    case Keyword.fetch!(value, :prefix) do
-      prefix when is_binary(prefix) and prefix != "" ->
-        prefix
+  @doc false
+  @spec validate_name!(term()) :: Pgmq.queue()
+  def validate_name!(queue) do
+    if valid_name?(queue) do
+      queue
+    else
+      raise ArgumentError, "invalid queue name #{inspect(queue)}: expected #{@name_rule}"
+    end
+  end
 
-      other ->
+  defp valid_name?(queue),
+    do: (is_atom(queue) or is_binary(queue)) and Pgmq.valid_name?(queue)
+
+  defp exact_name!(key) do
+    if valid_name?(key) do
+      key
+    else
+      raise ArgumentError,
+            "invalid queue entry #{inspect(key)}: a queue's name must be #{@name_rule}"
+    end
+  end
+
+  # What a valid name starts with is itself a valid name, so a prefix that is
+  # not one would match no queue `PgQueue.Discovery` runs.
+  defp prefix!(key, value) do
+    prefix = Keyword.fetch!(value, :prefix)
+
+    cond do
+      not is_binary(prefix) or prefix == "" ->
         raise ArgumentError,
-              "invalid queue entry #{inspect(key)}: :prefix must be a non-empty string, got: #{inspect(other)}"
+              "invalid queue entry #{inspect(key)}: :prefix must be a non-empty string, got: #{inspect(prefix)}"
+
+      not valid_name?(prefix) ->
+        raise ArgumentError,
+              "invalid queue entry #{inspect(key)}: :prefix must start a valid queue name " <>
+                "(#{@name_rule}), got: #{inspect(prefix)}"
+
+      true ->
+        prefix
     end
   end
 

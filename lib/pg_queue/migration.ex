@@ -45,7 +45,8 @@ defmodule PgQueue.Migration do
   @doc """
   Installs pgmq (idempotent) and creates the given queues. Options:
 
-    * `:queues` - queues to create up front (names, atoms or strings). Optional;
+    * `:queues` - queues to create up front (names, atoms or strings; see
+      "Queue names" in `PgQueue` for the ones pgqueue can run). Optional;
       configured queues are otherwise provisioned at boot by
       `PgQueue.Initializer`.
   """
