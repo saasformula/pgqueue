@@ -4,15 +4,22 @@ A reusable, dependency-light background-job library backed by
 [pgmq](https://github.com/pgmq/pgmq) — Oban-style ergonomics, self-contained
 implementation.
 
-Reach for it when an app needs durable background jobs but you don't want to
-pull in Oban. `PgQueue` is a **pure library**: it has no OTP
-`mod:`, no repo of its own, and **no compile dependency on the host** (the
-repo is a runtime atom). The host supplies its own Ecto repo and adds
-`PgQueue.child_specs/0` to its supervision tree. It depends only on
-`:ecto_sql`, `:postgrex`, and `:jason`, and runs on **stock PostgreSQL** —
-pgmq is vendored as a pure-SQL install (100% pl/pgSQL, no `CREATE EXTENSION`).
+Reach for it when an app needs durable background jobs with the benefits of
+pgmq which are:
 
-First adopter: `helpdesk`, which replaced its Oban instance with `PgQueue`.
+- **No extra infrastructure** — queues are tables and SQL functions in the
+  Postgres you already run, so there is no broker to operate and jobs commit
+  or roll back with the rest of your transaction.
+- **Crash-safe delivery** — claiming a job hides it for a visibility timeout
+  instead of removing it, so no other node takes it meanwhile and, if its node
+  dies, it becomes claimable again on its own.
+- **A queryable history** — finished jobs can move to an archive table, where
+  plain SQL can inspect them.
+
+The host supplies its own Ecto repo and adds `PgQueue.child_specs/0` to its
+supervision tree. `PgQueue` depends only on `:ecto_sql`, `:postgrex`, and
+`:jason`, and runs on **stock PostgreSQL** — pgmq is vendored as a pure-SQL
+install (100% pl/pgSQL, no `CREATE EXTENSION`).
 
 ## Features
 
@@ -37,6 +44,19 @@ First adopter: `helpdesk`, which replaced its Oban instance with `PgQueue`.
   restart claiming on every node, and the pause outlasts restarts and deploys.
 - Opt-in **LISTEN/NOTIFY** wakes so jobs start in milliseconds instead of on
   the next poll tick; polling remains the self-healing fallback.
+- **Built for bursts** — the producer spends few database reads on a burst of
+  jobs:
+  - When many jobs finish at once, it replaces them all with one read.
+  - When jobs are enqueued while that read is still waiting to run, the
+    notification adds no read of its own: the waiting read picks up the new
+    jobs too.
+
+  Every read spared is a round trip to Postgres that the next jobs don't
+  wait behind. In a burst of 10,000 jobs, a worker is idle for only 2 to 5 ms
+  between one job and the next, so workers are busy 90% of the time with jobs
+  of 10 ms and 97% with jobs of 100 ms. A burst of jobs that do nothing clears
+  in about 1.2 seconds, or 8,100 jobs a second (concurrency of 100, with
+  Postgres and the app on 2 CPUs each).
 - **Extensions** — libraries built on the queue plug in through
   `PgQueue.Extension`: supervised children, notifier channels and pruning,
   plus the worker hook `on_discard/2`.
@@ -47,7 +67,7 @@ First adopter: `helpdesk`, which replaced its Oban instance with `PgQueue`.
 1. Add the dependency:
 
    ```elixir
-   {:pgqueue, "~> 0.1"}
+   {:pgqueue, "~> 0.2"}
    ```
 
 2. Configure it against the host's repo — **via app env, not repo
@@ -80,6 +100,12 @@ First adopter: `helpdesk`, which replaced its Oban instance with `PgQueue`.
    (default `true`: claiming, sending and acknowledging run as named prepared
    statements, one round trip each; set `false` behind a pooler in
    transaction mode).
+
+   A queue's name is a lowercase letter, then lowercase letters, digits and
+   `_`, 47 characters at most. pgmq accepts others (`"My_Queue"`,
+   `"my-queue"`), but pgqueue could not acknowledge their jobs, so an entry
+   with such a name or `:prefix` raises at boot, and so does building or
+   inserting a job for such a queue.
 
    **Queues created at runtime.** An entry with a `:prefix` option covers
    every queue whose name starts with that string, including queues created

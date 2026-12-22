@@ -751,9 +751,10 @@ defmodule PgQueue.Pgmq do
   @doc """
   Whether pgqueue can use `queue` as a name: a lowercase letter, then lowercase
   letters, digits and `_`, 47 characters at most (pgmq's own limit, which
-  also keeps the queue's notify channel within Postgres's 63 bytes). Other
-  names are rejected wherever a name becomes part of an identifier, and
-  `PgQueue.Discovery` skips them.
+  also keeps the queue's notify channel within Postgres's 63 bytes). The
+  `queues:` config and jobs refuse other names (see "Queue names" in
+  `PgQueue`), `PgQueue.Discovery` skips them, and the functions here reject
+  them wherever a name becomes part of an identifier.
   """
   @spec valid_name?(queue()) :: boolean()
   def valid_name?(queue), do: String.match?(to_string(queue), ~r/\A[a-z][a-z0-9_]{0,46}\z/)

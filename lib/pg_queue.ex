@@ -54,6 +54,16 @@ defmodule PgQueue do
   repo. `PgQueue.Migration` installs pgmq, which keeps every queue's tables in
   its own `pgmq` schema.
 
+  ## Queue names
+
+  A queue's name, an atom or a string, is a lowercase letter followed by
+  lowercase letters, digits and `_`, 47 characters at most
+  (`PgQueue.Pgmq.valid_name?/1`). pgmq itself accepts others, such as
+  `"My_Queue"` or `"my-queue"`, but pgqueue could not acknowledge their jobs,
+  which would run again and again. An entry with such a name or `:prefix`
+  raises an `ArgumentError` when the queues are started, and so does building
+  or inserting a job for such a queue.
+
   ## Queues created at runtime
 
   An entry with a `:prefix` option is a prefix entry: it covers every queue
@@ -136,6 +146,10 @@ defmodule PgQueue do
     * `:manual` — only inserts the job, so a test can assert it was enqueued;
     * otherwise — inserts the job for a running producer to pick up.
 
+  Raises an `ArgumentError`, in every mode, when the job's queue has an
+  invalid name (see "Queue names" above); `insert_all/2` then enqueues none of
+  its jobs.
+
   ## Options
     * `:schedule_in` - seconds to delay before the job becomes visible. Takes
       precedence over a `schedule_in` carried by the job itself (from `new/2`).
@@ -182,9 +196,12 @@ defmodule PgQueue do
 
   # Normalize args/meta to string keys up front so a worker sees the same
   # shape whether it runs inline (in-memory) or after a JSON/jsonb round-trip
-  # through the queue — matching how Oban stringifies args at build time.
-  defp normalize(%Job{} = job),
-    do: %{job | args: json_normalize(job.args), meta: json_normalize(job.meta)}
+  # through the queue — matching how Oban stringifies args at build time. The
+  # queue is checked again here: a job need not come from a worker's `new/2`.
+  defp normalize(%Job{} = job) do
+    Queues.validate_name!(job.queue)
+    %{job | args: json_normalize(job.args), meta: json_normalize(job.meta)}
+  end
 
   @doc """
   Adds a step named `name` to `multi` that enqueues `job` — a `PgQueue.Job`,
@@ -396,7 +413,10 @@ defmodule PgQueue do
   decoded (its `worker` is still a string) fails with
   `{:error, {:unknown_worker, name}}`: it retries with backoff — during a
   rolling deploy a newer node that has the module can claim it meanwhile — and
-  a worker that no longer exists anywhere discards after `max_attempts`.
+  a worker that no longer exists anywhere discards after `max_attempts`. A job
+  whose stored ack mode is not recognized decodes with `ack: :invalid` and
+  fails with `{:error, {:unknown_ack, :invalid}}` the same way, instead of
+  running under acknowledgement semantics this node cannot honor.
   """
   @spec run_job(Job.t()) ::
           {:ok, term()}
@@ -407,6 +427,11 @@ defmodule PgQueue do
   def run_job(%Job{worker: worker}) when is_binary(worker) do
     Logger.warning("PgQueue: unknown worker #{worker} (module not loaded on this node)")
     {:error, {:unknown_worker, worker}}
+  end
+
+  def run_job(%Job{worker: worker, ack: :invalid}) do
+    Logger.warning("PgQueue: invalid ack mode set on worker #{worker}")
+    {:error, {:unknown_ack, :invalid}}
   end
 
   def run_job(%Job{worker: worker} = job) do
@@ -776,7 +801,6 @@ defmodule PgQueue do
         message: message
       }) do
     max_attempts = Map.get(message, "max_attempts") || PgQueue.Worker.default_max_attempts()
-    ack = Map.get(message, "ack", "archive") |> String.to_existing_atom()
 
     %Job{
       id: msg_id,
@@ -786,7 +810,7 @@ defmodule PgQueue do
       max_attempts: max_attempts,
       attempt: read_ct,
       enqueued_at: enqueued_at,
-      ack: ack,
+      ack: to_ack(message["ack"]),
       meta: message["meta"] || %{}
     }
   end
@@ -801,6 +825,12 @@ defmodule PgQueue do
   rescue
     ArgumentError -> worker
   end
+
+  defp to_ack(nil), do: :archive
+  defp to_ack("archive"), do: :archive
+  defp to_ack("delete"), do: :delete
+  defp to_ack("ignore"), do: :ignore
+  defp to_ack(_unknown_mode), do: :invalid
 
   # ── Supervision / config ──
 

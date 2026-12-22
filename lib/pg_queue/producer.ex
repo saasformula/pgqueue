@@ -14,8 +14,11 @@ defmodule PgQueue.Producer do
   A single periodic timer drives polling; finishing a job triggers an immediate
   top-up dispatch without stacking extra timers, and `PgQueue.Notifier` can
   nudge the producer out-of-band. Jobs that finish together share that top-up:
-  each frees its slot and queues a wake-up behind the results already waiting,
-  so one read claims for every slot they gave back.
+  the first to free its slot queues one `:claim` behind the results already
+  waiting, the others queue nothing while it waits, and that one read claims
+  for every slot they gave back. A nudge from the notifier (`:notify`) takes
+  the same path: it queues that `:claim` unless one is already waiting, which
+  will claim the new messages too.
 
   With `fifo: true`, claiming goes through `PgQueue.Pgmq.read_grouped_head/4`
   instead of plain reads: the strict per-group FIFO described there.
@@ -79,7 +82,9 @@ defmodule PgQueue.Producer do
       poll_interval: Keyword.get(opts, :poll_interval, Config.fetch!(:poll_interval)),
       job_timeout: Keyword.get(opts, :job_timeout, Config.fetch!(:job_timeout)),
       # task ref => the Job it is running
-      running: %{}
+      running: %{},
+      # Whether a :claim is waiting in the inbox (`queue_claim/1`).
+      claim_queued: false
     }
 
     {:ok, state, {:continue, :poll}}
@@ -99,23 +104,23 @@ defmodule PgQueue.Producer do
     {:noreply, state}
   end
 
-  # An out-of-band nudge (PgQueue.Notifier, a finished job, or dispatch itself
-  # after discarding an undecodable message): dispatch now, but do not schedule
-  # another timer — the periodic :poll loop stays the only timer owner.
-  def handle_info(:notify, state), do: {:noreply, dispatch(state)}
+  # An out-of-band nudge from PgQueue.Notifier, for new messages in the queue.
+  # It wakes the producer like a freed slot (`queue_claim/1`): a :claim
+  # already waiting will read for the new messages too, so reading now as well
+  # would make two reads where one would do. It schedules no timer: the
+  # periodic :poll loop stays the only timer owner.
+  def handle_info(:notify, state), do: {:noreply, queue_claim(state)}
+
+  # Our own wake-up, after slots were freed or new messages were reported
+  # (`queue_claim/1`): from here on, either queues the next one.
+  def handle_info(:claim, state), do: {:noreply, dispatch(%{state | claim_queued: false})}
 
   # A job task finished, having already applied its own outcome: free the slot
-  # and wake ourselves to top up — never apply again here. The wake-up goes to
-  # the back of the inbox, behind every result already waiting there, so one
-  # read claims for all the slots they free instead of one read per result: a
-  # busy producer would otherwise spend a database round trip on every
-  # finished job, one at a time, while the others' slots sat idle. A wake-up
-  # that finds no free slot left reads nothing.
+  # and wake ourselves to top up — never apply again here.
   def handle_info({ref, _outcome}, state) when is_map_key(state.running, ref) do
     Process.demonitor(ref, [:flush])
     {_job, running} = Map.pop(state.running, ref)
-    send(self(), :notify)
-    {:noreply, %{state | running: running}}
+    {:noreply, queue_claim(%{state | running: running})}
   end
 
   # A job task went down abnormally — killed mid-run, since `run_job/1` traps
@@ -129,8 +134,7 @@ defmodule PgQueue.Producer do
       when is_map_key(state.running, ref) do
     {job, running} = Map.pop(state.running, ref)
     safe_apply_result(state.queue, job, {:error, {:down, reason}})
-    send(self(), :notify)
-    {:noreply, %{state | running: running}}
+    {:noreply, queue_claim(%{state | running: running})}
   end
 
   def handle_info(_msg, state), do: {:noreply, state}
@@ -166,14 +170,27 @@ defmodule PgQueue.Producer do
 
       # A discarded message starts no task, so unlike every other claimed
       # message it will never send the completion report that tops the queue
-      # back up. Nudge ourselves — the same wake-up the notifier sends — so
-      # the jobs behind it are claimed now rather than on the next poll tick.
-      if discarded?, do: send(self(), :notify)
-
-      %{state | running: running}
+      # back up. Wake ourselves, so the jobs behind it are claimed now rather
+      # than on the next poll tick.
+      state = %{state | running: running}
+      if discarded?, do: queue_claim(state), else: state
     else
       state
     end
+  end
+
+  # Wakes the producer to claim for the slots freed so far and the messages
+  # the notifier reported, unless a wake-up is already waiting in its inbox. The :claim goes to the back, behind every
+  # result already there, so one read claims for all the slots they free, and
+  # results arriving while it waits only free their slots: it claims for those
+  # too. A busy producer would otherwise queue a wake-up per finished job and
+  # handle each in turn, reading for the one or two slots freed since the last
+  # read while the results behind them waited, their slots idle.
+  defp queue_claim(%{claim_queued: true} = state), do: state
+
+  defp queue_claim(state) do
+    send(self(), :claim)
+    %{state | claim_queued: true}
   end
 
   # A failed read (the database restarting, a failover, a queue this role may

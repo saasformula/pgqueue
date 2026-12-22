@@ -46,7 +46,9 @@ defmodule PgQueue.Cron do
 
   An entry is identified by its worker, expression and args, so a changed
   schedule starts afresh, and two entries with the same three raise. The
-  queue it enqueues to must be configured on some node, which runs the job.
+  queue it enqueues to must be configured on some node, which runs the job,
+  and an entry whose `:queue` is not a valid name (see "Queue names" in
+  `PgQueue`) raises.
 
   ## A scheduler of its own
 
@@ -68,6 +70,7 @@ defmodule PgQueue.Cron do
   alias PgQueue.Config
   alias PgQueue.Cron.Expression
   alias PgQueue.Job
+  alias PgQueue.Queues
 
   # The `new/2` options an entry may set besides `:args`.
   @job_opts [:queue, :max_attempts, :meta, :ack]
@@ -269,6 +272,9 @@ defmodule PgQueue.Cron do
     end
 
     {args, job_opts} = Keyword.pop(opts, :args, %{})
+
+    # Checked now: at each due minute, `new/2` would only fail in the log.
+    if Keyword.has_key?(job_opts, :queue), do: Queues.validate_name!(job_opts[:queue])
 
     case {args, Keyword.keys(job_opts) -- @job_opts} do
       {args, []} when is_map(args) ->
