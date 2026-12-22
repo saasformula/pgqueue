@@ -42,18 +42,19 @@ install (100% pl/pgSQL, no `CREATE EXTENSION`).
   plugin, enqueued once per minute however many nodes run it.
 - Opt-in **LISTEN/NOTIFY** wakes so jobs start in milliseconds instead of on
   the next poll tick; polling remains the self-healing fallback.
-- **Built for bursts** — since 0.2 the producer spends far fewer database
-  reads on a burst of jobs:
-  - When many jobs finish at once, it replaces them all with one read,
-    where it used to make one read per finished job.
+- **Built for bursts** — the producer spends few database reads on a burst of
+  jobs:
+  - When many jobs finish at once, it replaces them all with one read.
   - When jobs are enqueued while that read is still waiting to run, the
     notification adds no read of its own: the waiting read picks up the new
     jobs too.
 
-  Every read spared is a round trip to Postgres that the next jobs no
-  longer wait behind. On a workflow benchmark of 10,000-run bursts (five
-  jobs a run, 100 slots), each read claims about 34 jobs instead of about
-  3, and throughput rose 22%.
+  Every read spared is a round trip to Postgres that the next jobs don't
+  wait behind. In a burst of 10,000 jobs, a worker is idle for only 2 to 5 ms
+  between one job and the next, so workers are busy 90% of the time with jobs
+  of 10 ms and 97% with jobs of 100 ms. A burst of jobs that do nothing clears
+  in about 1.2 seconds, or 8,100 jobs a second (concurrency of 100, with
+  Postgres and the app on 2 CPUs each).
 - **Extensions** — libraries built on the queue plug in through
   `PgQueue.Extension`: supervised children, notifier channels and pruning,
   plus the worker hook `on_discard/2`.
