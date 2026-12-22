@@ -33,6 +33,7 @@ defmodule PgQueue.Discovery do
 
   alias PgQueue.Config
   alias PgQueue.Notifier
+  alias PgQueue.Pause
   alias PgQueue.Pgmq
   alias PgQueue.Producer
   alias PgQueue.Queues
@@ -112,6 +113,7 @@ defmodule PgQueue.Discovery do
   # producers keep running and the next scan tries again.
   defp scan(state) do
     listed = MapSet.new(Pgmq.list_queues())
+    ensure_pause_table()
     running = running()
 
     for queue <- listed, wanted?(state, queue), not Map.has_key?(running, queue) do
@@ -127,6 +129,17 @@ defmodule PgQueue.Discovery do
     error -> Logger.warning("PgQueue.Discovery: scan failed: #{Exception.message(error)}")
   catch
     :exit, reason -> Logger.warning("PgQueue.Discovery: scan failed: #{inspect(reason)}")
+  end
+
+  # Every claim reads `paused_queues`, and `PgQueue.Initializer` creates it only
+  # for exact entries. A failure stops no queue: the next scan tries again.
+  defp ensure_pause_table do
+    Pause.ensure_table(Config.repo())
+  rescue
+    error ->
+      Logger.warning(
+        "PgQueue.Discovery: could not create #{Pause.table()}: #{Exception.message(error)}"
+      )
   end
 
   # The notification is no proof: the queue may be gone already (dropped in

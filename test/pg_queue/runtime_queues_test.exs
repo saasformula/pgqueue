@@ -214,6 +214,14 @@ defmodule PgQueue.RuntimeQueuesTest do
       assert %{job_timeout: 300_000} = producer_state("rtq_slow_b")
     end
 
+    test "creates the paused_queues table when it is missing, which every claim reads" do
+      TestRepo.query!("DROP TABLE paused_queues")
+      start_discovery(rtq: [prefix: "rtq_", concurrency: 1])
+
+      assert %{rows: [[true]]} =
+               TestRepo.query!("SELECT to_regclass('paused_queues') IS NOT NULL")
+    end
+
     test "runs the jobs on a queue it started" do
       Pgmq.create("rtq_jobs")
       start_discovery(rtq: [prefix: "rtq_", concurrency: 1])

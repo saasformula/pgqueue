@@ -450,10 +450,19 @@ defmodule PgQueue.Pgmq do
   Per pgmq's docs this ordering is **best-effort FIFO only**: invisible
   messages (delayed, snoozed, in a retry backoff, or claimed by another
   consumer) are skipped, so a later message can be processed before an earlier
-  one. For strict per-group ordering use `read_grouped_head/3`.
+  one. For strict per-group ordering use `read_grouped_head/4`.
+
+  ## Options
+
+  `read/4` and `read_grouped_head/4` take:
+
+    * `:unless_paused` - claim nothing while the queue is paused
+      (`PgQueue.pause_queue/1`). The pause is read in the claiming statement,
+      which asks pgmq for no message while it holds (default `false`).
+      Producers pass it; `PgQueue.drain_queue/2` does not.
   """
-  @spec read(queue(), non_neg_integer(), pos_integer()) :: [message()]
-  def read(queue, vt_seconds, qty), do: claim("read", queue, vt_seconds, qty)
+  @spec read(queue(), non_neg_integer(), pos_integer(), keyword()) :: [message()]
+  def read(queue, vt_seconds, qty, opts \\ []), do: claim("read", queue, vt_seconds, qty, opts)
 
   @doc """
   Claims at most **one message per FIFO group** — each group's head (lowest
@@ -465,18 +474,30 @@ defmodule PgQueue.Pgmq do
   executing, snoozed, or waiting out a retry backoff, the entire group waits —
   a later message can never overtake it. Messages sent without a `:group`
   share one default group. See https://pgmq.github.io/pgmq/latest/fifo-queues/.
+
+  Takes the options of `read/4`.
   """
-  @spec read_grouped_head(queue(), non_neg_integer(), pos_integer()) :: [message()]
-  def read_grouped_head(queue, vt_seconds, qty),
-    do: claim("read_grouped_head", queue, vt_seconds, qty)
+  @spec read_grouped_head(queue(), non_neg_integer(), pos_integer(), keyword()) :: [message()]
+  def read_grouped_head(queue, vt_seconds, qty, opts \\ []),
+    do: claim("read_grouped_head", queue, vt_seconds, qty, opts)
 
   # `pgmq.read` and `pgmq.read_grouped_head` share a signature and a row shape.
-  defp claim(function, queue, vt_seconds, qty) do
+  defp claim(function, queue, vt_seconds, qty, opts) do
     messages(
-      "SELECT #{@message_columns} FROM pgmq.#{function}($1, $2::integer, $3::integer)",
+      "SELECT #{@message_columns} FROM pgmq.#{function}($1, $2::integer, #{claim_qty(opts)})",
       [to_string(queue), to_int(vt_seconds), qty],
       :cached
     )
+  end
+
+  # Both functions claim with `LIMIT qty`, so a paused queue asks for 0.
+  defp claim_qty(opts) do
+    if Keyword.get(opts, :unless_paused, false) do
+      "CASE WHEN EXISTS (SELECT 1 FROM #{PgQueue.Pause.table()} WHERE name = $1) " <>
+        "THEN 0 ELSE $3::integer END"
+    else
+      "$3::integer"
+    end
   end
 
   @doc """

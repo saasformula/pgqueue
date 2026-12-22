@@ -44,20 +44,23 @@ install (100% pl/pgSQL, no `CREATE EXTENSION`).
 - **Chains** — strict per-partition FIFO ordering via `PgQueue.Chain`.
 - **Scheduled jobs** — a `crontab:` of cron expressions, like Oban's Cron
   plugin, enqueued once per minute however many nodes run it.
+- **Pausing queues** — `PgQueue.pause_queue/1` / `resume_queue/1` stop and
+  restart claiming on every node, and the pause outlasts restarts and deploys.
 - Opt-in **LISTEN/NOTIFY** wakes so jobs start in milliseconds instead of on
   the next poll tick; polling remains the self-healing fallback.
-- **Built for bursts** — since 0.2 the producer spends far fewer database
-  reads on a burst of jobs:
-  - When many jobs finish at once, it replaces them all with one read,
-    where it used to make one read per finished job.
+- **Built for bursts** — the producer spends few database reads on a burst of
+  jobs:
+  - When many jobs finish at once, it replaces them all with one read.
   - When jobs are enqueued while that read is still waiting to run, the
     notification adds no read of its own: the waiting read picks up the new
     jobs too.
 
-  Every read spared is a round trip to Postgres that the next jobs no
-  longer wait behind. On a workflow benchmark of 10,000-run bursts (five
-  jobs a run, 100 slots), each read claims about 34 jobs instead of about
-  3, and throughput rose 22%.
+  Every read spared is a round trip to Postgres that the next jobs don't
+  wait behind. In a burst of 10,000 jobs, a worker is idle for only 2 to 5 ms
+  between one job and the next, so workers are busy 90% of the time with jobs
+  of 10 ms and 97% with jobs of 100 ms. A burst of jobs that do nothing clears
+  in about 1.2 seconds, or 8,100 jobs a second (concurrency of 100, with
+  Postgres and the app on 2 CPUs each).
 - **Extensions** — libraries built on the queue plug in through
   `PgQueue.Extension`: supervised children, notifier channels and pruning,
   plus the worker hook `on_discard/2`.
@@ -282,6 +285,27 @@ and adds one re-check otherwise. Jobs without `unique:` are untouched.
 on a large archive, build them first with
 `PgQueue.Migration.up_unique_indexes(queues: [...], concurrently: true)`.
 See `PgQueue.Unique` for the details.
+
+## Pausing queues
+
+```elixir
+:ok = PgQueue.pause_queue(:webhooks)
+PgQueue.queue_paused?(:webhooks)  #=> true
+PgQueue.paused_queues()           #=> ["webhooks"]
+:ok = PgQueue.resume_queue(:webhooks)
+```
+
+A paused queue is claimed by no node: the jobs already running finish, and
+new jobs are still enqueued, waiting for the resume. The pause is a row in
+pgqueue's `paused_queues` table, read in the statement each producer claims
+with, so it needs no message to reach the other nodes and it lasts across
+restarts and deploys until `resume_queue/1`. A resume starts the queue at
+once on this node, and on every node with `notify: true` (otherwise at their
+next poll). `pause_queue/1` returns `{:error, :unknown_queue}` for a queue
+pgmq does not have. `PgQueue.drain_queue/2` ignores pauses.
+
+`PgQueue.Migration.install_pgmq/1` creates the table, and so does
+`PgQueue.child_specs/0` at boot when it is missing.
 
 ## Scheduled jobs
 

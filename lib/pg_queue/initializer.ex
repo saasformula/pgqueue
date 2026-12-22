@@ -10,6 +10,13 @@ defmodule PgQueue.Initializer do
   synchronously every queue exists before any later child boots. Provisioning
   is idempotent (`pgmq.create` is a no-op on an existing queue), so re-running
   it on a supervisor restart is harmless.
+
+  It also creates the `paused_queues` table when it is missing (see
+  `PgQueue.pause_queue/1`), which every producer's claim reads: a host that
+  upgraded pgqueue without re-running `PgQueue.Migration.install_pgmq/1`
+  would otherwise have no queue claim anything. Given no queue it runs no
+  query, so a node without one boots while the database is down; for prefix
+  entries `PgQueue.Discovery` creates the table.
   """
   use GenServer
 
@@ -30,6 +37,7 @@ defmodule PgQueue.Initializer do
   def init(opts) do
     queues = Keyword.get(opts, :queues, [])
     Enum.each(queues, &Pgmq.create/1)
+    if queues != [], do: PgQueue.Pause.ensure_table(PgQueue.Config.repo())
     Logger.debug(fn -> "PgQueue.Initializer provisioned queues: #{inspect(queues)}" end)
     :ignore
   end

@@ -16,6 +16,10 @@ follows [Semantic Versioning](https://semver.org/).
   when it is created. Queues created by an earlier version get theirs at
   the next boot, or without holding their writes from a migration calling
   `PgQueue.Migration.up_unique_indexes/1` with `concurrently: true`.
+- `PgQueue.pause_queue/1` and `resume_queue/1` stop and restart claiming on
+  every node, with `queue_paused?/1` and `paused_queues/0` to inspect it. The
+  pause is kept in a new `paused_queues` table, created at boot when missing
+  or by running `PgQueue.Migration.install_pgmq/1` again.
 
 ### Fixed
 
