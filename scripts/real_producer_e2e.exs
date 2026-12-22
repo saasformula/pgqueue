@@ -13,6 +13,8 @@
 #   * LISTEN/NOTIFY pickup (PgQueue.Notifier) beating a deliberately slow poll
 #   * a PgQueue.Chain on a `fifo: true` queue: pgmq grouped-head claiming keeps
 #     each partition strictly in insertion order despite producer concurrency
+#   * a paused queue (PgQueue.pause_queue/1) claiming nothing over committed
+#     rows, and its resume waking the producer and NOTIFYing other instances
 #
 # Runs on STOCK Postgres: installs pgmq from the vendored pure-SQL file
 # (`PgQueue.Migration.install_pgmq/1`), so no `CREATE EXTENSION` is required. Run
@@ -23,7 +25,7 @@
 #     DATABASE_URL=ecto://user:pass@host/db mix run --no-start scripts/real_producer_e2e.exs
 #
 # It creates throwaway pgmq queues, runs, drops them (and their rows in
-# worker_logs), and exits non-zero if any check fails. Takes ~15-25s (the
+# worker_logs and paused_queues), and exits non-zero if any check fails. Takes ~15-25s (the
 # retry case waits out a real backoff).
 
 {:ok, _} = Application.ensure_all_started(:ecto_sql)
@@ -96,7 +98,8 @@ queues = [
   :val_reclaim,
   :val_cancel,
   :val_notify,
-  :val_chain
+  :val_chain,
+  :val_pause
 ]
 
 # Configure the repo through the application env (not start_link opts) so
@@ -113,8 +116,10 @@ PgQueue.Migration.install_pgmq(Repo)
 # worker_logs go too, since the suite reads that table whole (`query`, not
 # `query!`: a database the suite never ran on has no such table).
 cleanup = fn ->
-  for q <- queues, do: Repo.query("SELECT pgmq.drop_queue($1)", [to_string(q)])
-  Repo.query("DELETE FROM worker_logs WHERE queue = ANY($1)", [Enum.map(queues, &to_string/1)])
+  names = Enum.map(queues, &to_string/1)
+  for q <- names, do: Repo.query("SELECT pgmq.drop_queue($1)", [q])
+  Repo.query("DELETE FROM worker_logs WHERE queue = ANY($1)", [names])
+  Repo.query("DELETE FROM paused_queues WHERE name = ANY($1)", [names])
 end
 
 cleanup.()
@@ -307,6 +312,51 @@ try do
     k_order == ["c1", "c2", "c3", "c4"] and other_order == ["d1", "d2"] and
       count.(q, "completed") == 6
   )
+
+  # 8. Pause and resume: a paused queue claims nothing, however many polls,
+  # and a resume starts its jobs at once (the poll interval is 10s). Another
+  # instance learns of the resume through the queue's insert channel, so a
+  # connection of its own LISTENs there, standing in for that instance's
+  # notifier.
+  IO.puts("-- pause and resume (poll interval 10s, resume must start in ms) --")
+  q = :val_pause
+  :ok = PgQueue.pause_queue(q)
+  {:ok, _} = PgQueue.insert(Worker.new(%{"outcome" => "ok"}, queue: q))
+
+  {:ok, listener} = Postgrex.Notifications.start_link(Repo.config() ++ [sync_connect: true])
+  {:ok, _ref} = Postgrex.Notifications.listen(listener, Pgmq.notify_channel(q))
+
+  with_producer.(q, [concurrency: 1, poll_interval: 10_000], fn ->
+    Process.sleep(1_000)
+
+    check.(
+      "paused queue: its job was not claimed",
+      count.(q, "completed") == 0 and match?([%{read_ct: 0}], Pgmq.list(q))
+    )
+
+    t0 = System.monotonic_time(:millisecond)
+    :ok = PgQueue.resume_queue(q)
+    wait_until.(fn -> count.(q, "completed") == 1 end, 8_000)
+    elapsed = System.monotonic_time(:millisecond) - t0
+
+    check.(
+      "resumed queue: its job started in #{elapsed}ms — no 10s poll wait",
+      count.(q, "completed") == 1 and elapsed < 5_000
+    )
+  end)
+
+  channel = Pgmq.notify_channel(q)
+
+  check.(
+    "resume NOTIFYs the queue's channel, waking other instances' producers",
+    receive do
+      {:notification, ^listener, _ref, ^channel, _payload} -> true
+    after
+      2_000 -> false
+    end
+  )
+
+  GenServer.stop(listener)
 rescue
   e ->
     IO.puts("  \e[31m✗ EXCEPTION:\e[0m " <> Exception.format(:error, e, __STACKTRACE__))

@@ -100,8 +100,9 @@ defmodule PgQueue.Migration do
   Installs the vendored pgmq SQL into `repo`'s database, in its own `pgmq`
   schema. Runs in a transaction: a no-op when pgmq is already installed, an
   all-or-nothing install when it is absent — so calling it repeatedly is safe.
-  Also creates pgqueue's `cron_enqueuing` table (see `PgQueue.Cron`) when
-  it is missing, so run it again (or a migration calling `up/1`) to upgrade.
+  Also creates pgqueue's `cron_enqueuing` table (see `PgQueue.Cron`) and its
+  `paused_queues` table (see `PgQueue.pause_queue/1`) when they are missing,
+  so run it again (or a migration calling `up/1`) to upgrade.
   Usable from a migration, a release `eval`, IEx, or `mix pgqueue.install`.
   `repo` must already be started.
   """
@@ -110,6 +111,8 @@ defmodule PgQueue.Migration do
     {:ok, _} =
       repo.transact(
         fn ->
+          lock_ddl(repo)
+
           install =
             if pgmq_installed?(repo) do
               :already_installed
@@ -123,6 +126,7 @@ defmodule PgQueue.Migration do
 
           # pgqueue's own tables, idempotent so existing installs get them too.
           Enum.each(PgQueue.Cron.create_sql(), &repo.query!/1)
+          repo.query!(PgQueue.Pause.create_sql())
           # And its version of pgmq's insert trigger, which existing installs
           # get the same way.
           repo.query!(notify_queue_listeners_sql())
@@ -131,6 +135,19 @@ defmodule PgQueue.Migration do
         timeout: 300_000
       )
 
+    :ok
+  end
+
+  @doc false
+  # Makes concurrent installs and boots (`PgQueue.Pause.ensure_table/1`) create
+  # pgqueue's tables one at a time: two sessions running the same `CREATE TABLE
+  # IF NOT EXISTS` at once can both find it missing, and one then fails with a
+  # unique violation. Held until the caller's transaction ends, so the next
+  # session sees what this one committed. The wait lasts as long as that
+  # transaction, possibly a whole migration, hence the long timeout.
+  @spec lock_ddl(module()) :: :ok
+  def lock_ddl(repo) do
+    repo.query!("SELECT pg_advisory_xact_lock(hashtext('pgqueue.ddl'))", [], timeout: 300_000)
     :ok
   end
 

@@ -40,6 +40,8 @@ install (100% pl/pgSQL, no `CREATE EXTENSION`).
 - **Chains** — strict per-partition FIFO ordering via `PgQueue.Chain`.
 - **Scheduled jobs** — a `crontab:` of cron expressions, like Oban's Cron
   plugin, enqueued once per minute however many nodes run it.
+- **Pausing queues** — `PgQueue.pause_queue/1` / `resume_queue/1` stop and
+  restart claiming on every node, and the pause outlasts restarts and deploys.
 - Opt-in **LISTEN/NOTIFY** wakes so jobs start in milliseconds instead of on
   the next poll tick; polling remains the self-healing fallback.
 - **Built for bursts** — the producer spends few database reads on a burst of
@@ -242,6 +244,27 @@ order).
   (`chain: [by: [args: :key]]`, with `:hold` policies). Jobs are stamped with
   pgmq's `x-pgmq-group` header per partition; on a `fifo: true` queue the
   producer claims one in-flight message per group.
+
+## Pausing queues
+
+```elixir
+:ok = PgQueue.pause_queue(:webhooks)
+PgQueue.queue_paused?(:webhooks)  #=> true
+PgQueue.paused_queues()           #=> ["webhooks"]
+:ok = PgQueue.resume_queue(:webhooks)
+```
+
+A paused queue is claimed by no node: the jobs already running finish, and
+new jobs are still enqueued, waiting for the resume. The pause is a row in
+pgqueue's `paused_queues` table, read in the statement each producer claims
+with, so it needs no message to reach the other nodes and it lasts across
+restarts and deploys until `resume_queue/1`. A resume starts the queue at
+once on this node, and on every node with `notify: true` (otherwise at their
+next poll). `pause_queue/1` returns `{:error, :unknown_queue}` for a queue
+pgmq does not have. `PgQueue.drain_queue/2` ignores pauses.
+
+`PgQueue.Migration.install_pgmq/1` creates the table, and so does
+`PgQueue.child_specs/0` at boot when it is missing.
 
 ## Scheduled jobs
 

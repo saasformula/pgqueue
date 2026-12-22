@@ -6,6 +6,13 @@ follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- `PgQueue.pause_queue/1` and `resume_queue/1` stop and restart claiming on
+  every node, with `queue_paused?/1` and `paused_queues/0` to inspect it. The
+  pause is kept in a new `paused_queues` table, created at boot when missing
+  or by running `PgQueue.Migration.install_pgmq/1` again.
+
 ### Fixed
 
 - A queue name pgqueue cannot acknowledge jobs under is now refused. pgmq

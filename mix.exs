@@ -83,7 +83,7 @@ defmodule PgQueue.MixProject do
       extras: ["README.md", "DESIGN.md", "CHANGELOG.md", "LICENSE"],
       # DESIGN.md names these internal (@moduledoc false) modules: show them
       # as code without linking to a page that doesn't exist.
-      skip_code_autolink_to: ["PgQueue.Queues", "PgQueue.RuntimeQueues"],
+      skip_code_autolink_to: ["PgQueue.Pause", "PgQueue.Queues", "PgQueue.RuntimeQueues"],
       groups_for_modules: [
         Jobs: [PgQueue, PgQueue.Worker, PgQueue.Job, PgQueue.Chain, PgQueue.Snooze],
         Scheduling: [PgQueue.Cron, PgQueue.Cron.Expression],

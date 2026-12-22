@@ -6,18 +6,19 @@ What each module is responsible for, then the decisions behind PgQueue's design.
 
 | Module | Responsible for |
 |---|---|
-| `PgQueue` | The public API: enqueueing (`insert`, `insert_all` and their `Ecto.Multi` steps), running a claimed job and acking its outcome, `drain_queue/2`, telemetry, and `child_specs/0`, the tree the host supervises |
+| `PgQueue` | The public API: enqueueing (`insert`, `insert_all` and their `Ecto.Multi` steps), running a claimed job and acking its outcome, pausing queues, `drain_queue/2`, telemetry, and `child_specs/0`, the tree the host supervises |
 | `PgQueue.Config` | Reading `config :pgqueue, PgQueue`, and every default |
 | `PgQueue.Pgmq` | Calls to pgmq's SQL functions, plus what pgmq lacks: the archive stamp, snooze, the queue-created notify and the notify triggers |
-| `PgQueue.Migration` | Installing the vendored pgmq and the `cron_enqueuing` table, creating and dropping queues, and creating `worker_logs` |
-| `PgQueue.Initializer` | Creating the configured queues at boot |
+| `PgQueue.Migration` | Installing the vendored pgmq and the `cron_enqueuing` and `paused_queues` tables, creating and dropping queues, and creating `worker_logs` |
+| `PgQueue.Initializer` | Creating the configured queues at boot, and with them `paused_queues` when it is missing |
 | `PgQueue.Producer` | Claiming one queue's jobs and running each in its own task, within the queue's concurrency |
 | `PgQueue.Worker` | The worker behaviour and `use` macro: options, `new/2`, `backoff/1`, `timeout/1` and `on_discard/2` |
 | `PgQueue.Job` | The job struct |
 | `PgQueue.Pruner` | Deleting archived jobs older than `prune_max_age`, and running each extension's pruning |
 | `PgQueue.Queues` (internal) | Parsing the `queues:` config into exact entries, each naming one queue, and prefix entries, each covering the runtime queues whose name starts with its prefix |
-| `PgQueue.Discovery` | Starting and stopping the runtime queues that match a prefix entry |
+| `PgQueue.Discovery` | Starting and stopping the runtime queues that match a prefix entry, and creating `paused_queues` when it is missing |
 | `PgQueue.RuntimeQueues` (internal) | Supervising the runtime queues and discovery, so discovery restarts after its queue supervisor |
+| `PgQueue.Pause` (internal) | The `paused_queues` table: pausing and resuming a queue, and waking its producers on resume |
 | `PgQueue.Chain` | Strict FIFO per partition: the group header, the execution gate and `:hold` policies |
 | `PgQueue.Snooze` | How long a gated job snoozes |
 | `PgQueue.Notifier` | LISTEN/NOTIFY: waking producers, passing new queues to discovery, repairing triggers and handing extension channels to their extension |
@@ -54,6 +55,7 @@ Grouped by concern. Each decision gives its reason and ends with the modules beh
 - **Discovery uses a notify, with a scan as the fallback.** `Pgmq.create/1` sends a `pg_notify` with the new name, so with `notify: true` every instance picks the queue up within milliseconds. The scan, every `queue_scan_interval`, also stops queues that were dropped. Discovery keeps no list of its own: each scan reads its supervisor's children and the registry, so a restart can't start a queue twice. (`PgQueue.Pgmq`, `PgQueue.Notifier`, `PgQueue.Discovery`)
 - **Each runtime queue has its own restart budget.** One that keeps crashing stops alone, and the next scan starts it again. (`PgQueue.Discovery`, `PgQueue.RuntimeQueues`)
 - **Reads on a missing queue return nothing.** A dropped queue's producer just idles until discovery stops it. (`PgQueue.Pgmq`, `PgQueue.Producer`)
+- **A pause is a row, read by the claim itself.** Every producer's claim asks for no messages while its queue is in `paused_queues`. So a pause needs no message to reach the other nodes, costs no extra round trip, and also holds on nodes started later and across restarts and deploys. Jobs already running finish, and enqueueing still works. A resume deletes the row and notifies the queue's channel, so with `notify: true` every node claims again at once. (`PgQueue.Pause`, `PgQueue.Pgmq`, `PgQueue.Producer`)
 
 ### Delivery and execution
 
