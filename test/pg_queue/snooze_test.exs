@@ -2,8 +2,7 @@ defmodule PgQueue.SnoozeTest do
   @moduledoc """
   Covers `PgQueue.Snooze` — pure math, no database. Unlike its Oban counterpart
   there is no backoff correction to test: `PgQueue.Pgmq.snooze/3` rolls back
-  `read_ct`, so snoozing never inflates a retry backoff by construction (covered
-  in the helpdesk-hosted pgmq suite).
+  `read_ct`, so snoozing never inflates a retry backoff by construction.
   """
   use ExUnit.Case, async: true
 

@@ -17,6 +17,26 @@ follows [Semantic Versioning](https://semver.org/).
   the next boot, or without holding their writes from a migration calling
   `PgQueue.Migration.up_unique_indexes/1` with `concurrently: true`.
 
+### Fixed
+
+- A queue name pgqueue cannot acknowledge jobs under is now refused. pgmq
+  accepts names such as `"My_Queue"` or `"my-queue"`, so jobs on such a queue
+  were enqueued and run, but acknowledging them raised: each job stayed on
+  the queue and ran again every time its visibility timeout ended, past its
+  `max_attempts`. A name must be a lowercase letter, then lowercase letters,
+  digits and `_`, 47 characters at most. Any other raises an `ArgumentError`:
+  in a `queues:` entry, or as its `prefix:`, when the queues are started; in
+  a `crontab:` entry when the scheduler starts; in `use PgQueue.Worker` when
+  the worker compiles; and when a job is built (`new/2`) or inserted
+  (`insert/2`, `insert_all/2`), under the testing modes too.
+
+  A host that configures such a queue must rename it before upgrading, or it
+  will not start. pgmq lowercases table names, so `my_queue` reads the
+  messages already on `"My_Queue"` (never drop `"My_Queue"` afterwards: the
+  two names share their tables). For other names, move the waiting messages
+  to the new queue. The functions of `PgQueue.Pgmq` that worked on such a
+  queue still do.
+
 ## [0.2.1] - 2026-12-17
 
 ### Fixed
