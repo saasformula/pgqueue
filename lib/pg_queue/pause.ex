@@ -39,8 +39,21 @@ defmodule PgQueue.Pause do
   @spec ensure_table(module()) :: :ok
   def ensure_table(repo) do
     %{rows: [[exists?]]} = repo.query!("SELECT to_regclass($1::text) IS NOT NULL", [@table])
-    unless exists?, do: repo.query!(create_sql())
+    unless exists?, do: create_table(repo)
     :ok
+  end
+
+  # Under the lock `install_pgmq/1` takes too, so nodes booting together, or
+  # during a migration, wait for each other instead of failing on the create.
+  defp create_table(repo) do
+    {:ok, _} =
+      repo.transact(
+        fn ->
+          PgQueue.Migration.lock_ddl(repo)
+          {:ok, repo.query!(create_sql())}
+        end,
+        timeout: 300_000
+      )
   end
 
   @spec pause(Pgmq.queue()) :: :ok | {:error, :unknown_queue}

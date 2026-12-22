@@ -180,6 +180,36 @@ defmodule PgQueue.PauseTest do
       assert table_exists?()
       assert :ok = PgQueue.pause_queue(@queue)
     end
+
+    # On real connections: the sandbox would run every boot on one.
+    test "instances booting together, during an install, all find or create the table" do
+      unboxed = &Ecto.Adapters.SQL.Sandbox.unboxed_run(TestRepo, &1)
+      on_exit(fn -> unboxed.(fn -> PgQueue.Pause.ensure_table(TestRepo) end) end)
+      unboxed.(fn -> TestRepo.query!("DROP TABLE paused_queues") end)
+      test = self()
+
+      install =
+        Task.async(fn ->
+          unboxed.(fn ->
+            TestRepo.transact(fn ->
+              PgQueue.Migration.install_pgmq(TestRepo)
+              send(test, :installed)
+              Process.sleep(200)
+              {:ok, :done}
+            end)
+          end)
+        end)
+
+      assert_receive :installed, 5_000
+
+      boots =
+        for _ <- 1..5 do
+          Task.async(fn -> unboxed.(fn -> PgQueue.Initializer.start_link(queues: []) end) end)
+        end
+
+      assert Task.await_many(boots) == List.duplicate(:ignore, 5)
+      assert {:ok, :done} = Task.await(install)
+    end
   end
 
   defp insert(label) do

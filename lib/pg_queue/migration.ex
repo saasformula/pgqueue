@@ -111,6 +111,8 @@ defmodule PgQueue.Migration do
     {:ok, _} =
       repo.transact(
         fn ->
+          lock_ddl(repo)
+
           install =
             if pgmq_installed?(repo) do
               :already_installed
@@ -133,6 +135,19 @@ defmodule PgQueue.Migration do
         timeout: 300_000
       )
 
+    :ok
+  end
+
+  @doc false
+  # Makes concurrent installs and boots (`PgQueue.Pause.ensure_table/1`) create
+  # pgqueue's tables one at a time: two sessions running the same `CREATE TABLE
+  # IF NOT EXISTS` at once can both find it missing, and one then fails with a
+  # unique violation. Held until the caller's transaction ends, so the next
+  # session sees what this one committed. The wait lasts as long as that
+  # transaction, possibly a whole migration, hence the long timeout.
+  @spec lock_ddl(module()) :: :ok
+  def lock_ddl(repo) do
+    repo.query!("SELECT pg_advisory_xact_lock(hashtext('pgqueue.ddl'))", [], timeout: 300_000)
     :ok
   end
 
