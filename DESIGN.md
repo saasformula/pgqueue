@@ -10,13 +10,13 @@ What each module is responsible for, then the decisions behind PgQueue's design.
 | `PgQueue.Config` | Reading `config :pgqueue, PgQueue`, and every default |
 | `PgQueue.Pgmq` | Calls to pgmq's SQL functions, plus what pgmq lacks: the archive stamp, snooze, the queue-created notify and the notify triggers |
 | `PgQueue.Migration` | Installing the vendored pgmq and the `cron_enqueuing` and `paused_queues` tables, creating and dropping queues, and creating `worker_logs` |
-| `PgQueue.Initializer` | Creating the configured queues at boot, and `paused_queues` when it is missing |
+| `PgQueue.Initializer` | Creating the configured queues at boot, and with them `paused_queues` when it is missing |
 | `PgQueue.Producer` | Claiming one queue's jobs and running each in its own task, within the queue's concurrency |
 | `PgQueue.Worker` | The worker behaviour and `use` macro: options, `new/2`, `backoff/1`, `timeout/1` and `on_discard/2` |
 | `PgQueue.Job` | The job struct |
 | `PgQueue.Pruner` | Deleting archived jobs older than `prune_max_age`, and running each extension's pruning |
 | `PgQueue.Queues` (internal) | Parsing the `queues:` config into exact entries, each naming one queue, and prefix entries, each covering the runtime queues whose name starts with its prefix |
-| `PgQueue.Discovery` | Starting and stopping the runtime queues that match a prefix entry |
+| `PgQueue.Discovery` | Starting and stopping the runtime queues that match a prefix entry, and creating `paused_queues` when it is missing |
 | `PgQueue.RuntimeQueues` (internal) | Supervising the runtime queues and discovery, so discovery restarts after its queue supervisor |
 | `PgQueue.Pause` (internal) | The `paused_queues` table: pausing and resuming a queue, and waking its producers on resume |
 | `PgQueue.Chain` | Strict FIFO per partition: the group header, the execution gate and `:hold` policies |

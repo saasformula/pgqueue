@@ -31,11 +31,11 @@ defmodule PgQueue.Pause do
   end
 
   @doc false
-  # Creates the table when it is missing, for `PgQueue.Initializer`: a host
-  # that upgraded without re-running `install_pgmq/1` would otherwise have
-  # every producer's claim fail on it. It looks first and creates only what is
-  # missing, so a role without CREATE on the schema boots once a migration
-  # made the table.
+  # Creates the table when it is missing, for `PgQueue.Initializer` and
+  # `PgQueue.Discovery`: a host that upgraded without re-running
+  # `install_pgmq/1` would otherwise have every producer's claim fail on it.
+  # It looks first and creates only what is missing, so a role without CREATE
+  # on the schema boots once a migration made the table.
   @spec ensure_table(module()) :: :ok
   def ensure_table(repo) do
     %{rows: [[exists?]]} = repo.query!("SELECT to_regclass($1::text) IS NOT NULL", [@table])

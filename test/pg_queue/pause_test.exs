@@ -176,9 +176,16 @@ defmodule PgQueue.PauseTest do
       TestRepo.query!("DROP TABLE paused_queues")
       refute table_exists?()
 
-      assert :ignore = PgQueue.Initializer.start_link(queues: [])
+      assert :ignore = PgQueue.Initializer.start_link(queues: [@queue])
       assert table_exists?()
       assert :ok = PgQueue.pause_queue(@queue)
+    end
+
+    test "runs no query without a queue, so it boots while the database is down" do
+      TestRepo.query!("DROP TABLE paused_queues")
+
+      assert :ignore = PgQueue.Initializer.start_link(queues: [])
+      refute table_exists?()
     end
 
     # On real connections: the sandbox would run every boot on one.
@@ -204,10 +211,10 @@ defmodule PgQueue.PauseTest do
 
       boots =
         for _ <- 1..5 do
-          Task.async(fn -> unboxed.(fn -> PgQueue.Initializer.start_link(queues: []) end) end)
+          Task.async(fn -> unboxed.(fn -> PgQueue.Pause.ensure_table(TestRepo) end) end)
         end
 
-      assert Task.await_many(boots) == List.duplicate(:ignore, 5)
+      assert Task.await_many(boots) == List.duplicate(:ok, 5)
       assert {:ok, :done} = Task.await(install)
     end
   end
