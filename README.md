@@ -4,15 +4,22 @@ A reusable, dependency-light background-job library backed by
 [pgmq](https://github.com/pgmq/pgmq) — Oban-style ergonomics, self-contained
 implementation.
 
-Reach for it when an app needs durable background jobs but you don't want to
-pull in Oban. `PgQueue` is a **pure library**: it has no OTP
-`mod:`, no repo of its own, and **no compile dependency on the host** (the
-repo is a runtime atom). The host supplies its own Ecto repo and adds
-`PgQueue.child_specs/0` to its supervision tree. It depends only on
-`:ecto_sql`, `:postgrex`, and `:jason`, and runs on **stock PostgreSQL** —
-pgmq is vendored as a pure-SQL install (100% pl/pgSQL, no `CREATE EXTENSION`).
+Reach for it when an app needs durable background jobs with the benefits of
+pgmq which are:
 
-First adopter: `helpdesk`, which replaced its Oban instance with `PgQueue`.
+- **No extra infrastructure** — queues are tables and SQL functions in the
+  Postgres you already run, so there is no broker to operate and jobs commit
+  or roll back with the rest of your transaction.
+- **Crash-safe delivery** — claiming a job hides it for a visibility timeout
+  instead of removing it, so no other node takes it meanwhile and, if its node
+  dies, it becomes claimable again on its own.
+- **A queryable history** — finished jobs can move to an archive table, where
+  plain SQL can inspect them.
+
+The host supplies its own Ecto repo and adds `PgQueue.child_specs/0` to its
+supervision tree. `PgQueue` depends only on `:ecto_sql`, `:postgrex`, and
+`:jason`, and runs on **stock PostgreSQL** — pgmq is vendored as a pure-SQL
+install (100% pl/pgSQL, no `CREATE EXTENSION`).
 
 ## Features
 
