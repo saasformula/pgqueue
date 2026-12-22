@@ -13,13 +13,6 @@ defmodule PgQueue.Queues do
   # `PgQueue.Discovery`, which asks `prefix_match/2` for a queue's options. An
   # exact entry wins over any prefix entry, and the longest prefix wins
   # between prefix entries.
-  #
-  # Queue names are checked here too, for the config and for the jobs built and
-  # inserted (`validate_name!/1`). pgmq creates, sends to and reads a queue
-  # under names `PgQueue.Pgmq.valid_name?/1` rejects, but every acknowledgement
-  # needs the queue's table name and raises on them: a job would run, stay on
-  # the queue and run again each time its visibility timeout ended, past its
-  # `max_attempts`.
 
   alias PgQueue.Pgmq
 
