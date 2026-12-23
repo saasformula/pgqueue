@@ -6,6 +6,18 @@ follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+
+- Snoozing a job takes one round trip to Postgres instead of three.
+
+### Fixed
+
+- A snoozed job never loses an attempt. The snooze rescheduled the job, then
+  gave back the attempt with a second statement, so a job whose process was
+  killed between the two, as when its node shut down, had used one up. A
+  `PgQueue.Chain` job waiting for the one before it snoozes again and again,
+  so it was the likeliest to be hit. Both are now one statement.
+
 ## [0.3.0] - 2026-12-23
 
 ### Added
