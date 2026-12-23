@@ -240,7 +240,7 @@ try do
 
   check.(
     "failing job retried over real backoff, then discarded at max_attempts (read_ct 2)",
-    discarded != nil and discarded.read_ct == 2 and discarded.meta["reason"] == ":boom"
+    discarded != nil and discarded.read_ct == 2 and discarded.metadata["reason"] == ":boom"
   )
 
   # 4. Visibility-timeout reclaim: a claimed-but-never-acked job comes back.
@@ -274,7 +274,7 @@ try do
 
   check.(
     "cancel job archived as cancelled with reason",
-    cancelled != nil and cancelled.meta["reason"] == ":requested"
+    cancelled != nil and cancelled.metadata["reason"] == ":requested"
   )
 
   # 6. LISTEN/NOTIFY pickup: with a 10s poll interval, only a notification can

@@ -274,6 +274,20 @@ defmodule PgQueue.AckTest do
       assert %{"ack" => "ignore"} = PgQueue.encode(IgnoreWorker.new(%{}))
     end
 
+    test "carries the job's metadata as \"meta\"" do
+      job = ArchiveWorker.new(%{}, metadata: %{source: "test"})
+      assert %{"meta" => %{source: "test"}} = PgQueue.encode(job)
+
+      {:ok, _job} = enqueue(job)
+      assert [%{metadata: %{"source" => "test"}}] = all_enqueued(@queue)
+    end
+
+    test "new/2 refuses metadata under its former name" do
+      assert_raise ArgumentError, ~r/the :meta option is now :metadata/, fn ->
+        ArchiveWorker.new(%{}, meta: %{source: "test"})
+      end
+    end
+
     test "decodes back to the job's ack, defaulting to :archive" do
       {:ok, _job} = enqueue(DeleteWorker.new(%{}))
       {:ok, _job} = enqueue(ArchiveWorker.new(%{}))
@@ -313,7 +327,7 @@ defmodule PgQueue.AckTest do
       Pgmq.make_all_visible(@queue)
       assert %{discarded: 1} = PgQueue.drain_queue(@queue)
 
-      assert [%{msg_id: ^msg_id, status: "discarded", meta: %{"reason" => reason}}] =
+      assert [%{msg_id: ^msg_id, status: "discarded", metadata: %{"reason" => reason}}] =
                Pgmq.archived(@queue)
 
       assert reason =~ "unknown_ack"
@@ -330,7 +344,7 @@ defmodule PgQueue.AckTest do
 
       assert %{discarded: 1} = PgQueue.drain_queue(@queue)
 
-      assert [%{msg_id: ^msg_id, status: "discarded", meta: %{"reason" => reason}}] =
+      assert [%{msg_id: ^msg_id, status: "discarded", metadata: %{"reason" => reason}}] =
                Pgmq.archived(@queue)
 
       assert reason =~ "unknown_ack"
