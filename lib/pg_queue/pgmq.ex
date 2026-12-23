@@ -64,6 +64,9 @@ defmodule PgQueue.Pgmq do
 
   # `create/1` announces each queue here, for `PgQueue.Discovery`.
   @queue_created_channel "pgqueue.queue_created"
+  # `signal/1` asks every node for a change here, for `PgQueue.QueueManager`.
+  @signal_channel "pgqueue.signal"
+
   # What `row_to_message/1` and `row_to_archived/1` decode, in column order.
   @message_columns "msg_id, read_ct, enqueued_at, vt, message, headers"
   @archive_columns "msg_id, read_ct, message, archived_at"
@@ -90,6 +93,20 @@ defmodule PgQueue.Pgmq do
   @doc "The NOTIFY channel `create/1` sends a new queue's name on."
   @spec queue_created_channel() :: String.t()
   def queue_created_channel, do: @queue_created_channel
+
+  @doc "The NOTIFY channel `signal/1` sends on, which every `PgQueue.Notifier` LISTENs on."
+  @spec signal_channel() :: String.t()
+  def signal_channel, do: @signal_channel
+
+  @doc """
+  Sends `payload` to every node with `notify: true` (when the transaction
+  commits). `PgQueue.start_queue/2` and `stop_queue/2` use it.
+  """
+  @spec signal(String.t()) :: :ok
+  def signal(payload) do
+    query!("SELECT pg_notify($1, $2)", [@signal_channel, payload])
+    :ok
+  end
 
   @doc "The names of every queue in the database. Wraps `pgmq.list_queues`."
   @spec list_queues() :: [String.t()]
