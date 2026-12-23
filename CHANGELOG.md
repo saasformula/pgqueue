@@ -29,9 +29,19 @@ follows [Semantic Versioning](https://semver.org/).
   against the host's supervisor, so they no longer restart the host's tree.
   `PgQueue.child_specs/0` returns one child for all the queues in place of a
   `PgQueue.Producer` per configured queue.
+- Archiving a finished job takes one round trip to Postgres instead of three.
+  Against a local database, archiving alone ran about twice as fast.
 
 ### Fixed
 
+- A job is never archived without its outcome. The outcome was written onto
+  the archived message by a second statement, so a job whose process was
+  killed between the two, as when its node shut down, stayed in the archive
+  with no status: `PgQueue.Pgmq.archived/1` reported `status: nil`, and a
+  `PgQueue.Chain` with `on_cancelled: :hold` or `on_discarded: :hold` let the
+  next job of the partition run. Moving the message and writing its outcome
+  are now one statement. Rows already archived without a status stay as they
+  are.
 - A queue name pgqueue cannot acknowledge jobs under is now refused. pgmq
   accepts names such as `"My_Queue"` or `"my-queue"`, so jobs on such a queue
   were enqueued and run, but acknowledging them raised: each job stayed on
