@@ -287,6 +287,10 @@ A stopped queue claims nothing more; its running jobs finish and its messages
 stay. With `notify: true` a start or stop reaches every node, unless
 `local_only: true`. Without `notify: true` only the calling node changes.
 
+With `notify: true`, a call in a transaction takes effect at the commit, on the
+calling node too, and not at all on a rollback, so a queue can be created and
+started in one transaction. A change on the calling node only is made at once.
+
 Neither is stored: a node that restarts goes back to the queues in its config,
 so use `pause_queue/1` for a stop that must outlast a deploy. Starting a queue
 that already runs changes nothing, and neither does stopping one that doesn't.

@@ -121,7 +121,13 @@ defmodule PgQueue.Discovery do
       start_queue(queue)
     end
 
-    for queue <- known, queue not in listed, not Queues.exact?(state.queues, queue) do
+    # Asked again right before each stop: a queue dropped and created again
+    # since the list was read is there, and one `PgQueue.start_queue/2` started
+    # would not be started again.
+    for queue <- known,
+        queue not in listed,
+        not Queues.exact?(state.queues, queue),
+        not Pgmq.exists?(queue) do
       QueueManager.dropped(queue)
       Logger.info("PgQueue.Discovery: stopped queue #{queue}, which no longer exists")
     end

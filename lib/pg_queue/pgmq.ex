@@ -64,7 +64,7 @@ defmodule PgQueue.Pgmq do
 
   # `create/1` announces each queue here, for `PgQueue.Discovery`.
   @queue_created_channel "pgqueue.queue_created"
-  # `signal/1` tells every node of a change here, for `PgQueue.QueueManager`.
+  # `signal/1` asks every node for a change here, for `PgQueue.QueueManager`.
   @signal_channel "pgqueue.signal"
 
   # What `row_to_message/1` and `row_to_archived/1` decode, in column order.

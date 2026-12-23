@@ -18,6 +18,8 @@
 #   * another node's PgQueue.start_queue/2 and stop_queue/2, over a real NOTIFY:
 #     the queue starts and is woken by its inserts, then finishes its running
 #     job and claims no more
+#   * start_queue/2 in a transaction: made at the commit, for a queue created in
+#     it too, and nowhere on a rollback
 #
 # Runs on STOCK Postgres: installs pgmq from the vendored pure-SQL file
 # (`PgQueue.Migration.install_pgmq/1`), so no `CREATE EXTENSION` is required. Run
@@ -103,7 +105,10 @@ queues = [
   :val_notify,
   :val_chain,
   :val_pause,
-  :val_start
+  :val_start,
+  :val_tx,
+  :val_rollback,
+  :val_fifo
 ]
 
 # Configure the repo through the application env (not start_link opts) so
@@ -376,7 +381,7 @@ try do
     )
 
   signal = fn action, opts ->
-    Pgmq.signal(Jason.encode!(%{action: action, queue: q, opts: opts, origin: "elsewhere"}))
+    Pgmq.signal(Jason.encode!(%{action: action, queue: q, opts: opts}))
   end
 
   runs? = fn -> q in PgQueue.Producer.running_queues() end
@@ -407,6 +412,63 @@ try do
     "another node's stop: the running job finished, the next was not claimed",
     not runs?.() and count.(q, "completed") == 2 and match?([%{read_ct: 0}], Pgmq.list(q))
   )
+
+  # 10. Start in a transaction, on this node: our own signal, delivered at the
+  # commit, makes the change. The queue is created in it, so nothing else sees
+  # the queue before that.
+  IO.puts("-- start and stop in a transaction (poll interval 10s) --")
+  Application.put_env(:pgqueue, PgQueue, repo: Repo, notify: true)
+  running? = fn queue -> queue in PgQueue.Producer.running_queues() end
+  Pgmq.drop("val_tx")
+
+  {:ok, {local_only, early?}} =
+    Repo.transact(fn ->
+      Pgmq.create("val_tx")
+      local_only = PgQueue.start_queue("val_tx", local_only: true)
+      :ok = PgQueue.start_queue("val_tx")
+      Process.sleep(300)
+      {:ok, {local_only, running?.("val_tx")}}
+    end)
+
+  check.("a queue not committed yet can't be started at once", local_only == {:error, :unknown_queue})
+  wait_until.(fn -> running?.("val_tx") end, 5_000)
+  check.("its start is made at the commit, not before", not early? and running?.("val_tx"))
+  _ = :sys.get_state(PgQueue.QueueManager)
+  _ = :sys.get_state(notifier)
+
+  t0 = System.monotonic_time(:millisecond)
+  {:ok, _} = PgQueue.insert(Worker.new(%{"outcome" => "ok"}, queue: "val_tx"))
+  wait_until.(fn -> count.("val_tx", "completed") == 1 end, 8_000)
+  elapsed = System.monotonic_time(:millisecond) - t0
+
+  check.(
+    "and it is woken by its inserts: picked up via NOTIFY in #{elapsed}ms",
+    count.("val_tx", "completed") == 1 and elapsed < 5_000
+  )
+
+  {:error, :rolled_back} =
+    Repo.transact(fn ->
+      :ok = PgQueue.start_queue("val_rollback")
+      {:error, :rolled_back}
+    end)
+
+  # Sent after it, so the start would have been heard by now.
+  :ok = PgQueue.stop_queue("val_tx")
+  check.("outside a transaction, a stop is made by the time it returns", PgQueue.QueueManager.stopped?("val_tx"))
+  check.("a start that rolls back is made nowhere", not running?.("val_rollback"))
+
+  # The queue's index waits for this transaction, which wrote to the queue: the
+  # call must not wait for the index.
+  t0 = System.monotonic_time(:millisecond)
+
+  {:ok, _} =
+    Repo.transact(fn ->
+      {:ok, _} = Pgmq.send("val_fifo", %{})
+      {:ok, PgQueue.start_queue("val_fifo", fifo: true, local_only: true)}
+    end)
+
+  elapsed = System.monotonic_time(:millisecond) - t0
+  check.("a fifo queue starts in a transaction that wrote to it (#{elapsed}ms)", elapsed < 3_000)
 
   Supervisor.stop(tree)
 rescue

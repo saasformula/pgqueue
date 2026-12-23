@@ -86,19 +86,17 @@ defmodule PgQueue.Producer do
       claim_queued: false
     }
 
+    # No query in here: `PgQueue.QueueManager` waits for it, and would keep
+    # every other start and stop on this node waiting too.
     {:ok, configure(state, opts), {:continue, :poll}}
   end
 
   defp configure(state, opts) do
-    fifo = Keyword.get(opts, :fifo, false)
-    # A queue the config does not name: its owner may drop it at any time, so
-    # nothing here may create it.
-    runtime = Keyword.get(opts, :runtime, false)
-
-    if fifo and not state.draining, do: ensure_fifo_index(state.queue, create: not runtime)
-
     Map.merge(state, %{
-      fifo: fifo,
+      fifo: Keyword.get(opts, :fifo, false),
+      # A queue the config does not name: its owner may drop it at any time, so
+      # nothing here may create it.
+      runtime: Keyword.get(opts, :runtime, false),
       concurrency: Keyword.get(opts, :concurrency, 1),
       poll_interval: Keyword.get(opts, :poll_interval, Config.fetch!(:poll_interval)),
       job_timeout: Keyword.get(opts, :job_timeout, Config.fetch!(:job_timeout))
@@ -109,7 +107,11 @@ defmodule PgQueue.Producer do
   # acknowledge themselves, so there is nothing to wait for.
   @impl true
   def handle_continue(:poll, %{draining: true} = state), do: {:stop, :normal, state}
-  def handle_continue(:poll, state), do: {:noreply, state |> dispatch() |> schedule_poll()}
+
+  def handle_continue(:poll, state) do
+    ensure_fifo_index(state)
+    {:noreply, state |> dispatch() |> schedule_poll()}
+  end
 
   @impl true
   def handle_info(:poll, state), do: {:noreply, state |> dispatch() |> schedule_poll()}
@@ -122,6 +124,7 @@ defmodule PgQueue.Producer do
   # fired already has its :poll waiting here, which sets the next one.
   def handle_info({:reopen, opts}, state) do
     state = configure(%{state | draining: false}, opts)
+    ensure_fifo_index(state)
     pending? = state.poll_timer != nil and Process.cancel_timer(state.poll_timer) == false
     continue(if pending?, do: state, else: schedule_poll(state))
   end
@@ -256,12 +259,15 @@ defmodule PgQueue.Producer do
   defp claim_vt(ms), do: max(1, div(ms, 1_000))
 
   # Losing this DDL race to a concurrently-booting node is harmless — the index
-  # is IF NOT EXISTS — and fifo reads work (slower) without it.
-  defp ensure_fifo_index(queue, opts) do
-    Pgmq.create_fifo_index(queue, opts)
+  # is IF NOT EXISTS — and fifo reads work (slower) without it. It waits for
+  # every open transaction that wrote to the queue.
+  defp ensure_fifo_index(%{fifo: false}), do: :ok
+
+  defp ensure_fifo_index(state) do
+    Pgmq.create_fifo_index(state.queue, create: not state.runtime)
   rescue
     error ->
-      Logger.warning("PgQueue: could not create fifo index on #{queue}: #{inspect(error)}")
+      Logger.warning("PgQueue: could not create fifo index on #{state.queue}: #{inspect(error)}")
   end
 
   defp safe_apply_result(queue, job, result) do

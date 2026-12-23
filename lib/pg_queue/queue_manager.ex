@@ -22,8 +22,15 @@ defmodule PgQueue.QueueManager do
   #   * every `:queue_scan_interval`, a queue that should run and doesn't
   #     (its producer crashed too often) is started again.
   #
-  # This process runs no query itself, so a start or stop never waits behind
-  # one while the database is away.
+  # With `notify: true` a change is a signal: a NOTIFY every node acts on when
+  # it hears it, this one included (`change/2`). Postgres delivers signals to
+  # all of them in one order, that of the commits, so calls that cross end the
+  # same everywhere, and a call made in a transaction changes nothing before
+  # the commit. Without it, or with `local_only: true`, the change is made here
+  # at once.
+  #
+  # This process runs no query, and no producer it starts runs one before it is
+  # up, so a start or stop never waits behind a query.
 
   use GenServer
 
@@ -38,6 +45,9 @@ defmodule PgQueue.QueueManager do
 
   @table __MODULE__
   @supervisor PgQueue.QueueSupervisor
+
+  # How long a caller waits for this node to hear its own signal (ms).
+  @signal_timeout 5_000
 
   # The options a start signal may carry to other nodes.
   @signal_opts %{
@@ -55,20 +65,20 @@ defmodule PgQueue.QueueManager do
     name = queue |> Queues.validate_name!() |> to_string()
     {local_only, opts} = Keyword.pop(opts, :local_only, false)
     Queues.validate_start_opts!(opts)
+    signal? = signal?(local_only)
 
     cond do
       Process.whereis(__MODULE__) == nil ->
         {:error, :not_running}
 
-      not Pgmq.exists?(name) ->
+      not exists?(name, signal?) ->
         {:error, :unknown_queue}
 
       true ->
         # A node without configured queues may never have created the table
         # every claim reads.
         Pause.ensure_table(Config.repo())
-        unless local_only, do: broadcast("start_queue", name, opts)
-        call({:start, name, opts})
+        change({:start, name, opts}, signal?)
     end
   end
 
@@ -77,24 +87,67 @@ defmodule PgQueue.QueueManager do
     name = queue |> Queues.validate_name!() |> to_string()
     opts = Keyword.validate!(opts, local_only: false)
 
-    if Process.whereis(__MODULE__) do
-      unless opts[:local_only], do: broadcast("stop_queue", name, [])
-      call({:stop, name})
+    if Process.whereis(__MODULE__),
+      do: change({:stop, name}, signal?(opts[:local_only])),
+      else: {:error, :not_running}
+  end
+
+  defp signal?(local_only), do: not local_only and Config.fetch!(:notify)
+
+  # A start made at once, inside the transaction that created the queue, would
+  # run a queue no other process sees yet: the notifier would not cover it, and
+  # discovery would take it for a dropped one. So the queue must be there for
+  # another process too. A signal arrives after the commit.
+  defp exists?(name, signal?) do
+    Pgmq.exists?(name) and
+      (signal? or not Config.repo().in_transaction?() or
+         Task.await(Task.async(fn -> Pgmq.exists?(name) end)))
+  end
+
+  defp change(request, false), do: call(request)
+
+  # In a transaction the signal leaves with the commit, so there is nothing to
+  # wait for yet. Outside one, the caller waits until this node made the
+  # change, and gets its result.
+  defp change(request, true) do
+    # Unique, as Postgres delivers equal payloads of a transaction only once.
+    id = Base.encode16(:crypto.strong_rand_bytes(8))
+
+    if Config.repo().in_transaction?() do
+      send_signal(id, request)
     else
-      {:error, :not_running}
+      # Asked before the signal is sent, which may come back at once.
+      reply = :gen_server.send_request(__MODULE__, {:await, id, request})
+
+      try do
+        send_signal(id, request)
+      catch
+        # The database is away: nothing changed anywhere. The answer is taken
+        # all the same, so that none is left in the caller's inbox.
+        kind, reason ->
+          GenServer.cast(__MODULE__, {:forget, id})
+          _ = :gen_server.receive_response(reply, :infinity)
+          :erlang.raise(kind, reason, __STACKTRACE__)
+      end
+
+      case :gen_server.receive_response(reply, :infinity) do
+        {:reply, result} -> result
+        {:error, {:noproc, _server}} -> {:error, :not_running}
+        {:error, {reason, _server}} -> exit({reason, {__MODULE__, :change, [request, true]}})
+      end
     end
   end
 
-  # Sent before the change is made here, so a call that raises (the database
-  # is away) changed nothing anywhere. Our own notifier hears it too, and
-  # skips it by its `origin`: it arrives later than the change made here, and
-  # could undo a newer one.
-  defp broadcast(action, name, opts) do
-    if Config.fetch!(:notify) do
-      %{action: action, queue: name, opts: Map.new(opts), origin: instance()}
-      |> Jason.encode!()
-      |> Pgmq.signal()
-    end
+  defp send_signal(id, request) do
+    {action, name, opts} =
+      case request do
+        {:start, name, opts} -> {"start_queue", name, opts}
+        {:stop, name} -> {"stop_queue", name, []}
+      end
+
+    %{id: id, action: action, queue: name, opts: Map.new(opts)}
+    |> Jason.encode!()
+    |> Pgmq.signal()
   end
 
   defp call(request) do
@@ -109,14 +162,12 @@ defmodule PgQueue.QueueManager do
   # Called by `PgQueue.LocalQueues`, which thereby owns the table.
   def create_table do
     :ets.new(@table, [:named_table, :public, read_concurrency: true])
-    # Tells this node's signals from the others': `node()` can't, since nodes
-    # that aren't distributed all share one name.
-    :ets.insert(@table, {:instance, Base.encode16(:crypto.strong_rand_bytes(8))})
     :ok
   end
 
   @doc false
-  # A change made on some node, as `PgQueue.Notifier` received it.
+  # A change asked for on some node, this one included, as `PgQueue.Notifier`
+  # received it.
   @spec signal(String.t()) :: :ok
   def signal(payload), do: GenServer.cast(__MODULE__, {:signal, payload})
 
@@ -165,6 +216,10 @@ defmodule PgQueue.QueueManager do
       poll_interval: Keyword.get(opts, :poll_interval, Config.fetch!(:poll_interval)),
       job_timeout: Keyword.get(opts, :job_timeout, Config.fetch!(:job_timeout)),
       notify: Keyword.get(opts, :notify, Config.fetch!(:notify)),
+      signal_timeout: Keyword.get(opts, :signal_timeout, @signal_timeout),
+      # signal id => {caller, request, timer}, for the callers on this node
+      # waiting for their signal to come back
+      awaited: %{},
       # name => {supervisor, monitor}, for every queue supervisor alive
       supervisors: %{},
       # Queues started again while they were stopping.
@@ -216,18 +271,18 @@ defmodule PgQueue.QueueManager do
     {:reply, MapSet.new(Enum.filter(wanted(), &is_map_key(state.supervisors, &1))), state}
   end
 
+  # Answered once the signal is heard, or by the timer.
+  def handle_call({:await, id, request}, from, state) do
+    timer = Process.send_after(self(), {:unheard, id}, state.signal_timeout)
+    {:noreply, put_in(state.awaited[id], {from, request, timer})}
+  end
+
   @impl true
   def handle_cast({:signal, payload}, state) do
     case decode_signal(payload) do
-      {:start, name, given} ->
-        {:reply, _reply, state} = handle_call({:start, name, given}, nil, state)
-        {:noreply, state}
-
-      {:stop, name} ->
-        {:noreply, stop(state, name)}
-
-      :own ->
-        {:noreply, state}
+      {id, request} ->
+        {:reply, reply, state} = handle_call(request, nil, state)
+        {:noreply, answer(state, id, reply)}
 
       # From a newer version during a rolling deploy, say.
       :unknown ->
@@ -235,6 +290,8 @@ defmodule PgQueue.QueueManager do
         {:noreply, state}
     end
   end
+
+  def handle_cast({:forget, id}, state), do: {:noreply, answer(state, id, :not_sent)}
 
   @impl true
   def handle_info({:DOWN, ref, :process, _pid, _reason}, state) do
@@ -260,7 +317,31 @@ defmodule PgQueue.QueueManager do
     {:noreply, start_missing(state)}
   end
 
+  # Our own signal did not come back: the notifier's connection is down. The
+  # caller asked this node for the change, so it is made all the same.
+  def handle_info({:unheard, id}, state) when is_map_key(state.awaited, id) do
+    {_from, request, _timer} = state.awaited[id]
+
+    Logger.warning(
+      "PgQueue: did not hear our own signal, making the change here: #{inspect(request)}"
+    )
+
+    {:reply, reply, state} = handle_call(request, nil, state)
+    {:noreply, answer(state, id, reply)}
+  end
+
   def handle_info(_msg, state), do: {:noreply, state}
+
+  defp answer(state, id, reply) do
+    {waiting, awaited} = Map.pop(state.awaited, id)
+
+    with {from, _request, timer} <- waiting do
+      Process.cancel_timer(timer)
+      GenServer.reply(from, reply)
+    end
+
+    %{state | awaited: awaited}
+  end
 
   # ── Starting and stopping ──
 
@@ -270,21 +351,23 @@ defmodule PgQueue.QueueManager do
     state =
       if is_map_key(state.supervisors, name) do
         tell(opts, {:reopen, opts})
+        listen(state, opts)
         %{state | reopened: MapSet.put(state.reopened, name)}
       else
         launch(state, name)
       end
 
-    cond do
-      not is_map_key(state.supervisors, name) ->
-        {{:error, :start_failed}, state}
-
-      true ->
-        if state.notify, do: Notifier.add_queue(opts[:queue])
-        Logger.info("PgQueue: started queue #{name}")
-        {:ok, state}
+    if is_map_key(state.supervisors, name) do
+      Logger.info("PgQueue: started queue #{name}")
+      {:ok, state}
+    else
+      {{:error, :start_failed}, state}
     end
   end
+
+  # Whatever starts a queue tells the notifier, which may have restarted, or
+  # been told of a stop, since the queue last ran.
+  defp listen(state, opts), do: if(state.notify, do: Notifier.add_queue(opts[:queue]))
 
   # Marked even when it doesn't run here: a runtime queue discovery has yet to
   # find must not start afterwards.
@@ -327,6 +410,7 @@ defmodule PgQueue.QueueManager do
 
     case DynamicSupervisor.start_child(@supervisor, queue_supervisor(name, opts)) do
       {:ok, pid} ->
+        listen(state, opts)
         monitor(state, name, pid)
 
       {:error, reason} ->
@@ -417,17 +501,12 @@ defmodule PgQueue.QueueManager do
 
   defp decode_signal(payload) do
     signal = Jason.decode!(payload)
+    name = Queues.validate_name!(signal["queue"])
 
-    if signal["origin"] == instance() do
-      :own
-    else
-      name = Queues.validate_name!(signal["queue"])
-
-      case signal["action"] do
-        "start_queue" -> {:start, name, signal_opts!(signal["opts"])}
-        "stop_queue" -> {:stop, name}
-        _other -> :unknown
-      end
+    case signal["action"] do
+      "start_queue" -> {signal["id"], {:start, name, signal_opts!(signal["opts"])}}
+      "stop_queue" -> {signal["id"], {:stop, name}}
+      _other -> :unknown
     end
   rescue
     _error -> :unknown
@@ -455,8 +534,6 @@ defmodule PgQueue.QueueManager do
     # No table: no queues run on this node (yet).
     ArgumentError -> nil
   end
-
-  defp instance, do: :ets.lookup_element(@table, :instance, 2)
 
   defp schedule(interval), do: Process.send_after(self(), :check, interval)
 end

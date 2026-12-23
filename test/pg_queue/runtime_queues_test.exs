@@ -108,6 +108,16 @@ defmodule PgQueue.RuntimeQueuesTest do
       )
     end
 
+    # So that a notifier that crashed restarts none of them under a host's
+    # `:rest_for_one`, which would run the stopped ones again.
+    test "child_specs/0 starts the queues before the notifier" do
+      with_config([queues: [default: 10], notify: true, testing: nil], fn ->
+        modules = for {module, _opts} <- PgQueue.child_specs(), do: module
+        index = fn module -> Enum.find_index(modules, &(&1 == module)) end
+        assert index.(LocalQueues) < index.(PgQueue.Notifier)
+      end)
+    end
+
     test "an entry's poll_interval overrides the global one" do
       config = [
         queues: [default: [concurrency: 1, poll_interval: 7_000], mailers: 2],

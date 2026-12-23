@@ -738,9 +738,15 @@ defmodule PgQueue do
 
       PgQueue.start_queue("imports", concurrency: 5)
 
-  With `notify: true` every other node running pgqueue on this database starts
-  it too; without it, only this node does. A call made in a transaction
-  reaches the other nodes when it commits, and not at all if it rolls back.
+  With `notify: true` every node running pgqueue on this database starts it;
+  without it, only this node does.
+
+  With `notify: true` a call made in a transaction takes effect when it
+  commits, on this node too, and not at all if it rolls back, so a queue can be
+  created and started in one transaction. Outside a transaction it returns once
+  this node made the change. A start on this node only (`local_only: true`, or
+  without `notify: true`) is made at once, whatever becomes of the transaction,
+  and needs a queue whose creation is committed.
 
   ## Options
 
@@ -751,9 +757,10 @@ defmodule PgQueue do
 
   Returns:
 
-    * `:ok` - the queue runs here. If it already did, its options stay as they
-      were: stop it first to change them. If it was still finishing its jobs
-      after a stop, it carries on with the options given;
+    * `:ok` - the queue runs here, or will once the transaction commits. If it
+      already did, its options stay as they were: stop it first to change them.
+      If it was still finishing its jobs after a stop, it carries on with the
+      options given;
     * `{:error, :unknown_queue}` - pgmq has no such queue, and pgqueue creates
       none the config doesn't name (`PgQueue.Pgmq.create/1` does);
     * `{:error, :not_running}` - `child_specs/0`'s processes don't run on this
@@ -776,9 +783,13 @@ defmodule PgQueue do
   more is claimed; the jobs already running finish, and are not waited for by
   this call. The messages stay on the queue, and jobs can still be enqueued.
 
-  With `notify: true` every other node stops it too; without it, only this
-  node does. A call made in a transaction reaches the other nodes when it
-  commits, and not at all if it rolls back.
+  With `notify: true` every node stops it; without it, only this node does.
+
+  With `notify: true` a call made in a transaction takes effect when it
+  commits, on this node too, and not at all if it rolls back. Outside a
+  transaction it returns once this node made the change. A stop on this node
+  only (`local_only: true`, or without `notify: true`) is made at once,
+  whatever becomes of the transaction.
 
   The queue stays stopped until `start_queue/2` or until the node restarts,
   which goes back to the config. `pause_queue/1` lasts across restarts.
@@ -932,10 +943,11 @@ defmodule PgQueue do
   @doc """
   Child specs for the queue subsystem: the task supervisor, plus — outside the
   `:inline` / `:manual` testing modes — the queue initializer, the producer
-  registry, each extension's children, the archive pruner, with `notify: true`
-  the `PgQueue.Notifier`, the supervisor of this node's queues (with a prefix
-  entry, `PgQueue.Discovery` too), and with a `crontab` the `PgQueue.Cron`
-  scheduler. Add them to the host app's supervision tree after its repo.
+  registry, each extension's children, the archive pruner, the supervisor of
+  this node's queues (with a prefix entry, `PgQueue.Discovery` too), with
+  `notify: true` the `PgQueue.Notifier`, and with a `crontab` the
+  `PgQueue.Cron` scheduler. Add them to the host app's supervision tree after
+  its repo.
   """
   @spec child_specs() :: [Supervisor.child_spec() | {module(), keyword()}]
   def child_specs do
@@ -970,7 +982,7 @@ defmodule PgQueue do
           []
         end
 
-      # Every queue this node runs, after the notifier it reports to.
+      # Every queue this node runs.
       local_queues =
         {LocalQueues,
          queues: queues,
@@ -997,9 +1009,12 @@ defmodule PgQueue do
       initializer = {Initializer, queues: queue_names}
 
       # Extension children start before the notifier that dispatches to them.
+      # The queues do too: under a host's `:rest_for_one`, a notifier that
+      # crashed would otherwise restart them, and lose which ones are stopped.
+      # Starting after them, it covers those that run.
       [initializer, {Registry, keys: :unique, name: PgQueue.Registry}] ++
         PgQueue.Extension.child_specs(config) ++
-        [pruner | notifier] ++ [local_queues | cron]
+        [pruner, local_queues] ++ notifier ++ cron
     end
   end
 

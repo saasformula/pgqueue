@@ -17,7 +17,8 @@ follows [Semantic Versioning](https://semver.org/).
 - `PgQueue.start_queue/2` runs a queue the config doesn't, with its own
   `concurrency:` and other entry options, and `stop_queue/2` stops running
   one once its running jobs finish. Both reach every node with `notify: true`,
-  or this node only with `local_only: true`, and last until the node restarts.
+  at the commit when called in a transaction, or this node only with
+  `local_only: true`, and last until the node restarts.
 
 ### Changed
 

@@ -12,6 +12,23 @@ defmodule PgQueue.StartStopTest.Blocking do
   end
 end
 
+defmodule PgQueue.StartStopTest.UnreachableRepo do
+  @moduledoc false
+  def in_transaction?, do: false
+  def query!(_sql, _params, _opts), do: raise("unreachable")
+end
+
+defmodule PgQueue.StartStopTest.BlockedRepo do
+  @moduledoc false
+  def query!(_sql, _params, _opts) do
+    send(:pg_queue_start_stop_test, {:query, self()})
+
+    receive do
+      :continue -> raise "blocked"
+    end
+  end
+end
+
 defmodule PgQueue.StartStopTest do
   @moduledoc """
   Covers `PgQueue.start_queue/2` and `stop_queue/2` (saasformula/pgqueue#57):
@@ -29,7 +46,9 @@ defmodule PgQueue.StartStopTest do
   alias PgQueue.Producer
   alias PgQueue.QueueManager
   alias PgQueue.Queues
+  alias PgQueue.StartStopTest.BlockedRepo
   alias PgQueue.StartStopTest.Blocking
+  alias PgQueue.StartStopTest.UnreachableRepo
 
   @moduletag :capture_log
 
@@ -253,6 +272,42 @@ defmodule PgQueue.StartStopTest do
       assert running() == []
     end
 
+    test "a started queue dropped and created again while a scan runs is left alone" do
+      start_queues(wf: [prefix: "wf_", concurrency: 1])
+      :ok = PgQueue.start_queue("sst_extra")
+      pid = producer("sst_extra")
+
+      # The scan lists the queues, then waits for the manager.
+      Pgmq.drop("sst_extra")
+      :sys.suspend(QueueManager)
+      send(Discovery, :scan)
+      waiting = {:message_queue_len, 1}
+      assert eventually(fn -> Process.info(manager(), :message_queue_len) == waiting end)
+      Pgmq.create("sst_extra")
+      :sys.resume(QueueManager)
+
+      :sys.get_state(Discovery)
+      assert producer("sst_extra") == pid
+    end
+
+    # Its index waits for every open transaction that wrote to the queue, the
+    # caller's own included.
+    test "a fifo queue that waits for its index keeps no other start or stop waiting" do
+      start_queues(sst_main: 1)
+      :sys.get_state(producer(:sst_main))
+      PgQueue.Testing.put_repo(BlockedRepo)
+      on_exit(fn -> PgQueue.Testing.put_repo(TestRepo) end)
+
+      assert :ok = GenServer.call(QueueManager, {:start, "sst_extra", [fifo: true]}, 1_000)
+      assert_receive {:query, pid}, 1_000
+      assert pid == producer("sst_extra")
+      assert :ok = GenServer.call(QueueManager, {:stop, "sst_main"}, 1_000)
+
+      PgQueue.Testing.put_repo(TestRepo)
+      send(pid, :continue)
+      assert %{fifo: true} = :sys.get_state(pid)
+    end
+
     test "a started queue is pruned" do
       start_queues([])
       :ok = PgQueue.start_queue("sst_extra")
@@ -333,13 +388,12 @@ defmodule PgQueue.StartStopTest do
       signal(%{
         action: "start_queue",
         queue: "sst_extra",
-        opts: %{concurrency: 4, job_timeout: :infinity},
-        origin: "other"
+        opts: %{concurrency: 4, job_timeout: :infinity}
       })
 
       assert %{concurrency: 4, job_timeout: :infinity} = :sys.get_state(producer("sst_extra"))
 
-      signal(%{action: "stop_queue", queue: "sst_main", opts: %{}, origin: "other"})
+      signal(%{action: "stop_queue", queue: "sst_main", opts: %{}})
       assert eventually(fn -> running() == ["sst_extra"] end)
     end
 
@@ -348,10 +402,10 @@ defmodule PgQueue.StartStopTest do
       start_queues([sst_main: 1], notify: true)
       manager = Process.whereis(QueueManager)
 
-      signal(%{action: "scale_queue", queue: "sst_main", opts: %{}, origin: "other"})
-      signal(%{action: "start_queue", queue: "sst_extra", opts: %{new: 1}, origin: "other"})
-      signal(%{action: "start_queue", queue: "sst_extra", opts: %{fifo: 7}, origin: "other"})
-      signal(%{action: "stop_queue", queue: "Bad Name", opts: %{}, origin: "other"})
+      signal(%{action: "scale_queue", queue: "sst_main", opts: %{}})
+      signal(%{action: "start_queue", queue: "sst_extra", opts: %{new: 1}})
+      signal(%{action: "start_queue", queue: "sst_extra", opts: %{fifo: 7}})
+      signal(%{action: "stop_queue", queue: "Bad Name", opts: %{}})
       signal(%{action: "stop_queue"})
       signal([1])
       raw_signal("not json")
@@ -360,55 +414,157 @@ defmodule PgQueue.StartStopTest do
       assert running() == ["sst_main"]
     end
 
-    # Outside the sandbox, since a notification is only delivered on commit.
-    test "a change is sent to the other nodes unless local_only, and our own echo is skipped" do
-      {:ok, conn} =
-        TestRepo.config()
-        |> Keyword.take([:hostname, :port, :database, :username, :password])
-        |> Keyword.put(:sync_connect, true)
-        |> Postgrex.Notifications.start_link()
+    test "a queue started again by the check is covered, also by a notifier that restarted" do
+      start_notifier([])
+      start_queues([], notify: true)
+      :ok = PgQueue.start_queue("sst_extra", local_only: true)
 
-      channel = Pgmq.signal_channel()
-      {:ok, _ref} = Postgrex.Notifications.listen(conn, channel)
+      for _crash <- 1..4 do
+        assert eventually(fn -> producer("sst_extra") != nil end)
+        pid = producer("sst_extra")
+        :sys.get_state(pid)
+        GenServer.stop(pid, :crash)
+      end
+
+      assert eventually(fn -> supervisors() == 0 end)
+      stop_supervised!(Notifier)
+      assert %{channels: channels} = start_notifier([])
+      assert channels == %{}
+
+      settle()
+      assert running() == ["sst_extra"]
+      assert Map.values(:sys.get_state(Notifier).channels) == ["sst_extra"]
+    end
+
+    test "a stopped queue that runs again after a restart of the tree is covered again" do
+      start_notifier([:sst_main])
+      start_queues([sst_main: 1], notify: true)
+      :ok = PgQueue.stop_queue(:sst_main, local_only: true)
+      :sys.get_state(QueueManager)
+      assert :sys.get_state(Notifier).channels == %{}
+
+      stop_supervised!(LocalQueues)
+      start_queues([sst_main: 1], notify: true)
+      assert Map.values(:sys.get_state(Notifier).channels) == [:sst_main]
+    end
+  end
+
+  # These send real notifications, from outside the sandbox: a notification is
+  # only delivered on commit.
+  describe "a change that is signalled" do
+    test "is made here once our own signal is heard, and sent to every node" do
+      listen()
+      start_notifier([:sst_main], sync_connect: true)
       start_queues([sst_main: 1], notify: true)
 
-      with_notify(fn ->
-        Ecto.Adapters.SQL.Sandbox.unboxed_run(TestRepo, fn ->
-          :ok = PgQueue.stop_queue(:sst_main, local_only: true)
+      committed(fn ->
+        :ok = PgQueue.stop_queue(:sst_main, local_only: true)
+        QueueManager.run("sst_main")
+        :ok = PgQueue.stop_queue(:sst_main)
+      end)
+
+      # Made by the time the call returned.
+      assert QueueManager.stopped?(:sst_main)
+      assert [%{"action" => "stop_queue", "queue" => "sst_main"}] = signals()
+    end
+
+    test "in a transaction, is made here after the commit, in the order of the signals" do
+      start_notifier([:sst_main], sync_connect: true)
+      start_queues([sst_main: 1], notify: true)
+
+      committed(fn ->
+        TestRepo.transact(fn ->
           :ok = PgQueue.stop_queue(:sst_main)
+          Process.sleep(100)
+          refute QueueManager.stopped?(:sst_main)
+
+          # Another node's, committed first.
+          signal(%{action: "stop_queue", queue: "sst_main", opts: %{}})
+          signal(%{action: "start_queue", queue: "sst_main", opts: %{}})
+          refute QueueManager.stopped?(:sst_main)
+          {:ok, :done}
         end)
       end)
 
-      assert_receive {:notification, ^conn, _ref, ^channel, payload}, 5_000
-      assert %{"action" => "stop_queue", "queue" => "sst_main"} = Jason.decode!(payload)
-      refute_receive {:notification, ^conn, _ref, ^channel, _payload}, 200
-      GenServer.stop(conn)
+      assert eventually(fn -> QueueManager.stopped?(:sst_main) end)
+    end
 
-      # It comes in after the queue was started again here.
-      :ok = PgQueue.start_queue(:sst_main, local_only: true)
-      QueueManager.signal(payload)
-      :sys.get_state(QueueManager)
+    test "in a transaction that rolls back, is made nowhere" do
+      listen()
+      start_notifier([:sst_main], sync_connect: true)
+      start_queues([sst_main: 1], notify: true)
+
+      committed(fn ->
+        TestRepo.transact(fn ->
+          :ok = PgQueue.stop_queue(:sst_main)
+          {:error, :rolled_back}
+        end)
+      end)
+
+      assert signals() == []
       refute QueueManager.stopped?(:sst_main)
+    end
+
+    # Postgres delivers equal payloads of one transaction only once.
+    test "is sent each time, also when repeated in one transaction" do
+      listen()
+      start_queues([sst_main: 1], notify: true)
+
+      committed(fn ->
+        TestRepo.transact(fn ->
+          :ok = PgQueue.stop_queue(:sst_main)
+          :ok = PgQueue.stop_queue(:sst_main)
+          {:ok, :done}
+        end)
+      end)
+
+      assert [%{"id" => first}, %{"id" => second}] = signals()
+      assert first != second
+    end
+
+    test "is made here all the same when our own signal is not heard" do
+      start_queues([sst_main: 1], notify: true, signal_timeout: 50)
+      committed(fn -> :ok = PgQueue.stop_queue(:sst_main) end)
+      assert QueueManager.stopped?(:sst_main)
+    end
+
+    test "is made nowhere when the signal can't be sent" do
+      start_queues([sst_main: 1], notify: true, signal_timeout: 50)
+      PgQueue.Testing.put_repo(UnreachableRepo)
+      on_exit(fn -> PgQueue.Testing.put_repo(TestRepo) end)
+
+      with_notify(fn ->
+        assert_raise RuntimeError, "unreachable", fn -> PgQueue.stop_queue(:sst_main) end
+      end)
+
+      Process.sleep(100)
+      refute QueueManager.stopped?(:sst_main)
+      assert :sys.get_state(QueueManager).awaited == %{}
+
+      # Nor is anything left behind in the caller.
+      assert Process.info(self(), :monitors) == {:monitors, []}
+      refute_received _message
     end
   end
 
   # --- helpers ------------------------------------------------------------
 
   defp start_queues(entries, opts \\ []) do
-    start_supervised!(
-      {LocalQueues,
-       queues: Queues.parse!(entries),
-       scan_interval: :timer.hours(1),
-       poll_interval: 60_000,
-       job_timeout: 60_000,
-       notify: Keyword.get(opts, :notify, false)}
-    )
+    defaults = [
+      queues: Queues.parse!(entries),
+      scan_interval: :timer.hours(1),
+      poll_interval: 60_000,
+      job_timeout: 60_000,
+      notify: false
+    ]
+
+    start_supervised!({LocalQueues, Keyword.merge(defaults, opts)})
 
     if Process.whereis(Discovery), do: :sys.get_state(Discovery)
   end
 
-  defp start_notifier(queues) do
-    pid = start_supervised!({Notifier, queues: queues})
+  defp start_notifier(queues, opts \\ []) do
+    pid = start_supervised!({Notifier, [queues: queues] ++ opts})
     :sys.get_state(pid)
   end
 
@@ -429,6 +585,31 @@ defmodule PgQueue.StartStopTest do
     :sys.get_state(QueueManager)
   end
 
+  # Another node's ear: this process receives every signal committed.
+  defp listen do
+    conn =
+      start_supervised!(%{
+        id: :other_node,
+        start: {Postgrex.Notifications, :start_link, [[sync_connect: true] ++ conn_opts()]}
+      })
+
+    {:ok, _ref} = Postgrex.Notifications.listen(conn, Pgmq.signal_channel())
+  end
+
+  defp conn_opts,
+    do: Keyword.take(TestRepo.config(), [:hostname, :port, :database, :username, :password])
+
+  defp signals do
+    receive do
+      {:notification, _conn, _ref, _channel, payload} -> [Jason.decode!(payload) | signals()]
+    after
+      300 -> []
+    end
+  end
+
+  defp committed(fun),
+    do: with_notify(fn -> Ecto.Adapters.SQL.Sandbox.unboxed_run(TestRepo, fun) end)
+
   defp insert(queue, label) do
     {:ok, job} =
       with_testing_mode(:manual, fn ->
@@ -446,6 +627,8 @@ defmodule PgQueue.StartStopTest do
   end
 
   defp running, do: Producer.running_queues() |> Enum.map(&to_string/1) |> Enum.sort()
+
+  defp manager, do: Process.whereis(QueueManager)
 
   defp supervisors, do: DynamicSupervisor.count_children(PgQueue.QueueSupervisor).active
 

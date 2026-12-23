@@ -16,9 +16,9 @@ defmodule PgQueue.Notifier do
   It also LISTENs on each `PgQueue.Extension`'s `notify_channels/0` and hands
   their notifications to the extension's `handle_notification/2`.
 
-  On `PgQueue.Pgmq.signal_channel/0` it hears the queues other nodes start and
-  stop (`PgQueue.start_queue/2`, `stop_queue/2`), and passes them to this
-  node's queue manager.
+  On `PgQueue.Pgmq.signal_channel/0` it hears the queues started and stopped on
+  any node, this one included (`PgQueue.start_queue/2`, `stop_queue/2`), and
+  passes them to this node's queue manager, which makes the change.
 
   Queues started at runtime join later. With `discovery: true` (the config has
   a prefix entry) it LISTENs on `PgQueue.Pgmq.queue_created_channel/0` and
