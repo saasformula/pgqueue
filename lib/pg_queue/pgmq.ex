@@ -23,7 +23,7 @@ defmodule PgQueue.Pgmq do
       columns, so the outcome is carried inside the message JSON (under reserved
       keys) and read back by `archived/1`;
     * `set_vt/3` / `snooze/3` — `pgmq.set_vt` (snooze also rolls back the `read_ct`
-      the claim added, since pgmq has no snooze primitive);
+      the claim added, in the same statement, since pgmq has no snooze primitive);
     * `purge/1` / `metrics/1` — `pgmq.purge_queue` / `pgmq.metrics`;
     * `enable_notify/2` / `notify/1` / `notify_channel/1` — pgmq's throttled
       insert NOTIFY trigger (`pgmq.enable_notify_insert`) plus a manual nudge on
@@ -389,17 +389,24 @@ defmodule PgQueue.Pgmq do
   bump the current claim added, so a snooze does not consume a retry attempt.
 
   pgmq has no snooze primitive, so this is `pgmq.set_vt` plus a `read_ct`
-  decrement on the queue table. Takes `:enqueued_at` (see `delete/3`).
+  decrement on the queue table, in one statement: a caller killed at any point
+  leaves both done or neither. Takes `:enqueued_at` (see `delete/3`).
   """
   @spec snooze(queue(), integer(), non_neg_integer(), keyword()) :: :ok
   def snooze(queue, msg_id, vt_seconds, opts \\ []) do
-    :ok = set_vt(queue, msg_id, vt_seconds, opts)
-    {same_message, params} = same_message(opts, [msg_id])
+    name = to_string(queue)
+    {same_message, params} = same_message(opts, [name, msg_id, to_int(vt_seconds)])
 
+    # The UPDATE comes first and feeds `pgmq.set_vt`, which is VOLATILE and so
+    # sees the row as the UPDATE left it. The other way round, Postgres refuses
+    # to update a row that a function it called has just changed.
     query!(
-      "UPDATE pgmq.#{queue_table(queue)} SET read_ct = GREATEST(read_ct - 1, 0) " <>
-        "WHERE msg_id = $1#{same_message}",
-      params
+      "WITH uncounted AS (UPDATE pgmq.#{queue_table(name)} " <>
+        "SET read_ct = GREATEST(read_ct - 1, 0) " <>
+        "WHERE msg_id = $2::bigint#{same_message} RETURNING msg_id) " <>
+        "SELECT 1 FROM uncounted, pgmq.set_vt($1, uncounted.msg_id, $3::integer)",
+      params,
+      :cached
     )
 
     :ok

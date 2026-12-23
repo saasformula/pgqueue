@@ -22,6 +22,7 @@ follows [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- Snoozing a job takes one round trip to Postgres instead of three.
 - Each configured queue now runs under a supervisor of its own, as queues
   created at runtime do. One whose producer keeps crashing stops alone and is
   started again within `queue_scan_interval`; its crashes no longer count
@@ -48,6 +49,11 @@ follows [Semantic Versioning](https://semver.org/).
   two names share their tables). For other names, move the waiting messages
   to the new queue. The functions of `PgQueue.Pgmq` that worked on such a
   queue still do.
+- A snoozed job never loses an attempt. The snooze rescheduled the job, then
+  gave back the attempt with a second statement, so a job whose process was
+  killed between the two, as when its node shut down, had used one up. A
+  `PgQueue.Chain` job waiting for the one before it snoozes again and again,
+  so it was the likeliest to be hit. Both are now one statement.
 
 ## [0.2.1] - 2026-12-17
 

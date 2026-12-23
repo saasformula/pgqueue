@@ -47,6 +47,7 @@ Grouped by concern. Each decision gives its reason and ends with the modules beh
 - **A message is addressed by `msg_id` and `enqueued_at`.** A queue that is dropped and created again restarts its ids at 1, so an id alone could acknowledge the new queue's message. (`PgQueue.Pgmq`, `PgQueue`)
 - **Acks report whether they removed the message.** `delete/3` and `archive/5` return that, so a caller acking inside its own transaction can roll back when another execution got there first. (`PgQueue.Pgmq`)
 - **Frequent statements are prepared.** Claiming, sending and acking run as named prepared statements, one round trip each instead of two. Behind a pooler in transaction mode, which can't keep prepared statements, `prepared_statements: false` turns this off. (`PgQueue.Pgmq`)
+- **A snooze is one statement.** `snooze/4` rolls `read_ct` back and passes the message to `pgmq.set_vt` in the same statement, so a process killed at any point can't leave a job rescheduled but an attempt short. It calls `pgmq.set_vt` instead of copying its SQL, because a host may have installed another pgmq version. (`PgQueue.Pgmq`)
 
 ### Queues
 
