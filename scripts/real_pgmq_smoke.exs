@@ -141,6 +141,30 @@ try do
       match?([%{status: "cancelled"}], Pgmq.archived(q2))
   )
 
+  # Another transaction archives the message, without a status, while this call
+  # waits for it: the archived row is newer than this call's first statement.
+  {:ok, raced} = Pgmq.send(q2, %{"k" => "raced"})
+  script = self()
+
+  other =
+    Task.async(fn ->
+      Repo.transaction(fn ->
+        Repo.query!("SELECT pgmq.archive($1, $2::bigint)", [to_string(q2), raced])
+        send(script, :archived_elsewhere)
+        Process.sleep(200)
+      end)
+    end)
+
+  receive do: (:archived_elsewhere -> :ok)
+  moved? = Pgmq.archive(q2, raced, "completed")
+  Task.await(other)
+
+  check.(
+    "archive/4 stamps a message another transaction archived while it waited",
+    moved? == false and
+      match?(%{status: "completed"}, Enum.find(Pgmq.archived(q2), &(&1.msg_id == raced)))
+  )
+
   {:ok, mid2} = Pgmq.send(q2, %{"k" => "vt"})
   [_] = Pgmq.read(q2, 30, 1)
   check.("message invisible after claim", Pgmq.read(q2, 30, 1) == [])
