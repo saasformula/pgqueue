@@ -445,7 +445,7 @@ defmodule PgQueue.QueueManager do
   # restart budget. Temporary: once that is spent the queue stops, neither
   # restarted nor counted by PgQueue.QueueSupervisor, until the next check. The
   # producer is restarted when it crashes, and takes the supervisor down with
-  # it when it exits normally, which it does only once drained.
+  # it when it exits normally, which it does only once drained or dropped.
   defp queue_supervisor(name, opts) do
     producer =
       Supervisor.child_spec({Producer, opts}, restart: :transient, significant: true)

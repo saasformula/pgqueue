@@ -271,17 +271,11 @@ defmodule PgQueue.ClaimTest do
 
       refs = Enum.map(runners, &Process.monitor/1)
 
-      session = :trace.session_create(:release_notify, self(), [])
+      report_notifies()
 
-      try do
-        :trace.process(session, producer, true, [:call])
-        :trace.function(session, {Pgmq, :notify, 1}, true, [])
-
-        :ok = stop_supervised({Producer, @queue})
-        assert_receive {:trace, ^producer, :call, {Pgmq, :notify, [@queue]}}
-      after
-        :trace.session_destroy(session)
-      end
+      :ok = stop_supervised({Producer, @queue})
+      channel = Pgmq.notify_channel(@queue)
+      assert_received {:notified, ^producer, ^channel}
 
       # Its jobs were stopped before their messages were released, so nothing
       # runs them twice.
@@ -348,20 +342,33 @@ defmodule PgQueue.ClaimTest do
 
   # Sends this test each renewal made from here on, with the rows it touched.
   defp report_renewals do
+    on_query(fn test, %{query: query, result: result} ->
+      with true <- query =~ "SET vt = clock_timestamp() + ",
+           {:ok, %{num_rows: rows}} <- result,
+           do: send(test, {:renewal, rows})
+    end)
+  end
+
+  # Sends this test the channel of each NOTIFY from here on, and its sender.
+  defp report_notifies do
+    on_query(fn test, %{query: query, params: params} ->
+      if query =~ "pg_notify", do: send(test, {:notified, self(), hd(params)})
+    end)
+  end
+
+  # Runs `fun` on every query, in the process that made it.
+  defp on_query(fun) do
     test = self()
+    id = {__MODULE__, test}
 
     :telemetry.attach(
-      {__MODULE__, test},
+      id,
       [:pg_queue, :test_repo, :query],
-      fn _event, _measurements, %{query: query, result: result}, _config ->
-        with true <- query =~ "SET vt = clock_timestamp() + ",
-             {:ok, %{num_rows: rows}} <- result,
-             do: send(test, {:renewal, rows})
-      end,
+      fn _event, _measurements, metadata, _config -> fun.(test, metadata) end,
       nil
     )
 
-    on_exit(fn -> :telemetry.detach({__MODULE__, test}) end)
+    on_exit(fn -> :telemetry.detach(id) end)
   end
 
   defp claim_of(job), do: [enqueued_at: job.enqueued_at, read_ct: job.attempt]

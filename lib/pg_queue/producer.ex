@@ -146,9 +146,11 @@ defmodule PgQueue.Producer do
   # It was started again before the running jobs finished, maybe with other
   # options, which apply from now on: hence the new timer. A timer that has
   # fired already has its :poll waiting here, which sets the next one.
-  def handle_info({:reopen, opts}, state) do
+  def handle_info({:reopen, opts}, %{fifo: had_index?} = state) do
     state = configure(%{state | draining: false}, opts)
-    ensure_fifo_index(state)
+    # Even an index that is there waits for the queue's open transactions, and
+    # with it a shutdown, too long to release the running jobs.
+    unless had_index?, do: ensure_fifo_index(state)
     pending? = state.poll_timer != nil and Process.cancel_timer(state.poll_timer) == false
     continue(if pending?, do: state, else: schedule_poll(state))
   end
@@ -262,8 +264,8 @@ defmodule PgQueue.Producer do
   end
 
   # After a slot was freed, or the queue stopped or started: claim, or while
-  # draining exit once idle. That exit is the only normal one, and takes the
-  # queue's supervisor down (see `PgQueue.QueueManager`).
+  # draining exit once idle. That exit, like a dropped queue's, is a normal
+  # one, and takes the queue's supervisor down (see `PgQueue.QueueManager`).
   defp continue(%{draining: true, running: running} = state) when running == %{},
     do: {:stop, :normal, state}
 

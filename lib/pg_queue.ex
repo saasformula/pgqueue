@@ -55,7 +55,9 @@ defmodule PgQueue do
   claimed again within `job_timeout`. A renewal is one small `UPDATE` of the
   job's message, and a job that ends before its first beat makes none. It
   must be shorter than `job_timeout`; a few times shorter lets a claim survive
-  a missed beat:
+  a missed beat. Renewals use the repo's pool: jobs that hold a connection
+  while they run, as in a long transaction, must leave some of it free, or the
+  renewals fail and the claims lapse:
 
       queues: [default: 10, layouts: [concurrency: 2, job_timeout: 90_000, heartbeat: 20_000]]
 

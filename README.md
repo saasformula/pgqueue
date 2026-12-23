@@ -103,6 +103,8 @@ install (100% pl/pgSQL, no `CREATE EXTENSION`).
    a job for as long as it needs, and claims a crashed runner's job again
    within 90 seconds. It must be shorter than the queue's `job_timeout`, which
    can't be `:infinity` then: `PgQueue.child_specs/0` raises otherwise.
+   Renewals need a free connection in the repo's pool, so size it for more
+   than the jobs that hold one while they run.
 
    A producer that shuts down, as in a deploy, stops its running jobs and
    makes them visible again at once, with or without a heartbeat and without

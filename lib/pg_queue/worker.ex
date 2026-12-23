@@ -51,7 +51,9 @@ defmodule PgQueue.Worker do
     * `:delete` — deleted; nothing is kept.
     * `:ignore` — left alone, for a worker that deletes its message in the
       transaction that records its work. A message the worker didn't delete
-      is delivered again when its visibility timeout runs out.
+      is delivered again when its visibility timeout runs out. On a queue
+      with a `heartbeat`, delete it last: from then until the transaction
+      ends, a renewal waits for it, holding a database connection.
 
   Set it on the worker or per job:
 

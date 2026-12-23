@@ -344,6 +344,28 @@ defmodule PgQueue.StartStopTest do
       assert took < 1_000
     end
 
+    # Even an index that is there waits for the queue's open transactions, and
+    # a shutdown would wait with it, too long to hand the running job back.
+    test "a fifo queue that carries on doesn't make its index again" do
+      start_queues(sst_main: [concurrency: 1, fifo: true])
+      insert(:sst_main, "a")
+      nudge(:sst_main)
+      job = assert_running(:sst_main, "a")
+      :ok = PgQueue.stop_queue(:sst_main)
+      pid = producer(:sst_main)
+
+      PgQueue.Testing.put_repo(BlockedRepo)
+      on_exit(fn -> PgQueue.Testing.put_repo(TestRepo) end)
+      assert :ok = GenServer.call(QueueManager, {:start, "sst_main", []}, 1_000)
+      refute_receive {:query, ^pid}, 200
+      assert %{draining: false, fifo: true} = :sys.get_state(pid)
+
+      PgQueue.Testing.put_repo(TestRepo)
+      stop_supervised!(LocalQueues)
+      refute Process.alive?(job)
+      assert [%{read_ct: 0}] = Pgmq.list(:sst_main)
+    end
+
     test "a started queue is pruned" do
       start_queues([])
       :ok = PgQueue.start_queue("sst_extra")
