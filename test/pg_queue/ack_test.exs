@@ -260,7 +260,7 @@ defmodule PgQueue.AckTest do
                %{
                  msg_id: ^msg_id,
                  status: "discarded",
-                 meta: %{"reason" => "boom"},
+                 metadata: %{"reason" => "boom"},
                  message: message
                }
              ] =
@@ -276,7 +276,7 @@ defmodule PgQueue.AckTest do
       assert Pgmq.archive(@queue, msg_id, "completed", %{by: "first"}) == true
       assert Pgmq.archive(@queue, msg_id, "discarded", %{by: "second"}) == false
 
-      assert [%{status: "completed", meta: %{"by" => "first"}}] = Pgmq.archived(@queue)
+      assert [%{status: "completed", metadata: %{"by" => "first"}}] = Pgmq.archived(@queue)
       assert Pgmq.archive(@queue, msg_id + 1, "completed") == false
     end
 
@@ -294,7 +294,7 @@ defmodule PgQueue.AckTest do
 
       assert Pgmq.archive(@queue, msg_id, "cancelled", %{reason: "late"}) == false
 
-      assert [%{msg_id: ^msg_id, status: "cancelled", meta: %{"reason" => "late"}}] =
+      assert [%{msg_id: ^msg_id, status: "cancelled", metadata: %{"reason" => "late"}}] =
                Pgmq.archived(@queue)
     end
 
@@ -357,6 +357,20 @@ defmodule PgQueue.AckTest do
       assert %{"ack" => "ignore"} = PgQueue.encode(IgnoreWorker.new(%{}))
     end
 
+    test "carries the job's metadata as \"meta\"" do
+      job = ArchiveWorker.new(%{}, metadata: %{source: "test"})
+      assert %{"meta" => %{source: "test"}} = PgQueue.encode(job)
+
+      {:ok, _job} = enqueue(job)
+      assert [%{metadata: %{"source" => "test"}}] = all_enqueued(@queue)
+    end
+
+    test "new/2 refuses metadata under its former name" do
+      assert_raise ArgumentError, ~r/the :meta option is now :metadata/, fn ->
+        ArchiveWorker.new(%{}, meta: %{source: "test"})
+      end
+    end
+
     test "decodes back to the job's ack, defaulting to :archive" do
       {:ok, _job} = enqueue(DeleteWorker.new(%{}))
       {:ok, _job} = enqueue(ArchiveWorker.new(%{}))
@@ -396,7 +410,7 @@ defmodule PgQueue.AckTest do
       Pgmq.make_all_visible(@queue)
       assert %{discarded: 1} = PgQueue.drain_queue(@queue)
 
-      assert [%{msg_id: ^msg_id, status: "discarded", meta: %{"reason" => reason}}] =
+      assert [%{msg_id: ^msg_id, status: "discarded", metadata: %{"reason" => reason}}] =
                Pgmq.archived(@queue)
 
       assert reason =~ "unknown_ack"
@@ -413,7 +427,7 @@ defmodule PgQueue.AckTest do
 
       assert %{discarded: 1} = PgQueue.drain_queue(@queue)
 
-      assert [%{msg_id: ^msg_id, status: "discarded", meta: %{"reason" => reason}}] =
+      assert [%{msg_id: ^msg_id, status: "discarded", metadata: %{"reason" => reason}}] =
                Pgmq.archived(@queue)
 
       assert reason =~ "unknown_ack"

@@ -6,6 +6,20 @@ follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+
+- Snoozing a job takes one round trip to Postgres instead of three.
+
+### Fixed
+
+- A snoozed job never loses an attempt. The snooze rescheduled the job, then
+  gave back the attempt with a second statement, so a job whose process was
+  killed between the two, as when its node shut down, had used one up. A
+  `PgQueue.Chain` job waiting for the one before it snoozes again and again,
+  so it was the likeliest to be hit. Both are now one statement.
+
+## [0.3.0] - 2026-12-23
+
 ### Added
 
 - `PgQueue.pause_queue/1` and `resume_queue/1` stop and restart claiming on
@@ -22,7 +36,14 @@ follows [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
-- Snoozing a job takes one round trip to Postgres instead of three.
+- **Breaking:** `meta` is now `metadata`: the `PgQueue.Job` field, the option
+  of `new/2` and of a `crontab:` entry, the `PgQueue.Chain` source
+  (`by: [metadata: :source_id]`), and the outcome in what
+  `PgQueue.Pgmq.archived/1` and `archived_matching/3` return. The former name
+  raises as an option or a source. Messages still store both under `"meta"`
+  and `"__pgqueue_meta"`, so jobs already queued or archived need no
+  migration, nodes on both versions can share a queue, and a pattern given to
+  `queued_matching/3` or `archived_matching/3` keeps `"meta"`.
 - Each configured queue now runs under a supervisor of its own, as queues
   created at runtime do. One whose producer keeps crashing stops alone and is
   started again within `queue_scan_interval`; its crashes no longer count
@@ -59,11 +80,6 @@ follows [Semantic Versioning](https://semver.org/).
   two names share their tables). For other names, move the waiting messages
   to the new queue. The functions of `PgQueue.Pgmq` that worked on such a
   queue still do.
-- A snoozed job never loses an attempt. The snooze rescheduled the job, then
-  gave back the attempt with a second statement, so a job whose process was
-  killed between the two, as when its node shut down, had used one up. A
-  `PgQueue.Chain` job waiting for the one before it snoozes again and again,
-  so it was the likeliest to be hit. Both are now one statement.
 
 ## [0.2.1] - 2026-12-17
 
@@ -145,7 +161,8 @@ First release on hex.pm. Requires Elixir 1.18 or later.
   month.
 - Inline and manual test modes with `assert_enqueued` helpers.
 
-[Unreleased]: https://github.com/saasformula/pgqueue/compare/v0.2.1...HEAD
+[Unreleased]: https://github.com/saasformula/pgqueue/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/saasformula/pgqueue/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/saasformula/pgqueue/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/saasformula/pgqueue/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/saasformula/pgqueue/compare/v0.1.0...v0.1.1

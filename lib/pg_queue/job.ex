@@ -11,6 +11,8 @@ defmodule PgQueue.Job do
   removed, or only a newer node has it), it stays the raw string and
   `PgQueue.run_job/1` fails the job with `{:error, {:unknown_worker, name}}`.
 
+  `metadata` is a map stored alongside the args, under `"meta"` in the message.
+
   `ack` is how the queue acknowledges the finished job: `:archive` (the
   default), `:delete` or `:ignore` — see "Acknowledgement" in
   `PgQueue.Worker`. It's assigned to `:invalid` when the dev sets an
@@ -28,7 +30,7 @@ defmodule PgQueue.Job do
     :enqueued_at,
     :schedule_in,
     ack: :archive,
-    meta: %{}
+    metadata: %{}
   ]
 
   @type t :: %__MODULE__{
@@ -41,7 +43,7 @@ defmodule PgQueue.Job do
           enqueued_at: DateTime.t() | nil,
           schedule_in: non_neg_integer() | nil,
           ack: ack(),
-          meta: map()
+          metadata: map()
         }
 
   @type ack :: :archive | :delete | :ignore | :invalid

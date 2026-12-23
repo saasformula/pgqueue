@@ -40,7 +40,7 @@ defmodule PgQueue.Chain do
       omitted).
     * `by: [args: :account_id]` — one chain per `account_id`.
     * `by: [args: [:account_id, :cohort]]` — partition by several args keys.
-    * `by: [meta: :source_id]` — partition by a `meta` key.
+    * `by: [metadata: :source_id]` — partition by a `metadata` key.
 
   Partition values are matched by jsonb containment: a job whose args carry an
   explicit `nil` chains with other explicit-`nil` jobs, but a job **missing**
@@ -99,7 +99,7 @@ defmodule PgQueue.Chain do
 
     * `:chain` — a keyword list configuring the chain: `:by`, `:on_cancelled`,
       `:on_discarded`. `:by` accepts `:worker`, `[args: key | keys]`,
-      `[meta: key | keys]`, or a combination.
+      `[metadata: key | keys]`, or a combination.
     * `:wait` — floor, in seconds, for the snooze between checks. Default `5`.
 
   The options are checked once, as the worker compiles: an unknown `:chain`
@@ -113,13 +113,17 @@ defmodule PgQueue.Chain do
 
   @default_wait 5
 
+  # The message key each `:by` source is stored under, as `PgQueue.encode/1`
+  # writes it.
+  @stored_keys %{args: "args", metadata: "meta"}
+
   @callback process(job :: Job.t()) :: PgQueue.Worker.result()
 
   # What `use PgQueue.Chain` boils its options down to, once, as the worker
   # compiles: the partition as `{source, keys}` pairs in the order given, the
   # archived statuses that hold the chain, and the snooze floor in seconds.
   @typep chain :: %{
-           by: [{:args | :meta, [String.t()]}],
+           by: [{:args | :metadata, [String.t()]}],
            hold: [String.t()],
            wait: non_neg_integer()
          }
@@ -177,7 +181,7 @@ defmodule PgQueue.Chain do
   defp parse_by(by) when is_list(by) do
     Enum.flat_map(by, fn
       :worker -> []
-      {source, keys} when source in [:args, :meta] -> [{source, string_keys(keys)}]
+      {source, keys} when source in [:args, :metadata] -> [{source, string_keys(keys)}]
       _other -> invalid_by!(by)
     end)
   end
@@ -186,7 +190,7 @@ defmodule PgQueue.Chain do
 
   defp string_keys(keys), do: keys |> List.wrap() |> Enum.map(&to_string/1)
 
-  defp invalid_by!(by), do: invalid!(:by, ":worker or a list of args:/meta: keys", by)
+  defp invalid_by!(by), do: invalid!(:by, ":worker or a list of args:/metadata: keys", by)
 
   defp invalid!(option, expected, value) do
     raise ArgumentError,
@@ -200,7 +204,7 @@ defmodule PgQueue.Chain do
       for {source, keys} <- by, key <- keys do
         # Jason-encoded so values serialize stably and types don't collide
         # (42 vs "42"), matching the containment semantics of the gate.
-        "#{source}.#{key}=#{Jason.encode!(value_at(job, source, key))}"
+        "#{@stored_keys[source]}.#{key}=#{Jason.encode!(value_at(job, source, key))}"
       end
 
     Enum.join([to_string(module) | partition_values], "|")
@@ -238,11 +242,11 @@ defmodule PgQueue.Chain do
     do: Pgmq.archived_matching(job.queue, match, before: job.id, status: statuses)
 
   # The jsonb containment fragment identifying this job's chain: same worker,
-  # plus the configured args/meta key values taken from the job itself.
+  # plus the configured args/metadata key values taken from the job itself.
   defp partition_match(%Job{} = job, by) do
     Enum.reduce(by, %{"worker" => to_string(job.worker)}, fn {source, keys}, match ->
       values = Map.new(keys, &{&1, value_at(job, source, &1)})
-      Map.update(match, Atom.to_string(source), values, &Map.merge(&1, values))
+      Map.update(match, @stored_keys[source], values, &Map.merge(&1, values))
     end)
   end
 

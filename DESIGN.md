@@ -42,7 +42,7 @@ Grouped by concern. Each decision gives its reason and ends with the modules beh
 
 ### Storage: pgmq
 
-- **pgmq does the queueing.** pgmq handles claiming (`FOR UPDATE SKIP LOCKED`), the visibility timeout and the delivery count (`read_ct`). `PgQueue.Pgmq` adds only what pgmq lacks: an Oban-style `status` and `meta` stamped on the archived message, and `snooze` (`set_vt` plus a `read_ct` rollback). (`PgQueue.Pgmq`)
+- **pgmq does the queueing.** pgmq handles claiming (`FOR UPDATE SKIP LOCKED`), the visibility timeout and the delivery count (`read_ct`). `PgQueue.Pgmq` adds only what pgmq lacks: an Oban-style `status` and `metadata` stamped on the archived message, and `snooze` (`set_vt` plus a `read_ct` rollback). (`PgQueue.Pgmq`)
 - **pgmq is vendored as pure SQL.** It installs without `CREATE EXTENSION`, so it runs on a stock Postgres image. The installer splits the script into statements itself, because Ecto's Postgres adapter runs one statement per query. The install is atomic and idempotent, and runs from a migration or on its own. (`PgQueue.Migration`, `mix pgqueue.install`)
 - **A message is addressed by `msg_id` and `enqueued_at`.** A queue that is dropped and created again restarts its ids at 1, so an id alone could acknowledge the new queue's message. (`PgQueue.Pgmq`, `PgQueue`)
 - **Acks report whether they removed the message.** `delete/3` and `archive/5` return that, so a caller acking inside its own transaction can roll back when another execution got there first. (`PgQueue.Pgmq`)
