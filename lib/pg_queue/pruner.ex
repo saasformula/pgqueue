@@ -5,7 +5,7 @@ defmodule PgQueue.Pruner do
   same age. Live (in-flight) jobs are untouched — the pruner only trims each
   queue's `pgmq.a_<name>` archive — so terminal history does not grow without
   bound. It trims the configured `:queues` plus every queue that has a
-  producer, which covers the ones `PgQueue.Discovery` started at runtime.
+  producer, which covers the ones started at runtime.
 
   (Oban's `Lifeline` plugin has no explicit counterpart: a job whose runner dies
   mid-flight is rescued automatically once its pgmq visibility timeout elapses.)

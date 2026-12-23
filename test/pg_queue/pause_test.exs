@@ -85,6 +85,42 @@ defmodule PgQueue.PauseTest do
     end
   end
 
+  describe "pause_all_queues/0 and resume_all_queues/0" do
+    test "pause every existing queue, and resume them all" do
+      Pgmq.create("pause_tests_runtime")
+      :ok = PgQueue.pause_queue(@queue)
+
+      assert :ok = PgQueue.pause_all_queues()
+      assert PgQueue.paused_queues() == Enum.sort(Pgmq.list_queues())
+      assert "pause_tests_runtime" in PgQueue.paused_queues()
+
+      # Repeated, it changes nothing.
+      assert :ok = PgQueue.pause_all_queues()
+
+      assert :ok = PgQueue.resume_all_queues()
+      assert PgQueue.paused_queues() == []
+      assert :ok = PgQueue.resume_all_queues()
+    end
+
+    test "a queue created later is not paused, and one can be resumed alone" do
+      Pgmq.create("pause_tests_b")
+      :ok = PgQueue.pause_all_queues()
+      Pgmq.create("pause_tests_later")
+      refute PgQueue.queue_paused?("pause_tests_later")
+
+      :ok = PgQueue.resume_queue(@queue)
+      refute PgQueue.queue_paused?(@queue)
+      assert PgQueue.queue_paused?("pause_tests_b")
+    end
+
+    test "leave out queues whose name pgqueue can't run" do
+      TestRepo.query!("SELECT pgmq.create('pause-odd')")
+      :ok = PgQueue.pause_all_queues()
+      refute "pause-odd" in PgQueue.paused_queues()
+      assert :ok = PgQueue.resume_all_queues()
+    end
+  end
+
   describe "a claim with unless_paused: true" do
     test "takes nothing from a paused queue, and leaves its messages untouched" do
       {:ok, msg_id} = Pgmq.send(@queue, %{"n" => 1})
@@ -145,6 +181,17 @@ defmodule PgQueue.PauseTest do
 
       :ok = PgQueue.resume_queue(@queue)
       assert_receive {:running, "a", pid}, 2_000
+      send(pid, :continue)
+    end
+
+    test "claims nothing while every queue is paused, and resuming all wakes it" do
+      :ok = PgQueue.pause_all_queues()
+      {:ok, _job} = insert("all")
+      start_producer()
+      refute_receive {:running, "all", _pid}, 300
+
+      :ok = PgQueue.resume_all_queues()
+      assert_receive {:running, "all", pid}, 2_000
       send(pid, :continue)
     end
 

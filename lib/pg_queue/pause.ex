@@ -1,7 +1,8 @@
 defmodule PgQueue.Pause do
   @moduledoc false
   # Paused queues, behind `PgQueue.pause_queue/1`, `resume_queue/1`,
-  # `queue_paused?/1` and `paused_queues/0`.
+  # `pause_all_queues/0`, `resume_all_queues/0`, `queue_paused?/1` and
+  # `paused_queues/0`.
   #
   # A paused queue is a row in `paused_queues`. Producers claim with
   # `unless_paused: true` (`PgQueue.Pgmq.read/4`), which reads that row in the
@@ -94,6 +95,34 @@ defmodule PgQueue.Pause do
     end
 
     :ok
+  end
+
+  # A row per queue rather than one for "all", so that one of them can be
+  # resumed alone. Names pgqueue can't run (`PgQueue.Pgmq.valid_name?/1`) are
+  # left out, as in `pause/1`.
+  @spec pause_all() :: :ok
+  def pause_all do
+    %{num_rows: paused} =
+      repo().query!(
+        "INSERT INTO #{@table} (name) SELECT queue_name FROM pgmq.list_queues() " <>
+          "WHERE queue_name ~ '^[a-z][a-z0-9_]{0,46}$' ON CONFLICT (name) DO NOTHING"
+      )
+
+    Logger.info("PgQueue: paused all queues (#{paused} were not paused yet)")
+    :ok
+  end
+
+  # As `resume/1`, for every row. The channel is `Pgmq.notify_channel/1`'s.
+  @spec resume_all() :: :ok
+  def resume_all do
+    %{rows: rows} =
+      repo().query!(
+        "WITH resumed AS (DELETE FROM #{@table} RETURNING name) " <>
+          "SELECT name, pg_notify('pgmq.q_' || name || '.INSERT', '') FROM resumed"
+      )
+
+    Logger.info("PgQueue: resumed all queues (#{length(rows)} were paused)")
+    Enum.each(rows, fn [name, _notified] -> wake(name) end)
   end
 
   @spec paused?(Pgmq.queue()) :: boolean()

@@ -9,8 +9,8 @@ defmodule PgQueue.Queues do
   # out. An entry whose options carry `prefix:` is a prefix entry: its key is
   # just a name for the group, and it covers every queue whose name starts
   # with the prefix (`workflows: [prefix: "wf_", concurrency: 5]`). Exact
-  # entries are started at boot by `PgQueue.child_specs/0`; prefix entries by
-  # `PgQueue.Discovery`, which asks `prefix_match/2` for a queue's options. An
+  # entries are started at boot by `PgQueue.QueueManager`; the queues of prefix
+  # entries once `PgQueue.Discovery` finds them. An
   # exact entry wins over any prefix entry, and the longest prefix wins
   # between prefix entries.
 
@@ -50,8 +50,39 @@ defmodule PgQueue.Queues do
 
   @doc false
   @spec exact?(t(), String.t()) :: boolean()
-  def exact?(%{exact: exact}, queue),
-    do: Enum.any?(exact, fn {name, _} -> to_string(name) == queue end)
+  def exact?(queues, queue), do: exact_entry(queues, queue) != nil
+
+  @doc false
+  # The exact entry for the queue named `queue`, under the key it was given.
+  @spec exact_entry(t(), String.t()) :: {atom() | String.t(), opts()} | nil
+  def exact_entry(%{exact: exact}, queue),
+    do: Enum.find(exact, fn {name, _opts} -> to_string(name) == queue end)
+
+  @doc false
+  # The options of an entry that sets none.
+  @spec default_opts() :: opts()
+  def default_opts, do: normalize!(nil, [])
+
+  @doc false
+  # The options `PgQueue.start_queue/2` takes: an entry's, each checked, since
+  # a mistake would otherwise crash the producer, not the caller.
+  @spec validate_start_opts!(keyword()) :: :ok
+  def validate_start_opts!(opts) do
+    Enum.each(opts, fn {key, value} ->
+      unless valid_start_opt?(key, value) do
+        raise ArgumentError, "invalid option for start_queue/2: #{inspect([{key, value}])}"
+      end
+    end)
+  end
+
+  defp valid_start_opt?(:concurrency, value), do: is_integer(value) and value >= 0
+  defp valid_start_opt?(:fifo, value), do: is_boolean(value)
+  defp valid_start_opt?(:poll_interval, value), do: is_integer(value) and value > 0
+
+  defp valid_start_opt?(:job_timeout, value),
+    do: value == :infinity or (is_integer(value) and value > 0)
+
+  defp valid_start_opt?(_key, _value), do: false
 
   @doc false
   @spec prefix_match(t(), String.t()) :: opts() | nil

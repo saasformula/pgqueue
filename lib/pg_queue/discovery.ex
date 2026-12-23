@@ -10,8 +10,10 @@ defmodule PgQueue.Discovery do
     * starts each matching queue not running yet: a supervisor of its own
       under `PgQueue.QueueSupervisor`, running a `PgQueue.Producer` with the
       options of the longest matching prefix. It skips queues that have an
-      exact entry and names `PgQueue.Pgmq.valid_name?/1` rejects;
-    * stops each queue no longer listed (dropped).
+      exact entry, names `PgQueue.Pgmq.valid_name?/1` rejects and queues
+      `PgQueue.stop_queue/2` stopped on this node;
+    * stops each queue no longer listed (dropped), one
+      `PgQueue.start_queue/2` started included.
 
   A queue's supervisor restarts its producer within OTP's default budget of 3
   restarts in 5 s. Past it, that queue stops alone, unseen by the other
@@ -20,11 +22,11 @@ defmodule PgQueue.Discovery do
   With `notify: true`, `PgQueue.Notifier` passes each queue created by
   `PgQueue.Pgmq.create/1`, on any instance, to `queue_created/1`, so it runs
   within milliseconds; the scan stays the fallback, and finds queues created
-  in raw SQL. Discovery also tells the notifier which queues it starts and
-  stops.
+  in raw SQL.
 
-  The running queues are read from the supervisor's children on every scan,
-  never kept in state, so a restart never starts a queue twice.
+  Discovery only says which queues exist: the node's queue manager starts and
+  stops them, and knows which already run, so a restart never starts a queue
+  twice.
   """
 
   use GenServer
@@ -35,10 +37,8 @@ defmodule PgQueue.Discovery do
   alias PgQueue.Notifier
   alias PgQueue.Pause
   alias PgQueue.Pgmq
-  alias PgQueue.Producer
+  alias PgQueue.QueueManager
   alias PgQueue.Queues
-
-  @supervisor PgQueue.QueueSupervisor
 
   def start_link(opts) do
     GenServer.start_link(__MODULE__, opts, name: __MODULE__)
@@ -59,8 +59,6 @@ defmodule PgQueue.Discovery do
     state = %{
       queues: Keyword.fetch!(opts, :queues),
       scan_interval: Keyword.get(opts, :scan_interval, Config.fetch!(:queue_scan_interval)),
-      poll_interval: Keyword.get(opts, :poll_interval, Config.fetch!(:poll_interval)),
-      job_timeout: Keyword.get(opts, :job_timeout, Config.fetch!(:job_timeout)),
       notify: Keyword.get(opts, :notify, Config.fetch!(:notify))
     }
 
@@ -95,33 +93,43 @@ defmodule PgQueue.Discovery do
 
       # Dropped and created again since the last scan: the producer carries
       # on, but the new table has no insert trigger yet.
-      Map.has_key?(running(), queue) ->
+      queue in QueueManager.running() ->
         if state.notify, do: Notifier.add_queue(queue)
 
       exists?(queue) ->
-        start_queue(state, queue)
+        start_queue(queue)
 
       true ->
         :ok
     end
   catch
-    # The supervisor is restarting; the next scan finds the queue.
+    # The manager is restarting; the next scan finds the queue.
     :exit, _reason -> :ok
   end
 
-  # A failed scan (database down, supervisor restarting) changes nothing: the
+  # A failed scan (database down, manager restarting) changes nothing: the
   # producers keep running and the next scan tries again.
   defp scan(state) do
+    # Read before the list, so a queue created and started in between is not
+    # taken for a dropped one.
+    known = QueueManager.wanted()
     listed = MapSet.new(Pgmq.list_queues())
     ensure_pause_table()
-    running = running()
+    running = QueueManager.running()
 
-    for queue <- listed, wanted?(state, queue), not Map.has_key?(running, queue) do
-      start_queue(state, queue)
+    for queue <- listed, wanted?(state, queue), queue not in running do
+      start_queue(queue)
     end
 
-    for {queue, pid} <- running, not MapSet.member?(listed, queue) do
-      stop_queue(state, queue, pid)
+    # Asked again right before each stop: a queue dropped and created again
+    # since the list was read is there, and one `PgQueue.start_queue/2` started
+    # would not be started again.
+    for queue <- known,
+        queue not in listed,
+        not Queues.exact?(state.queues, queue),
+        not Pgmq.exists?(queue) do
+      QueueManager.dropped(queue)
+      Logger.info("PgQueue.Discovery: stopped queue #{queue}, which no longer exists")
     end
 
     :ok
@@ -155,58 +163,9 @@ defmodule PgQueue.Discovery do
       Queues.prefix_match(state.queues, queue) != nil
   end
 
-  # The queues running here: the supervisor's live children, by the name each
-  # registered.
-  defp running do
-    for {_id, pid, _type, _modules} <- DynamicSupervisor.which_children(@supervisor),
-        is_pid(pid),
-        {:runtime_queue, queue} <- Registry.keys(PgQueue.Registry, pid),
-        into: %{},
-        do: {queue, pid}
-  end
-
-  defp start_queue(state, queue) do
-    opts = Queues.prefix_match(state.queues, queue)
-
-    producer =
-      {Producer,
-       queue: queue,
-       concurrency: opts[:concurrency],
-       fifo: opts[:fifo],
-       poll_interval: opts[:poll_interval] || state.poll_interval,
-       job_timeout: opts[:job_timeout] || state.job_timeout,
-       runtime: true}
-
-    case DynamicSupervisor.start_child(@supervisor, queue_supervisor(queue, producer)) do
-      {:ok, _pid} ->
-        if state.notify, do: Notifier.add_queue(queue)
-        Logger.info("PgQueue.Discovery: started queue #{queue}")
-
-      {:error, reason} ->
-        Logger.warning("PgQueue.Discovery: could not start queue #{queue}: #{inspect(reason)}")
-    end
-  end
-
-  # Its own supervisor, so the producer's crashes spend only this queue's
-  # restart budget. Temporary: once that is spent it stops, neither restarted
-  # nor counted by PgQueue.QueueSupervisor, and the next scan starts it again.
-  # The name refuses a second start.
-  defp queue_supervisor(queue, producer) do
-    name = {:via, Registry, {PgQueue.Registry, {:runtime_queue, queue}}}
-
-    %{
-      id: queue,
-      start: {Supervisor, :start_link, [[producer], [strategy: :one_for_one, name: name]]},
-      type: :supervisor,
-      restart: :temporary
-    }
-  end
-
-  defp stop_queue(state, queue, pid) do
-    _ = DynamicSupervisor.terminate_child(@supervisor, pid)
-    if state.notify, do: Notifier.remove_queue(queue)
-    Logger.info("PgQueue.Discovery: stopped queue #{queue}, which no longer exists")
-  end
+  # The manager logs what it starts, and a start that fails. A queue stopped on
+  # this node stays stopped.
+  defp start_queue(queue), do: QueueManager.run(queue)
 
   defp schedule(interval), do: Process.send_after(self(), :scan, interval)
 end

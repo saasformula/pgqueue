@@ -16,12 +16,17 @@ defmodule PgQueue.Notifier do
   It also LISTENs on each `PgQueue.Extension`'s `notify_channels/0` and hands
   their notifications to the extension's `handle_notification/2`.
 
+  On `PgQueue.Pgmq.signal_channel/0` it hears the queues started and stopped on
+  any node, this one included (`PgQueue.start_queue/2`, `stop_queue/2`), and
+  passes them to this node's queue manager, which makes the change.
+
   Queues started at runtime join later. With `discovery: true` (the config has
   a prefix entry) it LISTENs on `PgQueue.Pgmq.queue_created_channel/0` and
-  hands each new queue's name to `PgQueue.Discovery.queue_created/1`;
-  discovery then calls `add_queue/1` for every queue it starts, and
-  `remove_queue/1` for every queue it stops. On boot it also covers every queue
-  that already has a producer, so a restart keeps the queues discovery started.
+  hands each new queue's name to `PgQueue.Discovery.queue_created/1`.
+  `add_queue/1` is called for every queue started after boot, and
+  `remove_queue/1` for every queue stopped. On boot it also covers every queue
+  that already has a producer, and leaves out those stopped on this node, so a
+  restart keeps both.
 
   Every minute it checks, in one query, that each covered queue still has its
   insert trigger and throttle row, and enables the ones that lost them: a
@@ -45,6 +50,7 @@ defmodule PgQueue.Notifier do
                     socket socket_dir parameters connect_timeout)a
 
   @queue_created_channel Pgmq.queue_created_channel()
+  @signal_channel Pgmq.signal_channel()
 
   # How often to check that every covered queue still notifies (ms).
   @refresh_interval 60_000
@@ -63,7 +69,7 @@ defmodule PgQueue.Notifier do
   @spec add_queue(Pgmq.queue()) :: :ok
   def add_queue(queue), do: GenServer.cast(__MODULE__, {:add_queue, queue})
 
-  @doc "Stops LISTENing on `queue`'s channel, for a queue whose producer stopped."
+  @doc "Stops LISTENing on `queue`'s channel, for a queue stopped on this node."
   @spec remove_queue(Pgmq.queue()) :: :ok
   def remove_queue(queue), do: GenServer.cast(__MODULE__, {:remove_queue, queue})
 
@@ -74,6 +80,7 @@ defmodule PgQueue.Notifier do
     queues =
       (configured ++ PgQueue.Producer.running_queues())
       |> Enum.uniq_by(&to_string/1)
+      |> Enum.reject(&PgQueue.QueueManager.stopped?/1)
 
     state = %{
       queues: queues,
@@ -115,7 +122,11 @@ defmodule PgQueue.Notifier do
       |> Postgrex.Notifications.start_link()
 
     created = if state.discovery, do: [@queue_created_channel], else: []
-    channels = Map.keys(state.channels) ++ Map.keys(state.extension_channels) ++ created
+
+    channels =
+      Map.keys(state.channels) ++
+        Map.keys(state.extension_channels) ++ [@signal_channel | created]
+
     listens = Map.new(channels, fn channel -> {channel, listen(conn, channel)} end)
     Enum.each(state.queues, &nudge/1)
     schedule_refresh(state.refresh_interval)
@@ -193,6 +204,11 @@ defmodule PgQueue.Notifier do
 
   def handle_info({:notification, _pid, _ref, @queue_created_channel, queue}, state) do
     PgQueue.Discovery.queue_created(queue)
+    {:noreply, state}
+  end
+
+  def handle_info({:notification, _pid, _ref, @signal_channel, payload}, state) do
+    PgQueue.QueueManager.signal(payload)
     {:noreply, state}
   end
 

@@ -20,6 +20,22 @@ follows [Semantic Versioning](https://semver.org/).
   every node, with `queue_paused?/1` and `paused_queues/0` to inspect it. The
   pause is kept in a new `paused_queues` table, created at boot when missing
   or by running `PgQueue.Migration.install_pgmq/1` again.
+- `PgQueue.pause_all_queues/0` and `resume_all_queues/0` do the same for every
+  queue that exists at that moment, those created at runtime included.
+- `PgQueue.start_queue/2` runs a queue the config doesn't, with its own
+  `concurrency:` and other entry options, and `stop_queue/2` stops running
+  one once its running jobs finish. Both reach every node with `notify: true`,
+  at the commit when called in a transaction, or this node only with
+  `local_only: true`, and last until the node restarts.
+
+### Changed
+
+- Each configured queue now runs under a supervisor of its own, as queues
+  created at runtime do. One whose producer keeps crashing stops alone and is
+  started again within `queue_scan_interval`; its crashes no longer count
+  against the host's supervisor, so they no longer restart the host's tree.
+  `PgQueue.child_specs/0` returns one child for all the queues in place of a
+  `PgQueue.Producer` per configured queue.
 
 ### Fixed
 

@@ -87,7 +87,8 @@ defmodule PgQueue do
   once on every instance with `notify: true` when it was created through
   `PgQueue.Pgmq.create/1`. It stops the producer when the queue is dropped.
   A queue whose producer keeps crashing stops alone, without disturbing the
-  other queues, and the next scan starts it again. Whoever needs such a queue
+  other queues, and is started again within `queue_scan_interval`, configured
+  queues included. Whoever needs such a queue
   creates it; pgqueue creates no queue for a prefix entry, and a queue that
   matches no entry is not read.
 
@@ -101,6 +102,15 @@ defmodule PgQueue do
   `pause_queue/1` stops every instance from claiming a queue's jobs, and
   `resume_queue/1` lets them claim again. The pause is kept in the database,
   so it lasts across restarts and deploys until the queue is resumed.
+  `pause_all_queues/0` and `resume_all_queues/0` do so for every queue.
+
+  ## Starting and stopping queues
+
+  `start_queue/2` runs a queue the config doesn't, and `stop_queue/2` stops
+  running one, on every node with `notify: true` and on the calling node only
+  without it, or with `local_only: true`. Neither is stored: a node that
+  restarts runs the queues its config says. For a stop that must outlast a
+  deploy, use `pause_queue/1`.
 
   ## Scheduled jobs
 
@@ -124,13 +134,13 @@ defmodule PgQueue do
   alias PgQueue.Cron
   alias PgQueue.Initializer
   alias PgQueue.Job
+  alias PgQueue.LocalQueues
   alias PgQueue.Notifier
   alias PgQueue.Pause
   alias PgQueue.Pgmq
-  alias PgQueue.Producer
   alias PgQueue.Pruner
+  alias PgQueue.QueueManager
   alias PgQueue.Queues
-  alias PgQueue.RuntimeQueues
   alias PgQueue.Unique
   alias PgQueue.WorkerLog
 
@@ -733,6 +743,23 @@ defmodule PgQueue do
   @spec resume_queue(Pgmq.queue()) :: :ok
   defdelegate resume_queue(queue), to: Pause, as: :resume
 
+  @doc """
+  Pauses every queue, like `Oban.pause_all_queues/1`: `pause_queue/1` for each
+  queue in the database, those created at runtime included, in one statement.
+
+  It covers the queues that exist at that moment. One created later is not
+  paused. `resume_queue/1` can still resume a single queue afterwards.
+  """
+  @spec pause_all_queues() :: :ok
+  defdelegate pause_all_queues(), to: Pause, as: :pause_all
+
+  @doc """
+  Resumes every paused queue, as `resume_queue/1` does for one, whether
+  `pause_all_queues/0` or `pause_queue/1` paused it.
+  """
+  @spec resume_all_queues() :: :ok
+  defdelegate resume_all_queues(), to: Pause, as: :resume_all
+
   @doc "Whether `queue` is paused (`pause_queue/1`)."
   @spec queue_paused?(Pgmq.queue()) :: boolean()
   defdelegate queue_paused?(queue), to: Pause, as: :paused?
@@ -740,6 +767,85 @@ defmodule PgQueue do
   @doc "The names of the paused queues, sorted."
   @spec paused_queues() :: [String.t()]
   defdelegate paused_queues(), to: Pause, as: :list
+
+  # ── Starting and stopping ──
+
+  @doc """
+  Starts running `queue`, one the config doesn't run or one `stop_queue/2`
+  stopped, like `Oban.start_queue/2`. It is then polled, woken by the
+  notifier and pruned like a configured queue, until it is stopped or the
+  node restarts.
+
+      PgQueue.start_queue("imports", concurrency: 5)
+
+  With `notify: true` every node running pgqueue on this database starts it;
+  without it, only this node does.
+
+  With `notify: true` a call made in a transaction takes effect when it
+  commits, on this node too, and not at all if it rolls back, so a queue can be
+  created and started in one transaction. Outside a transaction it returns once
+  this node made the change. A start on this node only (`local_only: true`, or
+  without `notify: true`) is made at once, whatever becomes of the transaction,
+  and needs a queue whose creation is committed.
+
+  ## Options
+
+    * `:concurrency`, `:fifo`, `:poll_interval`, `:job_timeout` - as in a
+      `queues:` entry. One left out comes from the entry the config has for the
+      queue (exact or prefix), else is an entry's default (a concurrency of 1);
+    * `:local_only` - `true` starts the queue on this node only.
+
+  Returns:
+
+    * `:ok` - the queue runs here, or will once the transaction commits. If it
+      already did, its options stay as they were: stop it first to change them.
+      If it was still finishing its jobs after a stop, it carries on with the
+      options given;
+    * `{:error, :unknown_queue}` - pgmq has no such queue, and pgqueue creates
+      none the config doesn't name (`PgQueue.Pgmq.create/1` does);
+    * `{:error, :not_running}` - `child_specs/0`'s processes don't run on this
+      node, or run in a testing mode. Nothing was started anywhere;
+    * `{:error, :start_failed}` - the queue could not be started here. The
+      reason is logged, and it is tried again every `queue_scan_interval`.
+
+  Raises an `ArgumentError` for an invalid queue name or option.
+
+  The jobs of a queue the config doesn't name carry its name as a string.
+  Stop such a queue before dropping it: only a node with a prefix entry
+  notices that it is gone.
+  """
+  @spec start_queue(Pgmq.queue(), keyword()) ::
+          :ok | {:error, :unknown_queue | :not_running | :start_failed}
+  def start_queue(queue, opts \\ []), do: QueueManager.start_queue(queue, opts)
+
+  @doc """
+  Stops running `queue`, configured or not, like `Oban.stop_queue/2`. Nothing
+  more is claimed; the jobs already running finish, and are not waited for by
+  this call. The messages stay on the queue, and jobs can still be enqueued.
+
+  With `notify: true` every node stops it; without it, only this node does.
+
+  With `notify: true` a call made in a transaction takes effect when it
+  commits, on this node too, and not at all if it rolls back. Outside a
+  transaction it returns once this node made the change. A stop on this node
+  only (`local_only: true`, or without `notify: true`) is made at once,
+  whatever becomes of the transaction.
+
+  The queue stays stopped until `start_queue/2` or until the node restarts,
+  which goes back to the config. `pause_queue/1` lasts across restarts.
+
+  ## Options
+
+    * `:local_only` - `true` stops the queue on this node only. It needs no
+      database, unlike telling the other nodes.
+
+  Returns `:ok`, also for a queue that doesn't run here; one matching a prefix
+  entry is then not started when it appears. Returns `{:error, :not_running}`,
+  having stopped nothing anywhere, when `child_specs/0`'s processes don't run on
+  this node. Raises an `ArgumentError` for an invalid queue name or option.
+  """
+  @spec stop_queue(Pgmq.queue(), keyword()) :: :ok | {:error, :not_running}
+  def stop_queue(queue, opts \\ []), do: QueueManager.stop_queue(queue, opts)
 
   # ── Draining (synchronous processing; used by tests and maintenance) ──
 
@@ -877,11 +983,11 @@ defmodule PgQueue do
   @doc """
   Child specs for the queue subsystem: the task supervisor, plus — outside the
   `:inline` / `:manual` testing modes — the queue initializer, the producer
-  registry, each extension's children, the archive pruner, one producer per
-  configured queue, with `notify: true` the `PgQueue.Notifier`, with a
-  prefix entry `PgQueue.Discovery` and the supervisor of the queues created
-  at runtime, and with a `crontab` the `PgQueue.Cron` scheduler. Add them to
-  the host app's supervision tree after its repo.
+  registry, each extension's children, the archive pruner, the supervisor of
+  this node's queues (with a prefix entry, `PgQueue.Discovery` too), with
+  `notify: true` the `PgQueue.Notifier`, and with a `crontab` the
+  `PgQueue.Cron` scheduler. Add them to the host app's supervision tree after
+  its repo.
   """
   @spec child_specs() :: [Supervisor.child_spec() | {module(), keyword()}]
   def child_specs do
@@ -895,17 +1001,6 @@ defmodule PgQueue do
       config = Config.all()
       queues = Queues.parse!(config[:queues])
       queue_names = Enum.map(queues.exact, fn {queue, _opts} -> queue end)
-      discovery = queues.prefixes != []
-
-      producers =
-        for {queue, opts} <- queues.exact do
-          {Producer,
-           queue: queue,
-           concurrency: opts[:concurrency],
-           fifo: opts[:fifo],
-           poll_interval: opts[:poll_interval] || config[:poll_interval],
-           job_timeout: opts[:job_timeout] || config[:job_timeout]}
-        end
 
       pruner =
         {Pruner,
@@ -921,27 +1016,20 @@ defmodule PgQueue do
              queues: queue_names,
              throttle_ms: config[:notify_throttle_ms],
              extensions: config[:extensions],
-             discovery: discovery}
+             discovery: queues.prefixes != []}
           ]
         else
           []
         end
 
-      # Prefix entries: queues created at runtime, run by PgQueue.Discovery
-      # after the notifier and pruner it reports them to.
-      discovery_children =
-        if discovery do
-          [
-            {RuntimeQueues,
-             queues: queues,
-             scan_interval: config[:queue_scan_interval],
-             poll_interval: config[:poll_interval],
-             job_timeout: config[:job_timeout],
-             notify: config[:notify]}
-          ]
-        else
-          []
-        end
+      # Every queue this node runs.
+      local_queues =
+        {LocalQueues,
+         queues: queues,
+         scan_interval: config[:queue_scan_interval],
+         poll_interval: config[:poll_interval],
+         job_timeout: config[:job_timeout],
+         notify: config[:notify]}
 
       cron =
         if config[:crontab] != [],
@@ -961,9 +1049,12 @@ defmodule PgQueue do
       initializer = {Initializer, queues: queue_names}
 
       # Extension children start before the notifier that dispatches to them.
+      # The queues do too: under a host's `:rest_for_one`, a notifier that
+      # crashed would otherwise restart them, and lose which ones are stopped.
+      # Starting after them, it covers those that run.
       [initializer, {Registry, keys: :unique, name: PgQueue.Registry}] ++
         PgQueue.Extension.child_specs(config) ++
-        [pruner | producers] ++ notifier ++ discovery_children ++ cron
+        [pruner, local_queues] ++ notifier ++ cron
     end
   end
 
