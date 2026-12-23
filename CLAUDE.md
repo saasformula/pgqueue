@@ -4,7 +4,7 @@ Dependency-light background-job library (namespace `PgQueue.*`) backed by [pgmq]
 
 ## Adopting PgQueue in a Host App
 
-1. Add `{:pgqueue, "~> 0.2"}` (published on hex.pm) to the host app's `deps`.
+1. Add `{:pgqueue, "~> 0.3"}` (published on hex.pm) to the host app's `deps`.
 2. Configure it against the host's repo — via app env, NOT repo `start_link` opts (see the `PgQueue.Notifier` gotcha below):
 
        config :pgqueue, PgQueue,

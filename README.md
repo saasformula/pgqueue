@@ -70,7 +70,7 @@ install (100% pl/pgSQL, no `CREATE EXTENSION`).
 1. Add the dependency:
 
    ```elixir
-   {:pgqueue, "~> 0.2"}
+   {:pgqueue, "~> 0.3"}
    ```
 
 2. Configure it against the host's repo — **via app env, not repo

@@ -6,6 +6,8 @@ follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-23
+
 ### Added
 
 - `PgQueue.pause_queue/1` and `resume_queue/1` stop and restart claiming on
@@ -147,7 +149,8 @@ First release on hex.pm. Requires Elixir 1.18 or later.
   month.
 - Inline and manual test modes with `assert_enqueued` helpers.
 
-[Unreleased]: https://github.com/saasformula/pgqueue/compare/v0.2.1...HEAD
+[Unreleased]: https://github.com/saasformula/pgqueue/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/saasformula/pgqueue/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/saasformula/pgqueue/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/saasformula/pgqueue/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/saasformula/pgqueue/compare/v0.1.0...v0.1.1
