@@ -12,10 +12,11 @@ defmodule PgQueue.Unique do
 
   ## Options
 
-    * `:fields` - what the key is made of, among `:worker`, `:args`, `:meta`
-      and `:queue` (default `[:worker, :queue, :args]`). Uniqueness is always
-      within a queue, `:queue` or not: the key lives in the queue's tables.
-    * `:keys` - only these keys of `args` (and of `meta`, when it is one of
+    * `:fields` - what the key is made of, among `:worker`, `:args`,
+      `:metadata` (Oban's `:meta`) and `:queue` (default
+      `[:worker, :queue, :args]`). Uniqueness is always within a queue,
+      `:queue` or not: the key lives in the queue's tables.
+    * `:keys` - only these keys of `args` (and of `metadata`, when it is one of
       the fields); default all of them. A key a job lacks is left out of its
       key, not a wildcard.
     * `:states` - which other jobs count: `:incomplete`, the jobs still on
@@ -96,7 +97,7 @@ defmodule PgQueue.Unique do
 
   @typedoc "A job's unique options, normalized: what its key covers and which finished jobs count."
   @type t :: %{
-          fields: [:worker | :args | :meta],
+          fields: [:worker | :args | :metadata],
           keys: [String.t()],
           period: pos_integer() | :infinity,
           finished: [String.t()]
@@ -112,7 +113,11 @@ defmodule PgQueue.Unique do
 
   # The fields a key can cover, in the order it lists them. The queue's own
   # tables scope its keys, so `:queue` needs no place in them.
-  @key_fields [:worker, :args, :meta]
+  @key_fields [:worker, :args, :metadata]
+
+  # The name each field has in a key: the one the message stores it under, as
+  # `PgQueue.encode/1` writes it. Renaming one changes every key that covers it.
+  @stored_names %{worker: "worker", args: "args", metadata: "meta"}
 
   # Oban's job states: those of a job still on the queue, which the queue's
   # unique index cannot tell apart, and those of a finished one, with the
@@ -142,7 +147,7 @@ defmodule PgQueue.Unique do
   """
   @spec key(Job.t()) :: String.t()
   def key(%Job{unique: %{fields: fields, keys: keys}} = job) do
-    covered = Map.new(fields, &{Atom.to_string(&1), value(job, &1, keys)})
+    covered = Map.new(fields, &{@stored_names[&1], value(job, &1, keys)})
 
     :sha256
     |> :crypto.hash(canonical(covered))
@@ -151,10 +156,10 @@ defmodule PgQueue.Unique do
   end
 
   defp value(%Job{worker: worker}, :worker, _keys), do: to_string(worker)
-  defp value(%Job{} = job, field, []), do: Map.get(job, field) || %{}
+  defp value(%Job{} = job, field, []), do: Map.fetch!(job, field) || %{}
 
   defp value(%Job{} = job, field, keys) do
-    (Map.get(job, field) || %{})
+    (Map.fetch!(job, field) || %{})
     |> Map.new(fn {key, value} -> {to_string(key), value} end)
     |> Map.take(keys)
   end
@@ -239,11 +244,11 @@ defmodule PgQueue.Unique do
   defp fields!([_ | _] = fields) do
     if Enum.all?(fields, &(&1 in [:queue | @key_fields])),
       do: Enum.filter(@key_fields, &(&1 in fields)),
-      else: invalid!(:fields, "a list of :worker, :queue, :args and :meta", fields)
+      else: invalid!(:fields, "a list of :worker, :queue, :args and :metadata", fields)
   end
 
   defp fields!(fields),
-    do: invalid!(:fields, "a list of :worker, :queue, :args and :meta", fields)
+    do: invalid!(:fields, "a list of :worker, :queue, :args and :metadata", fields)
 
   defp keys!([], _fields), do: []
 
@@ -252,8 +257,8 @@ defmodule PgQueue.Unique do
       not Enum.all?(keys, &(is_atom(&1) or is_binary(&1))) ->
         invalid!(:keys, "a list of atoms or strings", keys)
 
-      :args not in fields and :meta not in fields ->
-        invalid!(:keys, "used with :args or :meta among the :fields", keys)
+      :args not in fields and :metadata not in fields ->
+        invalid!(:keys, "used with :args or :metadata among the :fields", keys)
 
       true ->
         keys |> Enum.map(&to_string/1) |> Enum.uniq()

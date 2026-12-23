@@ -147,7 +147,7 @@ defmodule PgQueue.Worker do
       ## Options
         * `:queue` - override the worker's default queue
         * `:max_attempts` - override the worker's default retry limit
-        * `:meta` - a metadata map stored alongside the args
+        * `:metadata` - a map stored alongside the args
         * `:schedule_in` - seconds to delay before the job becomes runnable
         * `:ack` - override the worker's acknowledgement, `:archive` or
           `:delete` or `:ignore` (see "Acknowledgement" in `PgQueue.Worker`)
@@ -163,7 +163,7 @@ defmodule PgQueue.Worker do
           worker: __MODULE__,
           args: args,
           max_attempts: Keyword.get(opts, :max_attempts, unquote(max_attempts)),
-          meta: Keyword.get(opts, :meta, %{}),
+          metadata: PgQueue.Worker.fetch_metadata!(opts),
           schedule_in: Keyword.get(opts, :schedule_in),
           ack: ack,
           unique: PgQueue.Unique.__resolve__(Keyword.fetch(opts, :unique), @__unique__, ack)
@@ -189,6 +189,18 @@ defmodule PgQueue.Worker do
   def validate_ack!(ack) do
     raise ArgumentError,
           "PgQueue: :ack must be :archive, :delete or :ignore, got: #{inspect(ack)}"
+  end
+
+  # `new/2` ignores options it doesn't know, so a call still passing the option
+  # under its former name, `:meta`, would lose its map without a word.
+  @doc false
+  @spec fetch_metadata!(keyword()) :: map()
+  def fetch_metadata!(opts) do
+    if Keyword.has_key?(opts, :meta) do
+      raise ArgumentError, "PgQueue: the :meta option is now :metadata"
+    end
+
+    Keyword.get(opts, :metadata, %{})
   end
 
   @doc """

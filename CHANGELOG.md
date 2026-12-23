@@ -16,6 +16,11 @@ follows [Semantic Versioning](https://semver.org/).
   when it is created. Queues created by an earlier version get theirs at
   the next boot, or without holding their writes from a migration calling
   `PgQueue.Migration.up_unique_indexes/1` with `concurrently: true`.
+
+## [0.3.0] - 2026-12-23
+
+### Added
+
 - `PgQueue.pause_queue/1` and `resume_queue/1` stop and restart claiming on
   every node, with `queue_paused?/1` and `paused_queues/0` to inspect it. The
   pause is kept in a new `paused_queues` table, created at boot when missing
@@ -30,6 +35,14 @@ follows [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- **Breaking:** `meta` is now `metadata`: the `PgQueue.Job` field, the option
+  of `new/2` and of a `crontab:` entry, the `PgQueue.Chain` source
+  (`by: [metadata: :source_id]`), and the outcome in what
+  `PgQueue.Pgmq.archived/1` and `archived_matching/3` return. The former name
+  raises as an option or a source. Messages still store both under `"meta"`
+  and `"__pgqueue_meta"`, so jobs already queued or archived need no
+  migration, nodes on both versions can share a queue, and a pattern given to
+  `queued_matching/3` or `archived_matching/3` keeps `"meta"`.
 - Each configured queue now runs under a supervisor of its own, as queues
   created at runtime do. One whose producer keeps crashing stops alone and is
   started again within `queue_scan_interval`; its crashes no longer count
@@ -147,7 +160,8 @@ First release on hex.pm. Requires Elixir 1.18 or later.
   month.
 - Inline and manual test modes with `assert_enqueued` helpers.
 
-[Unreleased]: https://github.com/saasformula/pgqueue/compare/v0.2.1...HEAD
+[Unreleased]: https://github.com/saasformula/pgqueue/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/saasformula/pgqueue/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/saasformula/pgqueue/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/saasformula/pgqueue/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/saasformula/pgqueue/compare/v0.1.0...v0.1.1

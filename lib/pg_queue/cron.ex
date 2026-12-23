@@ -17,9 +17,9 @@ defmodule PgQueue.Cron do
   An entry is `{expression, worker}` or `{expression, worker, opts}`: a cron
   expression (see `PgQueue.Cron.Expression` for the syntax) and a
   `PgQueue.Worker`. `opts` takes `:args` (a map, default `%{}`) plus the
-  `new/2` options `:queue`, `:max_attempts`, `:meta` and `:ack`, which shape
-  its jobs. Each job carries `cron: true` and `cron_expr: expression` in its
-  meta.
+  `new/2` options `:queue`, `:max_attempts`, `:metadata` and `:ack`, which
+  shape its jobs. Each job carries `cron: true` and `cron_expr: expression` in
+  its metadata.
 
   `timezone` (default `"Etc/UTC"`) is the zone the expressions are read in.
   Any other zone needs a time zone database (`config :elixir,
@@ -75,7 +75,7 @@ defmodule PgQueue.Cron do
   alias PgQueue.Queues
 
   # The `new/2` options an entry may set besides `:args`.
-  @job_opts [:queue, :max_attempts, :meta, :ack]
+  @job_opts [:queue, :max_attempts, :metadata, :ack]
 
   @table "cron_enqueuing"
 
@@ -289,9 +289,9 @@ defmodule PgQueue.Cron do
           opts:
             Keyword.update(
               job_opts,
-              :meta,
-              cron_meta(schedule),
-              &Map.merge(cron_meta(schedule), &1)
+              :metadata,
+              cron_metadata(schedule),
+              &Map.merge(cron_metadata(schedule), &1)
             )
         }
 
@@ -308,7 +308,7 @@ defmodule PgQueue.Cron do
             "expected {expression, worker} or {expression, worker, opts}"
   end
 
-  defp cron_meta(schedule), do: %{cron: true, cron_expr: schedule}
+  defp cron_metadata(schedule), do: %{cron: true, cron_expr: schedule}
 
   # What tells one entry's runs apart in the table, the same on every node.
   defp key(schedule, worker, args) when args == %{}, do: "#{inspect(worker)} #{schedule}"

@@ -51,7 +51,7 @@ defmodule PgQueue.PoisonMessageTest do
       Pgmq.make_all_visible(@queue)
       assert %{discarded: 1} = PgQueue.drain_queue(@queue)
 
-      assert [%{status: "discarded", meta: %{"reason" => reason}}] = Pgmq.archived(@queue)
+      assert [%{status: "discarded", metadata: %{"reason" => reason}}] = Pgmq.archived(@queue)
       assert reason =~ "unknown_worker"
       assert reason =~ @unknown_worker
     end
@@ -63,7 +63,7 @@ defmodule PgQueue.PoisonMessageTest do
 
       assert %{discarded: 1} = PgQueue.drain_queue(@queue)
 
-      assert [%{status: "discarded", meta: %{"reason" => reason}}] = Pgmq.archived(@queue)
+      assert [%{status: "discarded", metadata: %{"reason" => reason}}] = Pgmq.archived(@queue)
       assert reason =~ "undecodable"
     end
   end
@@ -105,10 +105,12 @@ defmodule PgQueue.PoisonMessageTest do
       # applied, so by now every earlier message is archived.
       archived = Map.new(Pgmq.archived(@queue), &{&1.msg_id, &1})
 
-      assert %{status: "discarded", meta: %{"reason" => unknown_reason}} = archived[unknown_id]
+      assert %{status: "discarded", metadata: %{"reason" => unknown_reason}} =
+               archived[unknown_id]
+
       assert unknown_reason =~ "unknown_worker"
 
-      assert %{status: "discarded", meta: %{"reason" => malformed_reason}} =
+      assert %{status: "discarded", metadata: %{"reason" => malformed_reason}} =
                archived[malformed_id]
 
       assert malformed_reason =~ "undecodable"

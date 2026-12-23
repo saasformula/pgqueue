@@ -74,7 +74,7 @@ install (100% pl/pgSQL, no `CREATE EXTENSION`).
 1. Add the dependency:
 
    ```elixir
-   {:pgqueue, "~> 0.2"}
+   {:pgqueue, "~> 0.3"}
    ```
 
 2. Configure it against the host's repo — **via app env, not repo
@@ -267,7 +267,7 @@ MyApp.SyncJob.new(%{account_id: 42}, unique: [keys: [:account_id], period: 300])
 `PgQueue.insert/2` then returns `{:ok, job}` with `conflict?: true` and the
 `id` of the job holding the key, and `PgQueue.insert_all/2` checks each unique
 job the same way, one at a time between the batches of the others. The options are Oban's: `fields` (`:worker`,
-`:args`, `:meta`), `keys`, `period` (seconds, `{n, :hour}` or `:infinity`),
+`:args`, and `:metadata` for Oban's `:meta`), `keys`, `period` (seconds, `{n, :hour}` or `:infinity`),
 `states` (`:incomplete`, `:successful` — the default — or `:all`) and
 `timestamp: :inserted_at`. Two things differ:
 
@@ -356,11 +356,11 @@ config :pgqueue, PgQueue,
 
 An entry is `{expression, worker}` or `{expression, worker, opts}`, where
 `opts` takes `:args` plus the worker's `new/2` options (`:queue`,
-`:max_attempts`, `:meta`, `:ack`). Expressions have crontab(5)'s five fields
+`:max_attempts`, `:metadata`, `:ack`). Expressions have crontab(5)'s five fields
 (names, ranges, steps and lists, and the `@hourly`-style nicknames; see
 `PgQueue.Cron.Expression`) and are read in `timezone` (default `"Etc/UTC"`;
 any other zone needs a time zone database). Each job carries `cron: true`
-and `cron_expr` in its meta.
+and `cron_expr` in its metadata.
 
 Every node runs the scheduler. For each due entry it claims the minute in
 the `cron_enqueuing` table (one row per entry name, created by

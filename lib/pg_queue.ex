@@ -219,13 +219,13 @@ defmodule PgQueue do
     end
   end
 
-  # Normalize args/meta to string keys up front so a worker sees the same
+  # Normalize args/metadata to string keys up front so a worker sees the same
   # shape whether it runs inline (in-memory) or after a JSON/jsonb round-trip
   # through the queue — matching how Oban stringifies args at build time. The
   # queue is checked again here: a job need not come from a worker's `new/2`.
   defp normalize(%Job{} = job) do
     Queues.validate_name!(job.queue)
-    %{job | args: json_normalize(job.args), meta: json_normalize(job.meta)}
+    %{job | args: json_normalize(job.args), metadata: json_normalize(job.metadata)}
   end
 
   @doc """
@@ -496,8 +496,8 @@ defmodule PgQueue do
   # mirroring Oban's `[:oban, :job, ...]` events — and records a non-ok
   # result in `worker_logs` once perform/1 has returned.
   defp perform(%Job{worker: worker} = job) do
-    meta = %{job: job, worker: worker, queue: job.queue, attempt: job.attempt}
-    start = emit_start(meta)
+    metadata = %{job: job, worker: worker, queue: job.queue, attempt: job.attempt}
+    start = emit_start(metadata)
 
     {raw, outcome} =
       try do
@@ -505,49 +505,49 @@ defmodule PgQueue do
         {result, resolve_perform(result, worker)}
       rescue
         exception ->
-          job_exception(meta, start, :error, exception, __STACKTRACE__)
+          job_exception(metadata, start, :error, exception, __STACKTRACE__)
       catch
         kind, reason ->
-          job_exception(meta, start, kind, reason, __STACKTRACE__)
+          job_exception(metadata, start, kind, reason, __STACKTRACE__)
       end
 
-    emit_stop(meta, start, raw, outcome)
+    emit_stop(metadata, start, raw, outcome)
     WorkerLog.record(job, raw)
     outcome
   end
 
-  defp emit_start(meta) do
+  defp emit_start(metadata) do
     start = System.monotonic_time()
 
     :telemetry.execute(
       [:pgqueue, :job, :start],
       %{system_time: System.system_time(), monotonic_time: start},
-      meta
+      metadata
     )
 
     start
   end
 
   # A raise / exit / throw already emitted `:exception` (job_exception/5).
-  defp emit_stop(_meta, _start, {:exception, _kind, _reason}, _outcome), do: :ok
+  defp emit_stop(_metadata, _start, {:exception, _kind, _reason}, _outcome), do: :ok
 
-  defp emit_stop(meta, start, raw, outcome) do
+  defp emit_stop(metadata, start, raw, outcome) do
     stop = System.monotonic_time()
 
     :telemetry.execute(
       [:pgqueue, :job, :stop],
       %{duration: stop - start, monotonic_time: stop},
-      Map.merge(meta, %{result_kind: elem(outcome, 0), result: raw, state: state_of(outcome)})
+      Map.merge(metadata, %{result_kind: elem(outcome, 0), result: raw, state: state_of(outcome)})
     )
   end
 
-  defp job_exception(meta, start, kind, reason, stacktrace) do
+  defp job_exception(metadata, start, kind, reason, stacktrace) do
     stop = System.monotonic_time()
 
     :telemetry.execute(
       [:pgqueue, :job, :exception],
       %{duration: stop - start, monotonic_time: stop},
-      Map.merge(meta, %{
+      Map.merge(metadata, %{
         kind: kind,
         reason: reason,
         stacktrace: stacktrace,
@@ -555,7 +555,7 @@ defmodule PgQueue do
       })
     )
 
-    {{:exception, kind, reason}, {:error, crash(meta.worker, kind, reason, stacktrace)}}
+    {{:exception, kind, reason}, {:error, crash(metadata.worker, kind, reason, stacktrace)}}
   end
 
   # Oban-style job state the outcome leads to (before retry bookkeeping).
@@ -696,15 +696,16 @@ defmodule PgQueue do
   # Archiving and deleting are no-ops on a message already gone (an extension
   # archived it, or the producer's :DOWN fallback re-applies an outcome), so
   # the first acknowledgement stands.
-  defp acknowledge(_queue, %Job{ack: :ignore}, _status, _meta), do: :ok
+  defp acknowledge(_queue, %Job{ack: :ignore}, _status, _metadata), do: :ok
 
-  defp acknowledge(queue, %Job{ack: :delete} = job, _status, _meta),
+  defp acknowledge(queue, %Job{ack: :delete} = job, _status, _metadata),
     do: Pgmq.delete(queue, job.id, same_message(job.enqueued_at))
 
-  defp acknowledge(queue, %Job{} = job, status, meta), do: archive(queue, job, status, meta)
+  defp acknowledge(queue, %Job{} = job, status, metadata),
+    do: archive(queue, job, status, metadata)
 
-  defp archive(queue, %Job{} = job, status, meta),
-    do: Pgmq.archive(queue, job.id, status, meta, same_message(job.enqueued_at))
+  defp archive(queue, %Job{} = job, status, metadata),
+    do: Pgmq.archive(queue, job.id, status, metadata, same_message(job.enqueued_at))
 
   # An outcome is applied to the message that was claimed, told by its
   # `enqueued_at` as well as its `msg_id`: a queue dropped and created again
@@ -914,10 +915,10 @@ defmodule PgQueue do
 
   @doc """
   The pgmq message payload for `job` — what `insert/1` sends: its worker,
-  args, `max_attempts` and meta, plus `"ack" => "delete"` for a job that is
-  deleted rather than archived when it finishes (the default, `:archive`,
-  is left out, so such payloads are unchanged). For extensions that enqueue
-  jobs themselves.
+  args, `max_attempts` and metadata (under `"meta"`), plus `"ack" => "delete"`
+  for a job that is deleted rather than archived when it finishes (the
+  default, `:archive`, is left out, so such payloads are unchanged). For
+  extensions that enqueue jobs themselves.
   """
   @spec encode(Job.t()) :: map()
   def encode(%Job{} = job) do
@@ -926,7 +927,7 @@ defmodule PgQueue do
         "worker" => to_string(job.worker),
         "args" => job.args,
         "max_attempts" => job.max_attempts,
-        "meta" => job.meta || %{}
+        "meta" => job.metadata || %{}
       },
       job.ack
     )
@@ -957,7 +958,7 @@ defmodule PgQueue do
       attempt: read_ct,
       enqueued_at: enqueued_at,
       ack: to_ack(message["ack"]),
-      meta: message["meta"] || %{}
+      metadata: message["meta"] || %{}
     }
   end
 

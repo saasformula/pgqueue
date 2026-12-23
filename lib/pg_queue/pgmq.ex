@@ -21,10 +21,10 @@ defmodule PgQueue.Pgmq do
       grouped reads (`pgmq.read_grouped_head`, one in-flight message per
       `x-pgmq-group`) and the supporting headers index;
     * `delete/2` — `pgmq.delete`;
-    * `archive/4` — stamps the Oban-style terminal `status` and `meta` onto the
-      message and moves it with `pgmq.archive`, in one statement. pgmq's archive
-      table has no such columns, so the outcome is carried inside the message
-      JSON (under reserved keys) and read back by `archived/1`;
+    * `archive/4` — stamps the Oban-style terminal `status` and `metadata` onto
+      the message and moves it with `pgmq.archive`, in one statement. pgmq's
+      archive table has no such columns, so the outcome is carried inside the
+      message JSON (under reserved keys) and read back by `archived/1`;
     * `set_vt/3` / `snooze/3` — `pgmq.set_vt` (snooze also rolls back the `read_ct`
       the claim added, since pgmq has no snooze primitive);
     * `purge/1` / `metrics/1` — `pgmq.purge_queue` / `pgmq.metrics`;
@@ -69,9 +69,10 @@ defmodule PgQueue.Pgmq do
 
   # Reserved message keys carrying the Oban-style terminal state that pgmq's
   # archive table can't hold on its own. Stamped by `archive/4`, read by
-  # `archived/1`, and stripped back out so the job payload stays clean.
+  # `archived/1`, and stripped back out so the job payload stays clean. Stored
+  # data, read by other tools too: renaming one orphans what is already stamped.
   @status_key "__pgqueue_status"
-  @meta_key "__pgqueue_meta"
+  @metadata_key "__pgqueue_meta"
 
   # `create/1` announces each queue here, for `PgQueue.Discovery`.
   @queue_created_channel "pgqueue.queue_created"
@@ -562,11 +563,11 @@ defmodule PgQueue.Pgmq do
 
   @doc """
   Archives a message with a terminal `status` (`"completed"`, `"cancelled"` or
-  `"discarded"`) and a `meta` map. Wraps `pgmq.archive`, and stamps the status
-  and meta onto the message JSON (pgmq's archive table has no columns for them),
-  so `archived/1` can report the outcome. Both happen in one statement: a caller
-  killed at any point leaves the message either on the queue or archived with
-  its outcome.
+  `"discarded"`) and a `metadata` map. Wraps `pgmq.archive`, and stamps the
+  status and metadata onto the message JSON (pgmq's archive table has no columns
+  for them), so `archived/1` can report the outcome. Both happen in one
+  statement: a caller killed at any point leaves the message either on the queue
+  or archived with its outcome.
 
   The stamp only lands when the message has no status yet — first stamp
   wins. So when a job is archived externally (e.g. an extension cancelling a
@@ -576,9 +577,9 @@ defmodule PgQueue.Pgmq do
   when it was already gone). Takes `:enqueued_at` (see `delete/3`).
   """
   @spec archive(queue(), integer(), String.t(), map(), keyword()) :: boolean()
-  def archive(queue, msg_id, status, meta \\ %{}, opts \\ []) do
+  def archive(queue, msg_id, status, metadata \\ %{}, opts \\ []) do
     name = to_string(queue)
-    stamp = %{@status_key => status, @meta_key => meta}
+    stamp = %{@status_key => status, @metadata_key => metadata}
     {same_message, params} = same_message(opts, [name, msg_id, stamp])
 
     # The message is stamped on the queue and moved from there: `pgmq.archive`
@@ -860,8 +861,8 @@ defmodule PgQueue.Pgmq do
 
   @doc """
   Archived messages on `queue` whose JSON contains `match` (jsonb `@>`
-  containment), FIFO by `msg_id`, with the terminal status/meta popped out as in
-  `archived/1`.
+  containment), FIFO by `msg_id`, with the terminal status/metadata popped out
+  as in `archived/1`.
 
   ## Options
     * `:before` - only messages with `msg_id` lower than this
@@ -948,13 +949,13 @@ defmodule PgQueue.Pgmq do
   end
 
   defp row_to_archived([msg_id, read_ct, message, archived_at]) do
-    {status, meta, payload} = pop_status(message)
+    {status, metadata, payload} = pop_status(message)
 
     %{
       msg_id: msg_id,
       read_ct: read_ct,
       status: status,
-      meta: meta,
+      metadata: metadata,
       message: payload,
       archived_at: archived_at
     }
@@ -962,8 +963,8 @@ defmodule PgQueue.Pgmq do
 
   defp pop_status(message) when is_map(message) do
     status = Map.get(message, @status_key)
-    meta = Map.get(message, @meta_key, %{})
-    {status, meta, Map.drop(message, [@status_key, @meta_key])}
+    metadata = Map.get(message, @metadata_key, %{})
+    {status, metadata, Map.drop(message, [@status_key, @metadata_key])}
   end
 
   # ── Helpers ──

@@ -178,8 +178,8 @@ defmodule PgQueue.UniqueTest do
     test "fields leave out :queue, which a queue's own tables scope, and keys become strings" do
       assert %{fields: []} = Unique.normalize!(fields: [:queue])
 
-      assert %{fields: [:worker, :meta], keys: ["account_id"]} =
-               Unique.normalize!(fields: [:meta, :worker], keys: [:account_id, "account_id"])
+      assert %{fields: [:worker, :metadata], keys: ["account_id"]} =
+               Unique.normalize!(fields: [:metadata, :worker], keys: [:account_id, "account_id"])
     end
 
     test "invalid options raise" do
@@ -194,6 +194,7 @@ defmodule PgQueue.UniqueTest do
             [timestamp: :scheduled_at],
             [fields: [:worker], keys: [:id]],
             [fields: [:args, :tenant]],
+            [fields: [:args, :meta]],
             [fields: []],
             :yes
           ] do
@@ -273,18 +274,18 @@ defmodule PgQueue.UniqueTest do
       assert key =~ ~r/\A[0-9a-f]{32}\z/
     end
 
-    test "changes with the args and the worker, and with the meta only when it covers it" do
+    test "changes with the args and the worker, and with the metadata only when it covers it" do
       key = Unique.key(SuccessfulWorker.new(%{id: 1}))
 
       refute key == Unique.key(SuccessfulWorker.new(%{id: 2}))
       refute key == Unique.key(SuccessfulWorker.new(%{id: 1}, unique: [fields: [:worker]]))
       refute key == Unique.key(AllWorker.new(%{id: 1}))
-      assert key == Unique.key(SuccessfulWorker.new(%{id: 1}, meta: %{trace: "a"}))
+      assert key == Unique.key(SuccessfulWorker.new(%{id: 1}, metadata: %{trace: "a"}))
 
-      with_meta = [unique: [fields: [:worker, :args, :meta]]]
+      covered = [unique: [fields: [:worker, :args, :metadata]]]
 
-      refute Unique.key(SuccessfulWorker.new(%{id: 1}, [meta: %{trace: "a"}] ++ with_meta)) ==
-               Unique.key(SuccessfulWorker.new(%{id: 1}, [meta: %{trace: "b"}] ++ with_meta))
+      refute Unique.key(SuccessfulWorker.new(%{id: 1}, [metadata: %{trace: "a"}] ++ covered)) ==
+               Unique.key(SuccessfulWorker.new(%{id: 1}, [metadata: %{trace: "b"}] ++ covered))
     end
 
     test "covers only the args in :keys, and tells a missing one apart" do
@@ -308,6 +309,12 @@ defmodule PgQueue.UniqueTest do
       # {"args":{"at":{"a":null,"z":1.5},"id":1,"tags":["a","b"]},"worker":"Elixir.Some.Worker"}
       assert Unique.key(job) == "7038264399133b3bcf1ea924f6c7620a"
       assert Unique.key(%{job | worker: Some.Worker}) == Unique.key(job)
+
+      # Of {"meta":{"trace":"a"},"worker":"Elixir.Some.Worker"}: a key names
+      # the metadata as the message does.
+      unique = Unique.normalize!(fields: [:worker, :metadata])
+      job = %{job | metadata: %{"trace" => "a"}, unique: unique}
+      assert Unique.key(job) == "9d4a4066129edd2eeeeb16d9046a08ad"
     end
   end
 
