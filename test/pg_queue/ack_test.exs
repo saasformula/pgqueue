@@ -245,6 +245,89 @@ defmodule PgQueue.AckTest do
     end
   end
 
+  describe "Pgmq.archive/5" do
+    test "never archives a message without its outcome" do
+      {:ok, msg_id} = Pgmq.send(@queue, %{"n" => 1})
+
+      # A job's process can be killed after any statement. An archive that
+      # drops updates stands in for a kill right after the message moved:
+      # an outcome written by a later statement is lost.
+      TestRepo.query!("CREATE RULE lost AS ON UPDATE TO pgmq.a_acks DO INSTEAD NOTHING")
+
+      assert Pgmq.archive(@queue, msg_id, "discarded", %{reason: "boom"}) == true
+
+      assert [
+               %{
+                 msg_id: ^msg_id,
+                 status: "discarded",
+                 meta: %{"reason" => "boom"},
+                 message: message
+               }
+             ] =
+               Pgmq.archived(@queue)
+
+      assert message == %{"n" => 1}
+      assert Pgmq.list(@queue) == []
+    end
+
+    test "says whether it moved the message, and the first outcome stands" do
+      {:ok, msg_id} = Pgmq.send(@queue, %{"n" => 1})
+
+      assert Pgmq.archive(@queue, msg_id, "completed", %{by: "first"}) == true
+      assert Pgmq.archive(@queue, msg_id, "discarded", %{by: "second"}) == false
+
+      assert [%{status: "completed", meta: %{"by" => "first"}}] = Pgmq.archived(@queue)
+      assert Pgmq.archive(@queue, msg_id + 1, "completed") == false
+    end
+
+    test "keeps an outcome the queued message already carries" do
+      {:ok, msg_id} = Pgmq.send(@queue, %{"n" => 1, "__pgqueue_status" => "cancelled"})
+
+      assert Pgmq.archive(@queue, msg_id, "completed") == true
+      assert [%{msg_id: ^msg_id, status: "cancelled"}] = Pgmq.archived(@queue)
+    end
+
+    test "gives a message archived elsewhere without an outcome this one" do
+      {:ok, msg_id} = Pgmq.send(@queue, %{"n" => 1})
+      TestRepo.query!("SELECT pgmq.archive('acks', $1::bigint)", [msg_id])
+      assert [%{status: nil}] = Pgmq.archived(@queue)
+
+      assert Pgmq.archive(@queue, msg_id, "cancelled", %{reason: "late"}) == false
+
+      assert [%{msg_id: ^msg_id, status: "cancelled", meta: %{"reason" => "late"}}] =
+               Pgmq.archived(@queue)
+    end
+
+    test "given :enqueued_at, touches only the message enqueued then" do
+      {:ok, msg_id} = Pgmq.send(@queue, %{"n" => 1})
+      [%{enqueued_at: enqueued_at}] = Pgmq.list(@queue)
+      other = DateTime.add(enqueued_at, -1)
+
+      assert Pgmq.archive(@queue, msg_id, "completed", %{}, enqueued_at: other) == false
+      assert [%{msg_id: ^msg_id, message: message}] = Pgmq.list(@queue)
+      assert message == %{"n" => 1}
+      assert Pgmq.archived(@queue) == []
+
+      # Nor does it stamp one archived elsewhere.
+      TestRepo.query!("SELECT pgmq.archive('acks', $1::bigint)", [msg_id])
+      assert Pgmq.archive(@queue, msg_id, "completed", %{}, enqueued_at: other) == false
+      assert [%{status: nil}] = Pgmq.archived(@queue)
+
+      {:ok, next} = Pgmq.send(@queue, %{"n" => 2})
+      [%{enqueued_at: enqueued_at}] = Pgmq.list(@queue)
+      assert Pgmq.archive(@queue, next, "completed", %{}, enqueued_at: enqueued_at) == true
+      assert %{status: "completed"} = Enum.find(Pgmq.archived(@queue), &(&1.msg_id == next))
+    end
+
+    test "raises on a missing queue" do
+      for opts <- [[], [enqueued_at: DateTime.utc_now()]] do
+        assert_raise Postgrex.Error, ~r/undefined_table/, fn ->
+          Pgmq.archive(:acks_missing, 1, "completed", %{}, opts)
+        end
+      end
+    end
+  end
+
   describe "the per-job :ack option" do
     test "makes a job on an archiving worker delete" do
       {:ok, _job} = enqueue(ArchiveWorker.new(%{outcome: "ok"}, ack: :delete))
