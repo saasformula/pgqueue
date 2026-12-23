@@ -68,6 +68,16 @@ defmodule PgQueue do
   repo. `PgQueue.Migration` installs pgmq, which keeps every queue's tables in
   its own `pgmq` schema.
 
+  ## Queue names
+
+  A queue's name, an atom or a string, is a lowercase letter followed by
+  lowercase letters, digits and `_`, 47 characters at most
+  (`PgQueue.Pgmq.valid_name?/1`). pgmq itself accepts others, such as
+  `"My_Queue"` or `"my-queue"`, but pgqueue could not acknowledge their jobs,
+  which would run again and again. An entry with such a name or `:prefix`
+  raises an `ArgumentError` when the queues are started, and so does building
+  or inserting a job for such a queue.
+
   ## Queues created at runtime
 
   An entry with a `:prefix` option is a prefix entry: it covers every queue
@@ -88,7 +98,8 @@ defmodule PgQueue do
   once on every instance with `notify: true` when it was created through
   `PgQueue.Pgmq.create/1`. It stops the producer when the queue is dropped.
   A queue whose producer keeps crashing stops alone, without disturbing the
-  other queues, and the next scan starts it again. Whoever needs such a queue
+  other queues, and is started again within `queue_scan_interval`, configured
+  queues included. Whoever needs such a queue
   creates it; pgqueue creates no queue for a prefix entry, and a queue that
   matches no entry is not read.
 
@@ -96,6 +107,21 @@ defmodule PgQueue do
   cheaper with `notify: true` and a long `poll_interval` on the prefix entry.
   Total concurrency grows with the number of matching queues, all on one repo
   pool.
+
+  ## Pausing queues
+
+  `pause_queue/1` stops every instance from claiming a queue's jobs, and
+  `resume_queue/1` lets them claim again. The pause is kept in the database,
+  so it lasts across restarts and deploys until the queue is resumed.
+  `pause_all_queues/0` and `resume_all_queues/0` do so for every queue.
+
+  ## Starting and stopping queues
+
+  `start_queue/2` runs a queue the config doesn't, and `stop_queue/2` stops
+  running one, on every node with `notify: true` and on the calling node only
+  without it, or with `local_only: true`. Neither is stored: a node that
+  restarts runs the queues its config says. For a stop that must outlast a
+  deploy, use `pause_queue/1`.
 
   ## Scheduled jobs
 
@@ -120,12 +146,13 @@ defmodule PgQueue do
   alias PgQueue.Heartbeat
   alias PgQueue.Initializer
   alias PgQueue.Job
+  alias PgQueue.LocalQueues
   alias PgQueue.Notifier
+  alias PgQueue.Pause
   alias PgQueue.Pgmq
-  alias PgQueue.Producer
   alias PgQueue.Pruner
+  alias PgQueue.QueueManager
   alias PgQueue.Queues
-  alias PgQueue.RuntimeQueues
   alias PgQueue.WorkerLog
 
   # Process-dictionary key for the per-process testing-mode override set by
@@ -143,6 +170,10 @@ defmodule PgQueue do
     * `:inline` — runs the job synchronously now (raising on failure), like Oban;
     * `:manual` — only inserts the job, so a test can assert it was enqueued;
     * otherwise — inserts the job for a running producer to pick up.
+
+  Raises an `ArgumentError`, in every mode, when the job's queue has an
+  invalid name (see "Queue names" above); `insert_all/2` then enqueues none of
+  its jobs.
 
   ## Options
     * `:schedule_in` - seconds to delay before the job becomes visible. Takes
@@ -190,9 +221,45 @@ defmodule PgQueue do
 
   # Normalize args/meta to string keys up front so a worker sees the same
   # shape whether it runs inline (in-memory) or after a JSON/jsonb round-trip
-  # through the queue — matching how Oban stringifies args at build time.
-  defp normalize(%Job{} = job),
-    do: %{job | args: json_normalize(job.args), meta: json_normalize(job.meta)}
+  # through the queue — matching how Oban stringifies args at build time. The
+  # queue is checked again here: a job need not come from a worker's `new/2`.
+  defp normalize(%Job{} = job) do
+    Queues.validate_name!(job.queue)
+    %{job | args: json_normalize(job.args), meta: json_normalize(job.meta)}
+  end
+
+  @doc """
+  Adds a step named `name` to `multi` that enqueues `job` — a `PgQueue.Job`,
+  or a function of the changes so far returning one — like `insert/2`. The
+  step's result is the enqueued job, and the job commits or rolls back with
+  the rest of the multi.
+  """
+  @spec insert(Ecto.Multi.t(), term(), Job.t() | (map() -> Job.t()), keyword()) ::
+          Ecto.Multi.t()
+  def insert(%Ecto.Multi{} = multi, name, job_or_fun, opts \\ []) do
+    Ecto.Multi.run(multi, name, fn _repo, changes ->
+      resolve(job_or_fun, changes)
+      |> insert(opts)
+    end)
+  end
+
+  @doc """
+  Adds a step named `name` to `multi` that enqueues `jobs` — a list, or a
+  function of the changes so far returning one — like `insert_all/2`. The
+  step's result is the list of enqueued jobs.
+  """
+  @spec insert_all(Ecto.Multi.t(), term(), [Job.t()] | (map() -> [Job.t()]), keyword()) ::
+          Ecto.Multi.t()
+  def insert_all(%Ecto.Multi{} = multi, name, jobs_or_fun, opts \\ []) do
+    Ecto.Multi.run(multi, name, fn _repo, changes ->
+      resolve(jobs_or_fun, changes)
+      |> insert_all(opts)
+      |> then(&{:ok, &1})
+    end)
+  end
+
+  defp resolve(fun, changes) when is_function(fun, 1), do: fun.(changes)
+  defp resolve(value, _changes), do: value
 
   defp json_normalize(map) when is_map(map), do: Jason.decode!(Jason.encode!(map))
 
@@ -380,7 +447,10 @@ defmodule PgQueue do
   decoded (its `worker` is still a string) fails with
   `{:error, {:unknown_worker, name}}`: it retries with backoff — during a
   rolling deploy a newer node that has the module can claim it meanwhile — and
-  a worker that no longer exists anywhere discards after `max_attempts`.
+  a worker that no longer exists anywhere discards after `max_attempts`. A job
+  whose stored ack mode is not recognized decodes with `ack: :invalid` and
+  fails with `{:error, {:unknown_ack, :invalid}}` the same way, instead of
+  running under acknowledgement semantics this node cannot honor.
   """
   @spec run_job(Job.t()) ::
           {:ok, term()}
@@ -391,6 +461,11 @@ defmodule PgQueue do
   def run_job(%Job{worker: worker}) when is_binary(worker) do
     Logger.warning("PgQueue: unknown worker #{worker} (module not loaded on this node)")
     {:error, {:unknown_worker, worker}}
+  end
+
+  def run_job(%Job{worker: worker, ack: :invalid}) do
+    Logger.warning("PgQueue: invalid ack mode set on worker #{worker}")
+    {:error, {:unknown_ack, :invalid}}
   end
 
   def run_job(%Job{worker: worker} = job) do
@@ -622,6 +697,140 @@ defmodule PgQueue do
   defp same_message(%DateTime{} = enqueued_at), do: [enqueued_at: enqueued_at]
   defp same_message(_unknown), do: []
 
+  # ── Pausing ──
+
+  @doc """
+  Pauses `queue` on every instance, like `Oban.pause_queue/1`: no producer
+  claims its jobs until `resume_queue/1`. The jobs already running finish, and
+  jobs can still be enqueued.
+
+  The pause is a row in the `paused_queues` table, so it also holds on
+  instances started later and across restarts and deploys. Each producer reads
+  it in the statement that claims, so it takes effect at every instance's next
+  claim, with no message between them: a claim already under way when the
+  pause commits still starts its jobs.
+
+  Returns `{:error, :unknown_queue}` when pgmq has no such queue. Pausing a
+  paused queue changes nothing. A queue dropped and created again under the
+  same name stays paused. `drain_queue/2` ignores pauses, as
+  `Oban.drain_queue/2` does.
+  """
+  @spec pause_queue(Pgmq.queue()) :: :ok | {:error, :unknown_queue}
+  defdelegate pause_queue(queue), to: Pause, as: :pause
+
+  @doc """
+  Resumes a queue `pause_queue/1` paused, on every instance. Its producers
+  claim again at their next poll; the one on this instance, and with `notify:
+  true` those on every instance, are woken at once. Resuming a queue that is
+  not paused changes nothing.
+  """
+  @spec resume_queue(Pgmq.queue()) :: :ok
+  defdelegate resume_queue(queue), to: Pause, as: :resume
+
+  @doc """
+  Pauses every queue, like `Oban.pause_all_queues/1`: `pause_queue/1` for each
+  queue in the database, those created at runtime included, in one statement.
+
+  It covers the queues that exist at that moment. One created later is not
+  paused. `resume_queue/1` can still resume a single queue afterwards.
+  """
+  @spec pause_all_queues() :: :ok
+  defdelegate pause_all_queues(), to: Pause, as: :pause_all
+
+  @doc """
+  Resumes every paused queue, as `resume_queue/1` does for one, whether
+  `pause_all_queues/0` or `pause_queue/1` paused it.
+  """
+  @spec resume_all_queues() :: :ok
+  defdelegate resume_all_queues(), to: Pause, as: :resume_all
+
+  @doc "Whether `queue` is paused (`pause_queue/1`)."
+  @spec queue_paused?(Pgmq.queue()) :: boolean()
+  defdelegate queue_paused?(queue), to: Pause, as: :paused?
+
+  @doc "The names of the paused queues, sorted."
+  @spec paused_queues() :: [String.t()]
+  defdelegate paused_queues(), to: Pause, as: :list
+
+  # ── Starting and stopping ──
+
+  @doc """
+  Starts running `queue`, one the config doesn't run or one `stop_queue/2`
+  stopped, like `Oban.start_queue/2`. It is then polled, woken by the
+  notifier and pruned like a configured queue, until it is stopped or the
+  node restarts.
+
+      PgQueue.start_queue("imports", concurrency: 5)
+
+  With `notify: true` every node running pgqueue on this database starts it;
+  without it, only this node does.
+
+  With `notify: true` a call made in a transaction takes effect when it
+  commits, on this node too, and not at all if it rolls back, so a queue can be
+  created and started in one transaction. Outside a transaction it returns once
+  this node made the change. A start on this node only (`local_only: true`, or
+  without `notify: true`) is made at once, whatever becomes of the transaction,
+  and needs a queue whose creation is committed.
+
+  ## Options
+
+    * `:concurrency`, `:fifo`, `:poll_interval`, `:job_timeout` - as in a
+      `queues:` entry. One left out comes from the entry the config has for the
+      queue (exact or prefix), else is an entry's default (a concurrency of 1);
+    * `:local_only` - `true` starts the queue on this node only.
+
+  Returns:
+
+    * `:ok` - the queue runs here, or will once the transaction commits. If it
+      already did, its options stay as they were: stop it first to change them.
+      If it was still finishing its jobs after a stop, it carries on with the
+      options given;
+    * `{:error, :unknown_queue}` - pgmq has no such queue, and pgqueue creates
+      none the config doesn't name (`PgQueue.Pgmq.create/1` does);
+    * `{:error, :not_running}` - `child_specs/0`'s processes don't run on this
+      node, or run in a testing mode. Nothing was started anywhere;
+    * `{:error, :start_failed}` - the queue could not be started here. The
+      reason is logged, and it is tried again every `queue_scan_interval`.
+
+  Raises an `ArgumentError` for an invalid queue name or option.
+
+  The jobs of a queue the config doesn't name carry its name as a string.
+  Stop such a queue before dropping it: only a node with a prefix entry
+  notices that it is gone.
+  """
+  @spec start_queue(Pgmq.queue(), keyword()) ::
+          :ok | {:error, :unknown_queue | :not_running | :start_failed}
+  def start_queue(queue, opts \\ []), do: QueueManager.start_queue(queue, opts)
+
+  @doc """
+  Stops running `queue`, configured or not, like `Oban.stop_queue/2`. Nothing
+  more is claimed; the jobs already running finish, and are not waited for by
+  this call. The messages stay on the queue, and jobs can still be enqueued.
+
+  With `notify: true` every node stops it; without it, only this node does.
+
+  With `notify: true` a call made in a transaction takes effect when it
+  commits, on this node too, and not at all if it rolls back. Outside a
+  transaction it returns once this node made the change. A stop on this node
+  only (`local_only: true`, or without `notify: true`) is made at once,
+  whatever becomes of the transaction.
+
+  The queue stays stopped until `start_queue/2` or until the node restarts,
+  which goes back to the config. `pause_queue/1` lasts across restarts.
+
+  ## Options
+
+    * `:local_only` - `true` stops the queue on this node only. It needs no
+      database, unlike telling the other nodes.
+
+  Returns `:ok`, also for a queue that doesn't run here; one matching a prefix
+  entry is then not started when it appears. Returns `{:error, :not_running}`,
+  having stopped nothing anywhere, when `child_specs/0`'s processes don't run on
+  this node. Raises an `ArgumentError` for an invalid queue name or option.
+  """
+  @spec stop_queue(Pgmq.queue(), keyword()) :: :ok | {:error, :not_running}
+  def stop_queue(queue, opts \\ []), do: QueueManager.stop_queue(queue, opts)
+
   # ── Draining (synchronous processing; used by tests and maintenance) ──
 
   @doc """
@@ -722,7 +931,6 @@ defmodule PgQueue do
         message: message
       }) do
     max_attempts = Map.get(message, "max_attempts") || PgQueue.Worker.default_max_attempts()
-    ack = Map.get(message, "ack", "archive") |> String.to_existing_atom()
 
     %Job{
       id: msg_id,
@@ -732,7 +940,7 @@ defmodule PgQueue do
       max_attempts: max_attempts,
       attempt: read_ct,
       enqueued_at: enqueued_at,
-      ack: ack,
+      ack: to_ack(message["ack"]),
       meta: message["meta"] || %{}
     }
   end
@@ -748,16 +956,22 @@ defmodule PgQueue do
     ArgumentError -> worker
   end
 
+  defp to_ack(nil), do: :archive
+  defp to_ack("archive"), do: :archive
+  defp to_ack("delete"), do: :delete
+  defp to_ack("ignore"), do: :ignore
+  defp to_ack(_unknown_mode), do: :invalid
+
   # ── Supervision / config ──
 
   @doc """
   Child specs for the queue subsystem: the task supervisor, plus — outside the
   `:inline` / `:manual` testing modes — the queue initializer, the producer
-  registry, each extension's children, the archive pruner, one producer per
-  configured queue, with `notify: true` the `PgQueue.Notifier`, with a
-  prefix entry `PgQueue.Discovery` and the supervisor of the queues created
-  at runtime, and with a `crontab` the `PgQueue.Cron` scheduler. Add them to
-  the host app's supervision tree after its repo.
+  registry, each extension's children, the archive pruner, the supervisor of
+  this node's queues (with a prefix entry, `PgQueue.Discovery` too), with
+  `notify: true` the `PgQueue.Notifier`, and with a `crontab` the
+  `PgQueue.Cron` scheduler. Add them to the host app's supervision tree after
+  its repo.
   """
   @spec child_specs() :: [Supervisor.child_spec() | {module(), keyword()}]
   def child_specs do
@@ -772,18 +986,6 @@ defmodule PgQueue do
       queues = Queues.parse!(config[:queues])
       :ok = Queues.check_heartbeats!(queues, config)
       queue_names = Enum.map(queues.exact, fn {queue, _opts} -> queue end)
-      discovery = queues.prefixes != []
-
-      producers =
-        for {queue, opts} <- queues.exact do
-          {Producer,
-           queue: queue,
-           concurrency: opts[:concurrency],
-           fifo: opts[:fifo],
-           poll_interval: opts[:poll_interval] || config[:poll_interval],
-           job_timeout: opts[:job_timeout] || config[:job_timeout],
-           heartbeat: opts[:heartbeat] || config[:heartbeat]}
-        end
 
       pruner =
         {Pruner,
@@ -799,28 +1001,21 @@ defmodule PgQueue do
              queues: queue_names,
              throttle_ms: config[:notify_throttle_ms],
              extensions: config[:extensions],
-             discovery: discovery}
+             discovery: queues.prefixes != []}
           ]
         else
           []
         end
 
-      # Prefix entries: queues created at runtime, run by PgQueue.Discovery
-      # after the notifier and pruner it reports them to.
-      discovery_children =
-        if discovery do
-          [
-            {RuntimeQueues,
-             queues: queues,
-             scan_interval: config[:queue_scan_interval],
-             poll_interval: config[:poll_interval],
-             job_timeout: config[:job_timeout],
-             heartbeat: config[:heartbeat],
-             notify: config[:notify]}
-          ]
-        else
-          []
-        end
+      # Every queue this node runs.
+      local_queues =
+        {LocalQueues,
+         queues: queues,
+         scan_interval: config[:queue_scan_interval],
+         poll_interval: config[:poll_interval],
+         job_timeout: config[:job_timeout],
+         heartbeat: config[:heartbeat],
+         notify: config[:notify]}
 
       cron =
         if config[:crontab] != [],
@@ -840,9 +1035,12 @@ defmodule PgQueue do
       initializer = {Initializer, queues: queue_names}
 
       # Extension children start before the notifier that dispatches to them.
+      # The queues do too: under a host's `:rest_for_one`, a notifier that
+      # crashed would otherwise restart them, and lose which ones are stopped.
+      # Starting after them, it covers those that run.
       [initializer, {Registry, keys: :unique, name: PgQueue.Registry}] ++
         PgQueue.Extension.child_specs(config) ++
-        [pruner | producers] ++ notifier ++ discovery_children ++ cron
+        [pruner, local_queues] ++ notifier ++ cron
     end
   end
 

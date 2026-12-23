@@ -68,6 +68,9 @@ defmodule PgQueue.Pgmq do
 
   # `create/1` announces each queue here, for `PgQueue.Discovery`.
   @queue_created_channel "pgqueue.queue_created"
+  # `signal/1` asks every node for a change here, for `PgQueue.QueueManager`.
+  @signal_channel "pgqueue.signal"
+
   # What `row_to_message/1` and `row_to_archived/1` decode, in column order.
   @message_columns "msg_id, read_ct, enqueued_at, vt, message, headers"
   @archive_columns "msg_id, read_ct, message, archived_at"
@@ -94,6 +97,20 @@ defmodule PgQueue.Pgmq do
   @doc "The NOTIFY channel `create/1` sends a new queue's name on."
   @spec queue_created_channel() :: String.t()
   def queue_created_channel, do: @queue_created_channel
+
+  @doc "The NOTIFY channel `signal/1` sends on, which every `PgQueue.Notifier` LISTENs on."
+  @spec signal_channel() :: String.t()
+  def signal_channel, do: @signal_channel
+
+  @doc """
+  Sends `payload` to every node with `notify: true` (when the transaction
+  commits). `PgQueue.start_queue/2` and `stop_queue/2` use it.
+  """
+  @spec signal(String.t()) :: :ok
+  def signal(payload) do
+    query!("SELECT pg_notify($1, $2)", [@signal_channel, payload])
+    :ok
+  end
 
   @doc "The names of every queue in the database. Wraps `pgmq.list_queues`."
   @spec list_queues() :: [String.t()]
@@ -231,10 +248,19 @@ defmodule PgQueue.Pgmq do
   Per pgmq's docs this ordering is **best-effort FIFO only**: invisible
   messages (delayed, snoozed, in a retry backoff, or claimed by another
   consumer) are skipped, so a later message can be processed before an earlier
-  one. For strict per-group ordering use `read_grouped_head/3`.
+  one. For strict per-group ordering use `read_grouped_head/4`.
+
+  ## Options
+
+  `read/4` and `read_grouped_head/4` take:
+
+    * `:unless_paused` - claim nothing while the queue is paused
+      (`PgQueue.pause_queue/1`). The pause is read in the claiming statement,
+      which asks pgmq for no message while it holds (default `false`).
+      Producers pass it; `PgQueue.drain_queue/2` does not.
   """
-  @spec read(queue(), non_neg_integer(), pos_integer()) :: [message()]
-  def read(queue, vt_seconds, qty), do: claim("read", queue, vt_seconds, qty)
+  @spec read(queue(), non_neg_integer(), pos_integer(), keyword()) :: [message()]
+  def read(queue, vt_seconds, qty, opts \\ []), do: claim("read", queue, vt_seconds, qty, opts)
 
   @doc """
   Claims at most **one message per FIFO group** — each group's head (lowest
@@ -246,18 +272,30 @@ defmodule PgQueue.Pgmq do
   executing, snoozed, or waiting out a retry backoff, the entire group waits —
   a later message can never overtake it. Messages sent without a `:group`
   share one default group. See https://pgmq.github.io/pgmq/latest/fifo-queues/.
+
+  Takes the options of `read/4`.
   """
-  @spec read_grouped_head(queue(), non_neg_integer(), pos_integer()) :: [message()]
-  def read_grouped_head(queue, vt_seconds, qty),
-    do: claim("read_grouped_head", queue, vt_seconds, qty)
+  @spec read_grouped_head(queue(), non_neg_integer(), pos_integer(), keyword()) :: [message()]
+  def read_grouped_head(queue, vt_seconds, qty, opts \\ []),
+    do: claim("read_grouped_head", queue, vt_seconds, qty, opts)
 
   # `pgmq.read` and `pgmq.read_grouped_head` share a signature and a row shape.
-  defp claim(function, queue, vt_seconds, qty) do
+  defp claim(function, queue, vt_seconds, qty, opts) do
     messages(
-      "SELECT #{@message_columns} FROM pgmq.#{function}($1, $2::integer, $3::integer)",
+      "SELECT #{@message_columns} FROM pgmq.#{function}($1, $2::integer, #{claim_qty(opts)})",
       [to_string(queue), to_int(vt_seconds), qty],
       :cached
     )
+  end
+
+  # Both functions claim with `LIMIT qty`, so a paused queue asks for 0.
+  defp claim_qty(opts) do
+    if Keyword.get(opts, :unless_paused, false) do
+      "CASE WHEN EXISTS (SELECT 1 FROM #{PgQueue.Pause.table()} WHERE name = $1) " <>
+        "THEN 0 ELSE $3::integer END"
+    else
+      "$3::integer"
+    end
   end
 
   @doc """
@@ -804,9 +842,10 @@ defmodule PgQueue.Pgmq do
   @doc """
   Whether pgqueue can use `queue` as a name: a lowercase letter, then lowercase
   letters, digits and `_`, 47 characters at most (pgmq's own limit, which
-  also keeps the queue's notify channel within Postgres's 63 bytes). Other
-  names are rejected wherever a name becomes part of an identifier, and
-  `PgQueue.Discovery` skips them.
+  also keeps the queue's notify channel within Postgres's 63 bytes). The
+  `queues:` config and jobs refuse other names (see "Queue names" in
+  `PgQueue`), `PgQueue.Discovery` skips them, and the functions here reject
+  them wherever a name becomes part of an identifier.
   """
   @spec valid_name?(queue()) :: boolean()
   def valid_name?(queue), do: String.match?(to_string(queue), ~r/\A[a-z][a-z0-9_]{0,46}\z/)

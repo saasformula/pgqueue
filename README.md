@@ -2,22 +2,30 @@
 
 A reusable, dependency-light background-job library backed by
 [pgmq](https://github.com/pgmq/pgmq) — Oban-style ergonomics, self-contained
-implementation. Workflows (LangGraph-style graphs of jobs) live in their own
-library built on it: [pgmq_workflow](https://github.com/saasformula/pgmq_workflow).
+implementation.
 
-Reach for it when an app needs durable background jobs but you don't want to
-pull in Oban. `PgQueue` is a **pure library**: it has no OTP
-`mod:`, no repo of its own, and **no compile dependency on the host** (the
-repo is a runtime atom). The host supplies its own Ecto repo and adds
-`PgQueue.child_specs/0` to its supervision tree. It depends only on
-`:ecto_sql`, `:postgrex`, and `:jason`, and runs on **stock PostgreSQL** —
-pgmq is vendored as a pure-SQL install (100% pl/pgSQL, no `CREATE EXTENSION`).
+Reach for it when an app needs durable background jobs with the benefits of
+pgmq which are:
 
-First adopter: `helpdesk`, which replaced its Oban instance with `PgQueue`.
+- **No extra infrastructure** — queues are tables and SQL functions in the
+  Postgres you already run, so there is no broker to operate and jobs commit
+  or roll back with the rest of your transaction.
+- **Crash-safe delivery** — claiming a job hides it for a visibility timeout
+  instead of removing it, so no other node takes it meanwhile and, if its node
+  dies, it becomes claimable again on its own.
+- **A queryable history** — finished jobs can move to an archive table, where
+  plain SQL can inspect them.
+
+The host supplies its own Ecto repo and adds `PgQueue.child_specs/0` to its
+supervision tree. `PgQueue` depends only on `:ecto_sql`, `:postgrex`, and
+`:jason`, and runs on **stock PostgreSQL** — pgmq is vendored as a pure-SQL
+install (100% pl/pgSQL, no `CREATE EXTENSION`).
 
 ## Features
 
 - At-least-once delivery with per-queue concurrency limits.
+- `Ecto.Multi` steps (`insert/3,4`, `insert_all/3,4`) that enqueue jobs with
+  the rest of a transaction.
 - Retries with exponential backoff (Oban-style `max_attempts`, a per-worker
   `backoff:` shape or `backoff/1`), per-attempt `timeout:`, plus
   `{:cancel, _}`, `{:discard, _}`, and attempt-neutral `{:snooze, _}`.
@@ -32,11 +40,29 @@ First adopter: `helpdesk`, which replaced its Oban instance with `PgQueue`.
 - **Chains** — strict per-partition FIFO ordering via `PgQueue.Chain`.
 - **Scheduled jobs** — a `crontab:` of cron expressions, like Oban's Cron
   plugin, enqueued once per minute however many nodes run it.
+- **Pausing queues** — `PgQueue.pause_queue/1` / `resume_queue/1` stop and
+  restart claiming on every node, and the pause outlasts restarts and deploys.
+  `pause_all_queues/0` / `resume_all_queues/0` do it for every queue.
+- **Starting and stopping queues** — `PgQueue.start_queue/2` /
+  `stop_queue/2` change which queues the nodes run, without a deploy.
 - Opt-in **LISTEN/NOTIFY** wakes so jobs start in milliseconds instead of on
   the next poll tick; polling remains the self-healing fallback.
-- **Extensions** — libraries built on the queue (`pgmq_workflow`) plug in
-  through `PgQueue.Extension`: supervised children, notifier channels and
-  pruning, plus the worker hook `on_discard/2`.
+- **Built for bursts** — the producer spends few database reads on a burst of
+  jobs:
+  - When many jobs finish at once, it replaces them all with one read.
+  - When jobs are enqueued while that read is still waiting to run, the
+    notification adds no read of its own: the waiting read picks up the new
+    jobs too.
+
+  Every read spared is a round trip to Postgres that the next jobs don't
+  wait behind. In a burst of 10,000 jobs, a worker is idle for only 2 to 5 ms
+  between one job and the next, so workers are busy 90% of the time with jobs
+  of 10 ms and 97% with jobs of 100 ms. A burst of jobs that do nothing clears
+  in about 1.2 seconds, or 8,100 jobs a second (concurrency of 100, with
+  Postgres and the app on 2 CPUs each).
+- **Extensions** — libraries built on the queue plug in through
+  `PgQueue.Extension`: supervised children, notifier channels and pruning,
+  plus the worker hook `on_discard/2`.
 - Inline / manual **test modes** with `assert_enqueued` helpers.
 
 ## Adopting PgQueue in a host app
@@ -44,7 +70,7 @@ First adopter: `helpdesk`, which replaced its Oban instance with `PgQueue`.
 1. Add the dependency:
 
    ```elixir
-   {:pgqueue, git: "https://github.com/saasformula/pgqueue.git"}
+   {:pgqueue, "~> 0.2"}
    ```
 
 2. Configure it against the host's repo — **via app env, not repo
@@ -83,6 +109,12 @@ First adopter: `helpdesk`, which replaced its Oban instance with `PgQueue`.
    (default `true`: claiming, sending and acknowledging run as named prepared
    statements, one round trip each; set `false` behind a pooler in
    transaction mode).
+
+   A queue's name is a lowercase letter, then lowercase letters, digits and
+   `_`, 47 characters at most. pgmq accepts others (`"My_Queue"`,
+   `"my-queue"`), but pgqueue could not acknowledge their jobs, so an entry
+   with such a name or `:prefix` raises at boot, and so does building or
+   inserting a job for such a queue.
 
    **Queues created at runtime.** An entry with a `:prefix` option covers
    every queue whose name starts with that string, including queues created
@@ -222,6 +254,56 @@ order).
   pgmq's `x-pgmq-group` header per partition; on a `fifo: true` queue the
   producer claims one in-flight message per group.
 
+## Pausing queues
+
+```elixir
+:ok = PgQueue.pause_queue(:webhooks)
+PgQueue.queue_paused?(:webhooks)  #=> true
+PgQueue.paused_queues()           #=> ["webhooks"]
+:ok = PgQueue.resume_queue(:webhooks)
+```
+
+A paused queue is claimed by no node: the jobs already running finish, and
+new jobs are still enqueued, waiting for the resume. The pause is a row in
+pgqueue's `paused_queues` table, read in the statement each producer claims
+with, so it needs no message to reach the other nodes and it lasts across
+restarts and deploys until `resume_queue/1`. A resume starts the queue at
+once on this node, and on every node with `notify: true` (otherwise at their
+next poll). `pause_queue/1` returns `{:error, :unknown_queue}` for a queue
+pgmq does not have. `PgQueue.drain_queue/2` ignores pauses.
+
+`PgQueue.pause_all_queues/0` pauses every queue in the database at once, those
+created at runtime included, and `PgQueue.resume_all_queues/0` resumes every
+paused queue. A queue created after `pause_all_queues/0` is not paused.
+
+`PgQueue.Migration.install_pgmq/1` creates the table, and so does
+`PgQueue.child_specs/0` at boot when it is missing.
+
+## Starting and stopping queues
+
+```elixir
+# run a queue the config doesn't, with any option of a queues: entry
+:ok = PgQueue.start_queue("imports", concurrency: 5)
+
+# stop running a queue, on this node only
+:ok = PgQueue.stop_queue(:mailers, local_only: true)
+```
+
+A stopped queue claims nothing more; its running jobs finish and its messages
+stay. With `notify: true` a start or stop reaches every node, unless
+`local_only: true`. Without `notify: true` only the calling node changes.
+
+With `notify: true`, a call in a transaction takes effect at the commit, on the
+calling node too, and not at all on a rollback, so a queue can be created and
+started in one transaction. A change on the calling node only is made at once.
+
+Neither is stored: a node that restarts goes back to the queues in its config,
+so use `pause_queue/1` for a stop that must outlast a deploy. Starting a queue
+that already runs changes nothing, and neither does stopping one that doesn't.
+`start_queue/2` returns `{:error, :unknown_queue}` for a queue pgmq does not
+have (create it with `PgQueue.Pgmq.create/1`), and both return
+`{:error, :not_running}` on a node without `PgQueue.child_specs/0`.
+
 ## Scheduled jobs
 
 `crontab:` enqueues jobs on a schedule, the way `Oban.Plugins.Cron` does:
@@ -268,7 +350,7 @@ children = [{PgQueue.Cron, name: MyLib.Cron, crontab: [{"*/5 * * * *", MyLib.Syn
 A library built on the queue plugs in without the queue knowing about it:
 
 ```elixir
-config :pgqueue, PgQueue, extensions: [PgWorkflow.Extension]
+config :pgqueue, PgQueue, extensions: [MyLib.Extension]
 ```
 
 A `PgQueue.Extension` can contribute children (started by
@@ -279,26 +361,6 @@ before the message is archived (a raise leaves it claimed for redelivery).
 `PgQueue.encode/1` / `decode/2` and `PgQueue.Pgmq.queue_table/1` /
 `archive_table/1` are public for extensions that enqueue or query on their
 own.
-
-## Module map
-
-| Module | Responsibility |
-| --- | --- |
-| `PgQueue` | Engine: `insert/1`, `insert_all/2`, job execution, retry/backoff, `drain_queue/2`, `child_specs/0`. |
-| `PgQueue.Config` | The one reader of `config :pgqueue, PgQueue` and the one table of defaults. |
-| `PgQueue.Pgmq` | Thin client over pgmq's `pgmq.*` functions (send/read/delete/archive/set_vt/metrics); adds Oban-style terminal `status`/`meta` and a `snooze`. |
-| `PgQueue.Worker` / `PgQueue.Job` | `Oban.Worker`-style behaviour + job struct. |
-| `PgQueue.Chain` / `PgQueue.Snooze` | FIFO chains, snooze semantics. |
-| `PgQueue.Extension` | Hooks for libraries built on the queue (children, notifier channels, pruning). |
-| `PgQueue.Cron` / `PgQueue.Cron.Expression` | Enqueues a crontab's jobs once per minute across nodes; cron expressions. |
-| `PgQueue.Discovery` | Starts and stops the producers of queues created at runtime that match a prefix entry. |
-| `PgQueue.Producer` / `PgQueue.Pruner` | Per-queue poller + top-up dispatch; archive trimming. |
-| `PgQueue.Notifier` | Opt-in LISTEN/NOTIFY wakes. |
-| `PgQueue.Initializer` | Creates configured queues at boot. |
-| `PgQueue.Migration` | Installs vendored pgmq; creates/drops queues; `up_worker_logs/0` / `down_worker_logs/0`. |
-| `PgQueue.WorkerLog` | The `worker_logs` failure table: write, monthly partitions, DDL. |
-| `PgQueue.Testing` | `with_testing_mode/2`, `assert_enqueued/1`, `refute_enqueued/1`, `all_enqueued/1`. |
-| `mix pgqueue.install` | Standalone pgmq install task. |
 
 ## Testing
 
@@ -326,5 +388,15 @@ synchronously at enqueue time, or use `PgQueue.Testing.assert_enqueued/1`
 under `:manual`. `PgQueue.drain_queue/2` runs a queue's jobs synchronously
 (with `with_scheduled: true`, gated and scheduled ones too).
 
-See [`CLAUDE.md`](CLAUDE.md) for the full configuration reference and internal
-semantics.
+[`DESIGN.md`](DESIGN.md) gives the design decisions and the modules behind
+them. The full configuration reference is the "Configuration" section of
+`PgQueue`'s docs; each module documents its own semantics.
+
+## License
+
+Copyright 2026 the PgQueue authors. Released under the Apache License 2.0;
+see [`LICENSE`](LICENSE).
+
+The vendored pgmq install script (`priv/sql/pgmq.sql`) is
+[pgmq](https://github.com/pgmq/pgmq)'s own, under the PostgreSQL License; its
+notice ships beside it in `priv/sql/LICENSE-pgmq`.

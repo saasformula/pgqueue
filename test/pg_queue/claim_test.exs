@@ -28,10 +28,11 @@ defmodule PgQueue.ClaimTest do
   import PgQueue.Testing, only: [with_testing_mode: 2]
 
   alias PgQueue.ClaimTest.BlockingWorker
+  alias PgQueue.LocalQueues
   alias PgQueue.Pgmq
   alias PgQueue.Producer
+  alias PgQueue.QueueManager
   alias PgQueue.Queues
-  alias PgQueue.RuntimeQueues
 
   @queue :claims
 
@@ -67,37 +68,22 @@ defmodule PgQueue.ClaimTest do
       end
     end
 
-    test "child_specs/0 gives each producer its entry's heartbeat, else the global one" do
+    test "each producer gets its entry's heartbeat, else the global one" do
       config = [
         queues: [
           layouts: [concurrency: 1, job_timeout: 90_000, heartbeat: 20_000],
           mailers: [concurrency: 1, job_timeout: 90_000],
-          wf: [prefix: "wf_", concurrency: 1]
+          wf: [prefix: "wf_", concurrency: 1, heartbeat: 10_000]
         ],
         job_timeout: 60_000,
         heartbeat: 30_000,
         testing: nil
       ]
 
-      with_config(config, fn ->
-        specs = PgQueue.child_specs()
+      assert heartbeats(config) == %{"layouts" => 20_000, "mailers" => 30_000, "wf_1" => 10_000}
 
-        heartbeats =
-          for {Producer, opts} <- specs, into: %{}, do: {opts[:queue], opts[:heartbeat]}
-
-        assert heartbeats == %{layouts: 20_000, mailers: 30_000}
-        assert [opts] = for({RuntimeQueues, opts} <- specs, do: opts)
-        assert opts[:heartbeat] == 30_000
-      end)
-
-      with_config(Keyword.delete(config, :heartbeat), fn ->
-        heartbeats =
-          for {Producer, opts} <- PgQueue.child_specs(),
-              into: %{},
-              do: {opts[:queue], opts[:heartbeat]}
-
-        assert heartbeats == %{layouts: 20_000, mailers: nil}
-      end)
+      config = Keyword.delete(config, :heartbeat)
+      assert heartbeats(config) == %{"layouts" => 20_000, "mailers" => nil, "wf_1" => 10_000}
     end
 
     test "a heartbeat needs a finite job_timeout longer than it" do
@@ -353,6 +339,18 @@ defmodule PgQueue.ClaimTest do
       attempts == 0 -> false
       true -> Process.sleep(20) && eventually(fun, attempts - 1)
     end
+  end
+
+  # The heartbeat each queue's producer would get, by way of `child_specs/0`.
+  defp heartbeats(config) do
+    [opts] =
+      with_config(config, fn -> for {LocalQueues, opts} <- PgQueue.child_specs(), do: opts end)
+
+    settings = Map.new(opts)
+
+    for queue <- ["layouts", "mailers", "wf_1"],
+        into: %{},
+        do: {queue, QueueManager.producer_opts(settings, queue)[:heartbeat]}
   end
 
   defp with_config(overrides, fun) do

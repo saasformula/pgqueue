@@ -13,6 +13,13 @@
 #   * LISTEN/NOTIFY pickup (PgQueue.Notifier) beating a deliberately slow poll
 #   * a PgQueue.Chain on a `fifo: true` queue: pgmq grouped-head claiming keeps
 #     each partition strictly in insertion order despite producer concurrency
+#   * a paused queue (PgQueue.pause_queue/1) claiming nothing over committed
+#     rows, and its resume waking the producer and NOTIFYing other instances
+#   * another node's PgQueue.start_queue/2 and stop_queue/2, over a real NOTIFY:
+#     the queue starts and is woken by its inserts, then finishes its running
+#     job and claims no more
+#   * start_queue/2 in a transaction: made at the commit, for a queue created in
+#     it too, and nowhere on a rollback
 #   * a queue's heartbeat keeping a job claimed for as long as it runs, past
 #     its job_timeout, so it runs once
 #   * a producer shutting down mid-job: the job's message is visible again at
@@ -27,7 +34,7 @@
 #     DATABASE_URL=ecto://user:pass@host/db mix run --no-start scripts/real_producer_e2e.exs
 #
 # It creates throwaway pgmq queues, runs, drops them (and their rows in
-# worker_logs), and exits non-zero if any check fails. Takes ~15-25s (the
+# worker_logs and paused_queues), and exits non-zero if any check fails. Takes ~15-25s (the
 # retry case waits out a real backoff).
 
 {:ok, _} = Application.ensure_all_started(:ecto_sql)
@@ -101,6 +108,11 @@ queues = [
   :val_cancel,
   :val_notify,
   :val_chain,
+  :val_pause,
+  :val_start,
+  :val_tx,
+  :val_rollback,
+  :val_fifo,
   :val_heartbeat,
   :val_release
 ]
@@ -119,8 +131,10 @@ PgQueue.Migration.install_pgmq(Repo)
 # worker_logs go too, since the suite reads that table whole (`query`, not
 # `query!`: a database the suite never ran on has no such table).
 cleanup = fn ->
-  for q <- queues, do: Repo.query("SELECT pgmq.drop_queue($1)", [to_string(q)])
-  Repo.query("DELETE FROM worker_logs WHERE queue = ANY($1)", [Enum.map(queues, &to_string/1)])
+  names = Enum.map(queues, &to_string/1)
+  for q <- names, do: Repo.query("SELECT pgmq.drop_queue($1)", [q])
+  Repo.query("DELETE FROM worker_logs WHERE queue = ANY($1)", [names])
+  Repo.query("DELETE FROM paused_queues WHERE name = ANY($1)", [names])
 end
 
 cleanup.()
@@ -314,7 +328,157 @@ try do
       count.(q, "completed") == 6
   )
 
-  # 8. Heartbeat: a 2 s claim renewed every 500 ms keeps a 5 s job hidden for
+  # 8. Pause and resume: a paused queue claims nothing, however many polls,
+  # and a resume starts its jobs at once (the poll interval is 10s). Another
+  # instance learns of the resume through the queue's insert channel, so a
+  # connection of its own LISTENs there, standing in for that instance's
+  # notifier.
+  IO.puts("-- pause and resume (poll interval 10s, resume must start in ms) --")
+  q = :val_pause
+  :ok = PgQueue.pause_queue(q)
+  {:ok, _} = PgQueue.insert(Worker.new(%{"outcome" => "ok"}, queue: q))
+
+  {:ok, listener} = Postgrex.Notifications.start_link(Repo.config() ++ [sync_connect: true])
+  {:ok, _ref} = Postgrex.Notifications.listen(listener, Pgmq.notify_channel(q))
+
+  with_producer.(q, [concurrency: 1, poll_interval: 10_000], fn ->
+    Process.sleep(1_000)
+
+    check.(
+      "paused queue: its job was not claimed",
+      count.(q, "completed") == 0 and match?([%{read_ct: 0}], Pgmq.list(q))
+    )
+
+    t0 = System.monotonic_time(:millisecond)
+    :ok = PgQueue.resume_queue(q)
+    wait_until.(fn -> count.(q, "completed") == 1 end, 8_000)
+    elapsed = System.monotonic_time(:millisecond) - t0
+
+    check.(
+      "resumed queue: its job started in #{elapsed}ms — no 10s poll wait",
+      count.(q, "completed") == 1 and elapsed < 5_000
+    )
+  end)
+
+  channel = Pgmq.notify_channel(q)
+
+  check.(
+    "resume NOTIFYs the queue's channel, waking other instances' producers",
+    receive do
+      {:notification, ^listener, _ref, ^channel, _payload} -> true
+    after
+      2_000 -> false
+    end
+  )
+
+  GenServer.stop(listener)
+
+  # 9. Start and stop from another node: its signals, as `pg_notify` sends
+  # them, reach this node's manager through the notifier. The poll interval is
+  # 10s, so only the insert trigger can start the jobs this fast.
+  IO.puts("-- start and stop a queue from another node (poll interval 10s) --")
+  q = "val_start"
+
+  {:ok, tree} =
+    PgQueue.LocalQueues.start_link(
+      queues: PgQueue.Queues.parse!([]),
+      poll_interval: 10_000,
+      notify: true
+    )
+
+  signal = fn action, opts ->
+    Pgmq.signal(Jason.encode!(%{action: action, queue: q, opts: opts}))
+  end
+
+  runs? = fn -> q in PgQueue.Producer.running_queues() end
+
+  signal.("start_queue", %{concurrency: 1})
+  wait_until.(runs?, 5_000)
+  check.("another node's start: the queue runs here", runs?.())
+  _ = :sys.get_state(notifier)
+
+  t0 = System.monotonic_time(:millisecond)
+  {:ok, _} = PgQueue.insert(Worker.new(%{"outcome" => "ok"}, queue: q))
+  wait_until.(fn -> count.(q, "completed") == 1 end, 8_000)
+  elapsed = System.monotonic_time(:millisecond) - t0
+
+  check.(
+    "started queue: its job was picked up via NOTIFY in #{elapsed}ms",
+    count.(q, "completed") == 1 and elapsed < 5_000
+  )
+
+  {:ok, _} = PgQueue.insert(Worker.new(%{"outcome" => "sleep", "ms" => 1_500}, queue: q))
+  wait_until.(fn -> match?([%{read_ct: 1}], Pgmq.list(q)) end, 5_000)
+  signal.("stop_queue", %{})
+  wait_until.(fn -> PgQueue.QueueManager.stopped?(q) end, 5_000)
+  {:ok, _} = PgQueue.insert(Worker.new(%{"outcome" => "ok"}, queue: q))
+  wait_until.(fn -> not runs?.() end, 8_000)
+
+  check.(
+    "another node's stop: the running job finished, the next was not claimed",
+    not runs?.() and count.(q, "completed") == 2 and match?([%{read_ct: 0}], Pgmq.list(q))
+  )
+
+  # 10. Start in a transaction, on this node: our own signal, delivered at the
+  # commit, makes the change. The queue is created in it, so nothing else sees
+  # the queue before that.
+  IO.puts("-- start and stop in a transaction (poll interval 10s) --")
+  Application.put_env(:pgqueue, PgQueue, repo: Repo, notify: true)
+  running? = fn queue -> queue in PgQueue.Producer.running_queues() end
+  Pgmq.drop("val_tx")
+
+  {:ok, {local_only, early?}} =
+    Repo.transact(fn ->
+      Pgmq.create("val_tx")
+      local_only = PgQueue.start_queue("val_tx", local_only: true)
+      :ok = PgQueue.start_queue("val_tx")
+      Process.sleep(300)
+      {:ok, {local_only, running?.("val_tx")}}
+    end)
+
+  check.("a queue not committed yet can't be started at once", local_only == {:error, :unknown_queue})
+  wait_until.(fn -> running?.("val_tx") end, 5_000)
+  check.("its start is made at the commit, not before", not early? and running?.("val_tx"))
+  _ = :sys.get_state(PgQueue.QueueManager)
+  _ = :sys.get_state(notifier)
+
+  t0 = System.monotonic_time(:millisecond)
+  {:ok, _} = PgQueue.insert(Worker.new(%{"outcome" => "ok"}, queue: "val_tx"))
+  wait_until.(fn -> count.("val_tx", "completed") == 1 end, 8_000)
+  elapsed = System.monotonic_time(:millisecond) - t0
+
+  check.(
+    "and it is woken by its inserts: picked up via NOTIFY in #{elapsed}ms",
+    count.("val_tx", "completed") == 1 and elapsed < 5_000
+  )
+
+  {:error, :rolled_back} =
+    Repo.transact(fn ->
+      :ok = PgQueue.start_queue("val_rollback")
+      {:error, :rolled_back}
+    end)
+
+  # Sent after it, so the start would have been heard by now.
+  :ok = PgQueue.stop_queue("val_tx")
+  check.("outside a transaction, a stop is made by the time it returns", PgQueue.QueueManager.stopped?("val_tx"))
+  check.("a start that rolls back is made nowhere", not running?.("val_rollback"))
+
+  # The queue's index waits for this transaction, which wrote to the queue: the
+  # call must not wait for the index.
+  t0 = System.monotonic_time(:millisecond)
+
+  {:ok, _} =
+    Repo.transact(fn ->
+      {:ok, _} = Pgmq.send("val_fifo", %{})
+      {:ok, PgQueue.start_queue("val_fifo", fifo: true, local_only: true)}
+    end)
+
+  elapsed = System.monotonic_time(:millisecond) - t0
+  check.("a fifo queue starts in a transaction that wrote to it (#{elapsed}ms)", elapsed < 3_000)
+
+  Supervisor.stop(tree)
+
+  # 11. Heartbeat: a 2 s claim renewed every 500 ms keeps a 5 s job hidden for
   # all of it, so no other claimer takes it, and it runs once.
   IO.puts("-- heartbeat keeps a job claimed past its job_timeout (~5s) --")
   q = :val_heartbeat
@@ -337,7 +501,7 @@ try do
     match?([%{msg_id: ^hb_id, read_ct: 1, status: "completed"}], Pgmq.archived(q))
   )
 
-  # 9. Shutdown release: a producer stopped mid-job makes the job's message
+  # 12. Shutdown release: a producer stopped mid-job makes the job's message
   # visible at once, takes back its attempt and notifies the queue, though it
   # was claimed for 10 minutes; another producer then runs it.
   IO.puts("-- a producer shutting down releases its running job --")
