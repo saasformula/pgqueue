@@ -362,10 +362,18 @@ defmodule PgQueue.Pgmq do
     # is called on the `msg_id` that UPDATE returns, so only after it.
     result =
       query!(
-        "WITH stamped AS (UPDATE pgmq.#{queue_table(name)} SET message = " <>
-          "CASE WHEN message ? '#{@status_key}' THEN message ELSE message || $3::jsonb END " <>
-          "WHERE msg_id = $2::bigint#{same_message} RETURNING msg_id) " <>
-          "SELECT pgmq.archive($1, msg_id) FROM stamped",
+        """
+        WITH stamped AS (
+          UPDATE pgmq.#{queue_table(name)}
+          SET message = CASE
+            WHEN message ? '#{@status_key}' THEN message
+            ELSE message || $3::jsonb
+          END
+          WHERE msg_id = $2::bigint#{same_message}
+          RETURNING msg_id
+        )
+        SELECT pgmq.archive($1, msg_id) FROM stamped
+        """,
         params,
         :cached
       )
@@ -382,8 +390,11 @@ defmodule PgQueue.Pgmq do
     {same_message, params} = same_message(opts, [msg_id, stamp])
 
     query!(
-      "UPDATE pgmq.#{archive_table(name)} SET message = message || $2::jsonb " <>
-        "WHERE msg_id = $1 AND NOT (message ? '#{@status_key}')#{same_message}",
+      """
+      UPDATE pgmq.#{archive_table(name)}
+      SET message = message || $2::jsonb
+      WHERE msg_id = $1 AND NOT (message ? '#{@status_key}')#{same_message}
+      """,
       params
     )
   end
