@@ -24,18 +24,22 @@ defmodule PgQueue.PreparedStatementsTest do
 
   defp exercise do
     {:ok, _id} = Pgmq.send(@queue, %{"n" => 1})
-    {:ok, _ids} = Pgmq.send_batch(@queue, [%{"n" => 2}, %{"n" => 3}])
+    {:ok, _ids} = Pgmq.send_batch(@queue, [%{"n" => 2}, %{"n" => 3}, %{"n" => 4}])
     [first, second | _] = Pgmq.read(@queue, 30, 3)
     true = Pgmq.delete(@queue, first.msg_id)
     true = Pgmq.delete(@queue, second.msg_id, enqueued_at: second.enqueued_at)
     :ok = Pgmq.set_vt(@queue, first.msg_id + 2, 0)
+    [third, fourth] = Pgmq.list(@queue)
+    true = Pgmq.archive(@queue, third.msg_id, "completed")
+    true = Pgmq.archive(@queue, fourth.msg_id, "completed", %{}, enqueued_at: fourth.enqueued_at)
   end
 
   test "the hot calls are prepared once per connection and reused" do
     exercise()
     names = prepared()
-    # send, send_batch, read, delete, delete matched by enqueued_at, set_vt
-    assert MapSet.size(names) == 6
+    # send, send_batch, read, set_vt, and delete and archive, each also matched
+    # by enqueued_at
+    assert MapSet.size(names) == 8
 
     exercise()
     assert prepared() == names

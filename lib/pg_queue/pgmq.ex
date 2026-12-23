@@ -18,10 +18,10 @@ defmodule PgQueue.Pgmq do
       grouped reads (`pgmq.read_grouped_head`, one in-flight message per
       `x-pgmq-group`) and the supporting headers index;
     * `delete/2` — `pgmq.delete`;
-    * `archive/4` — `pgmq.archive`, then stamps the Oban-style terminal `status`
-      and `meta` onto the archived message. pgmq's archive table has no such
-      columns, so the outcome is carried inside the message JSON (under reserved
-      keys) and read back by `archived/1`;
+    * `archive/4` — stamps the Oban-style terminal `status` and `meta` onto the
+      message and moves it with `pgmq.archive`, in one statement. pgmq's archive
+      table has no such columns, so the outcome is carried inside the message
+      JSON (under reserved keys) and read back by `archived/1`;
     * `set_vt/3` / `snooze/3` — `pgmq.set_vt` (snooze also rolls back the `read_ct`
       the claim added, since pgmq has no snooze primitive);
     * `purge/1` / `metrics/1` — `pgmq.purge_queue` / `pgmq.metrics`;
@@ -338,23 +338,47 @@ defmodule PgQueue.Pgmq do
 
   @doc """
   Archives a message with a terminal `status` (`"completed"`, `"cancelled"` or
-  `"discarded"`) and a `meta` map. Wraps `pgmq.archive`, then stamps the status
-  and meta onto the archived message JSON (pgmq's archive table has no columns for
-  them), so `archived/1` can report the outcome.
+  `"discarded"`) and a `meta` map. Wraps `pgmq.archive`, and stamps the status
+  and meta onto the message JSON (pgmq's archive table has no columns for them),
+  so `archived/1` can report the outcome. Both happen in one statement: a caller
+  killed at any point leaves the message either on the queue or archived with
+  its outcome.
 
-  The stamp only lands when the archived message has no status yet — first stamp
+  The stamp only lands when the message has no status yet — first stamp
   wins. So when a job is archived externally (e.g. an extension cancelling a
   whole workflow) while it is executing, the job's own late outcome cannot
-  overwrite the cancellation. Returns whether *this* call moved the message to
-  the archive (`false` when it was already gone). Takes `:enqueued_at` (see
-  `delete/3`).
+  overwrite the cancellation. One archived externally without a status gets this
+  one. Returns whether *this* call moved the message to the archive (`false`
+  when it was already gone). Takes `:enqueued_at` (see `delete/3`).
   """
   @spec archive(queue(), integer(), String.t(), map(), keyword()) :: boolean()
   def archive(queue, msg_id, status, meta \\ %{}, opts \\ []) do
     name = to_string(queue)
-    result = on_message(name, "pgmq.archive($1, $2::bigint)", [name, msg_id], opts)
-
     stamp = %{@status_key => status, @meta_key => meta}
+    {same_message, params} = same_message(opts, [name, msg_id, stamp])
+
+    # The message is stamped on the queue and moved from there: `pgmq.archive`
+    # is VOLATILE, so it sees the row as this statement's UPDATE left it, and
+    # is called on the `msg_id` that UPDATE returns, so only after it.
+    result =
+      query!(
+        "WITH stamped AS (UPDATE pgmq.#{queue_table(name)} SET message = " <>
+          "CASE WHEN message ? '#{@status_key}' THEN message ELSE message || $3::jsonb END " <>
+          "WHERE msg_id = $2::bigint#{same_message} RETURNING msg_id) " <>
+          "SELECT pgmq.archive($1, msg_id) FROM stamped",
+        params,
+        :cached
+      )
+
+    moved? = match?(%{rows: [[true]]}, result)
+    if not moved?, do: stamp_archived(name, msg_id, stamp, opts)
+    moved?
+  end
+
+  # Stamps a message that was already archived, unless it has a status. Its own
+  # statement, not a part of the one above: that one may have waited for the
+  # transaction archiving the message, whose archived row it can't see.
+  defp stamp_archived(name, msg_id, stamp, opts) do
     {same_message, params} = same_message(opts, [msg_id, stamp])
 
     query!(
@@ -362,8 +386,6 @@ defmodule PgQueue.Pgmq do
         "WHERE msg_id = $1 AND NOT (message ? '#{@status_key}')#{same_message}",
       params
     )
-
-    match?(%{rows: [[true]]}, result)
   end
 
   @doc """
