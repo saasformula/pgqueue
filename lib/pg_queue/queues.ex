@@ -213,13 +213,25 @@ defmodule PgQueue.Queues do
       heartbeat = opts[:heartbeat] || global
       job_timeout = opts[:job_timeout] || config[:job_timeout]
 
-      if heartbeat != nil and
-           (job_timeout == :infinity or heartbeat >= claim_seconds(job_timeout) * 1_000) do
-        raise ArgumentError,
-              "queue entry #{inspect(key)} renews its claim every #{heartbeat}ms, so its " <>
-                ":job_timeout must be finite and longer than that, got: #{inspect(job_timeout)}"
-      end
+      with {:error, why} <- check_heartbeat(heartbeat, job_timeout),
+           do: raise(ArgumentError, "queue entry #{inspect(key)} #{why}")
     end)
+  end
+
+  @doc false
+  # The same check, of one queue's settings.
+  @spec check_heartbeat(pos_integer() | nil, pos_integer() | :infinity) ::
+          :ok | {:error, String.t()}
+  def check_heartbeat(nil, _job_timeout), do: :ok
+
+  def check_heartbeat(heartbeat, job_timeout) do
+    if job_timeout != :infinity and heartbeat < claim_seconds(job_timeout) * 1_000 do
+      :ok
+    else
+      {:error,
+       "renews its claim every #{heartbeat}ms, so its :job_timeout must be finite and " <>
+         "longer than that, got: #{inspect(job_timeout)}"}
+    end
   end
 
   @doc false

@@ -26,7 +26,7 @@ defmodule PgQueue do
         queues: [default: 10, mailers: 5, webhooks: [concurrency: 5, fifo: true]],
         notify: true,
         poll_interval: :timer.seconds(1),
-        job_timeout: 300,
+        job_timeout: :timer.minutes(5),
         prune_max_age: 60 * 60 * 24 * 7,
         prune_interval: :timer.hours(1),
         crontab: [{"0 * * * *", MyApp.HourlyWorker}]
@@ -62,7 +62,8 @@ defmodule PgQueue do
   A producer that shuts down, as in a deploy, stops the jobs it is running and
   makes their messages visible again at once, without counting the attempt
   the shutdown cut short, then notifies the queue, so another instance runs
-  them right away whatever their `job_timeout`.
+  them right away whatever their `job_timeout`. One that crashes, or whose
+  queue was dropped, leaves its jobs running.
 
   The host app adds `PgQueue.child_specs/0` to its supervision tree, after its
   repo. `PgQueue.Migration` installs pgmq, which keeps every queue's tables in
@@ -774,8 +775,8 @@ defmodule PgQueue do
 
   ## Options
 
-    * `:concurrency`, `:fifo`, `:poll_interval`, `:job_timeout` - as in a
-      `queues:` entry. One left out comes from the entry the config has for the
+    * `:concurrency`, `:fifo`, `:poll_interval`, `:job_timeout`,
+      `:heartbeat` - as in a `queues:` entry. One left out comes from the entry the config has for the
       queue (exact or prefix), else is an entry's default (a concurrency of 1);
     * `:local_only` - `true` starts the queue on this node only.
 
@@ -792,7 +793,8 @@ defmodule PgQueue do
     * `{:error, :start_failed}` - the queue could not be started here. The
       reason is logged, and it is tried again every `queue_scan_interval`.
 
-  Raises an `ArgumentError` for an invalid queue name or option.
+  Raises an `ArgumentError` for an invalid queue name or option, or when the
+  queue would get a `heartbeat` that isn't shorter than its `job_timeout`.
 
   The jobs of a queue the config doesn't name carry its name as a string.
   Stop such a queue before dropping it: only a node with a prefix entry
@@ -805,7 +807,8 @@ defmodule PgQueue do
   @doc """
   Stops running `queue`, configured or not, like `Oban.stop_queue/2`. Nothing
   more is claimed; the jobs already running finish, and are not waited for by
-  this call. The messages stay on the queue, and jobs can still be enqueued.
+  this call (a node that shuts down first hands them back to the queue). The
+  messages stay on the queue, and jobs can still be enqueued.
 
   With `notify: true` every node stops it; without it, only this node does.
 

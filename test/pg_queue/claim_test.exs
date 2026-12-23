@@ -13,6 +13,11 @@ defmodule PgQueue.ClaimTest.BlockingWorker do
   end
 end
 
+defmodule PgQueue.ClaimTest.UnreachableRepo do
+  @moduledoc false
+  def query(_sql, _params, _opts), do: raise("unreachable")
+end
+
 defmodule PgQueue.ClaimTest do
   @moduledoc """
   Covers how long a claim lasts. A queue's `heartbeat` renews a running job's
@@ -28,6 +33,7 @@ defmodule PgQueue.ClaimTest do
   import PgQueue.Testing, only: [with_testing_mode: 2]
 
   alias PgQueue.ClaimTest.BlockingWorker
+  alias PgQueue.ClaimTest.UnreachableRepo
   alias PgQueue.LocalQueues
   alias PgQueue.Pgmq
   alias PgQueue.Producer
@@ -134,6 +140,9 @@ defmodule PgQueue.ClaimTest do
 
       assert Pgmq.delete(@queue, job.id)
       refute Pgmq.renew(@queue, job.id, 600, claim_of(job))
+
+      Pgmq.drop(@queue)
+      refute Pgmq.renew(@queue, job.id, 600, claim_of(job))
     end
   end
 
@@ -158,14 +167,16 @@ defmodule PgQueue.ClaimTest do
       assert Pgmq.release(@queue, [release_claim(gone), release_claim(reclaimed)]) == 0
       assert [%{read_ct: 2}] = Pgmq.list(@queue)
       assert seconds_left(reclaimed) > 500
+
+      Pgmq.drop(@queue)
+      assert Pgmq.release(@queue, [release_claim(reclaimed)]) == 0
     end
   end
 
   describe "a running job's heartbeat" do
     test "renews its claim while it runs, and stops before its outcome is applied" do
       job = insert_and_claim(1)
-      task = Task.async(fn -> PgQueue.execute_claimed(@queue, job, heartbeat: 20, claim: 600) end)
-      assert_receive {:running, runner}, 5_000
+      {task, runner} = execute(job)
 
       assert eventually(fn -> seconds_left(job) > 500 end)
 
@@ -191,26 +202,39 @@ defmodule PgQueue.ClaimTest do
       assert_receive {:DOWN, ^ref, :process, ^heartbeat, :killed}
     end
 
-    test "logs a renewal that fails, and the job runs on" do
-      job = insert_and_claim(600)
+    test "logs a renewal that fails, and the next beat tries again" do
+      job = insert_and_claim(30)
+      PgQueue.Testing.put_repo(UnreachableRepo)
+      on_exit(fn -> PgQueue.Testing.put_repo(TestRepo) end)
 
-      log =
-        ExUnit.CaptureLog.capture_log(fn ->
-          # Renewing on a queue that isn't there fails, as on a database blip.
-          task =
-            Task.async(fn ->
-              PgQueue.execute_claimed(:claims_gone, job, heartbeat: 20, claim: 600)
-            end)
-
-          assert_receive {:running, runner}, 5_000
+      {{task, runner}, log} =
+        ExUnit.CaptureLog.with_log(fn ->
+          started = execute(job)
           Process.sleep(100)
-          assert Process.alive?(runner)
-
-          send(runner, {:finish, :ok})
-          assert Task.await(task) == :apply_failed
+          started
         end)
 
-      assert log =~ "could not renew the claim of msg_id=#{job.id} on claims_gone"
+      assert log =~ "could not renew the claim of msg_id=#{job.id} on claims: unreachable"
+      assert Process.alive?(runner)
+
+      PgQueue.Testing.put_repo(TestRepo)
+      assert eventually(fn -> seconds_left(job) > 500 end)
+      send(runner, {:finish, :ok})
+      assert Task.await(task) == :completed
+    end
+
+    test "stops renewing a claim that is gone, and the job runs on" do
+      job = insert_and_claim(30)
+      report_renewals()
+      {task, runner} = execute(job)
+      assert_receive {:renewal, 1}, 1_000
+
+      assert Pgmq.delete(@queue, job.id)
+      assert_receive {:renewal, 0}, 1_000
+      refute_receive {:renewal, 0}, 200
+
+      send(runner, {:finish, :ok})
+      assert Task.await(task) == :completed
     end
   end
 
@@ -313,6 +337,31 @@ defmodule PgQueue.ClaimTest do
     assert message.msg_id == msg_id
     {:ok, job} = PgQueue.safe_decode(@queue, message)
     job
+  end
+
+  # Runs `job` as a producer's task does, with a beat every 20 ms.
+  defp execute(job) do
+    task = Task.async(fn -> PgQueue.execute_claimed(@queue, job, heartbeat: 20, claim: 600) end)
+    assert_receive {:running, runner}, 5_000
+    {task, runner}
+  end
+
+  # Sends this test each renewal made from here on, with the rows it touched.
+  defp report_renewals do
+    test = self()
+
+    :telemetry.attach(
+      {__MODULE__, test},
+      [:pg_queue, :test_repo, :query],
+      fn _event, _measurements, %{query: query, result: result}, _config ->
+        with true <- query =~ "SET vt = clock_timestamp() + ",
+             {:ok, %{num_rows: rows}} <- result,
+             do: send(test, {:renewal, rows})
+      end,
+      nil
+    )
+
+    on_exit(fn -> :telemetry.detach({__MODULE__, test}) end)
   end
 
   defp claim_of(job), do: [enqueued_at: job.enqueued_at, read_ct: job.attempt]

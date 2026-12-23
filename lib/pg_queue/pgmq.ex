@@ -417,14 +417,14 @@ defmodule PgQueue.Pgmq do
 
   Takes `:enqueued_at` (see `delete/3`) and `:read_ct`: given the claim's
   `read_ct`, it touches the message only while nobody has claimed it since.
-  Returns whether it touched it.
+  Returns whether it touched it: `false` too when the queue was dropped.
   """
   @spec renew(queue(), integer(), pos_integer(), keyword()) :: boolean()
   def renew(queue, msg_id, vt_seconds, opts \\ []) do
     {same_claim, params} = same_claim(opts, [msg_id, to_int(vt_seconds)])
 
     %{num_rows: rows} =
-      query!(
+      soft_query(
         "UPDATE pgmq.#{queue_table(queue)} " <>
           "SET vt = clock_timestamp() + $2::integer * interval '1 second' " <>
           "WHERE msg_id = $1#{same_claim}",
@@ -443,7 +443,7 @@ defmodule PgQueue.Pgmq do
   Each claim is `{msg_id, enqueued_at, read_ct}`, as the claimed job has
   them; `nil` for either of the last two matches any. A message that left the
   queue, or that someone claimed since (its `read_ct` moved on), is left
-  alone. Returns how many messages it released.
+  alone. Returns how many messages it released, 0 when the queue was dropped.
   """
   @spec release(queue(), [{integer(), DateTime.t() | nil, non_neg_integer() | nil}]) ::
           non_neg_integer()
@@ -451,7 +451,7 @@ defmodule PgQueue.Pgmq do
 
   def release(queue, claims) when is_list(claims) do
     %{num_rows: rows} =
-      query!(
+      soft_query(
         "UPDATE pgmq.#{queue_table(queue)} AS q " <>
           "SET vt = clock_timestamp(), read_ct = GREATEST(q.read_ct - 1, 0) " <>
           "FROM unnest($1::bigint[], $2::timestamptz[], $3::integer[]) " <>

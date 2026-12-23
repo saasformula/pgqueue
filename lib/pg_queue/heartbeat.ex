@@ -13,7 +13,9 @@ defmodule PgQueue.Heartbeat do
   # The link takes the heartbeat down with the job's process, so a job killed
   # mid-run renews nothing more. The heartbeat itself never takes the job
   # down: a renewal that fails, as on a database blip, is logged, and the
-  # next beat tries again.
+  # next beat tries again. One that finds the claim gone (the message was
+  # deleted or claimed again, or the queue dropped) is the last: there is
+  # nothing left to renew.
   #
   # The job's process stops it before applying the job's outcome, and waits
   # for its reply, so no renewal lands after the outcome: a retry's backoff or
@@ -85,21 +87,20 @@ defmodule PgQueue.Heartbeat do
     receive do
       {:stop, from, ref} -> send(from, {ref, :stopped})
     after
-      interval ->
-        renew(claim)
-        beat(claim, interval)
+      interval -> beat(claim, if(renew(claim) == :gone, do: :infinity, else: interval))
     end
   end
 
   defp renew(%{queue: queue, msg_id: msg_id} = claim) do
-    Pgmq.renew(queue, msg_id, claim.claim_seconds, claim.opts)
+    if Pgmq.renew(queue, msg_id, claim.claim_seconds, claim.opts), do: :renewed, else: :gone
   rescue
-    error -> warn(queue, msg_id, Exception.message(error))
+    error -> failed(queue, msg_id, Exception.message(error))
   catch
-    :exit, reason -> warn(queue, msg_id, inspect(reason))
+    :exit, reason -> failed(queue, msg_id, inspect(reason))
   end
 
-  defp warn(queue, msg_id, why) do
+  defp failed(queue, msg_id, why) do
     Logger.warning("PgQueue: could not renew the claim of msg_id=#{msg_id} on #{queue}: #{why}")
+    :failed
   end
 end

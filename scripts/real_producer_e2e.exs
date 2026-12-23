@@ -506,7 +506,7 @@ try do
   # was claimed for 10 minutes; another producer then runs it.
   IO.puts("-- a producer shutting down releases its running job --")
   q = :val_release
-  {:ok, listener} = Postgrex.Notifications.start_link(Repo.config())
+  {:ok, listener} = Postgrex.Notifications.start_link(Repo.config() ++ [sync_connect: true])
   {:ok, _ref} = Postgrex.Notifications.listen(listener, Pgmq.notify_channel(q))
   {:ok, %{id: rel_id}} = PgQueue.insert(Worker.new(%{"outcome" => "sleep", "ms" => 1_500}, queue: q))
   # The insert's own notification, if pgmq's insert trigger is on.
@@ -524,6 +524,7 @@ try do
       2_000 -> false
     end
 
+  GenServer.stop(listener)
   check.("the queue was notified as the producer shut down", notified)
 
   [released] = Pgmq.list(q)

@@ -167,15 +167,38 @@ defmodule PgQueue.StartStopTest do
                PgQueue.start_queue(:sst_extra,
                  concurrency: 2,
                  poll_interval: 5_000,
-                 job_timeout: 90_000
+                 job_timeout: 90_000,
+                 heartbeat: 20_000
                )
 
       assert %{concurrency: 2, poll_interval: 5_000, job_timeout: 90_000, fifo: false} =
-               :sys.get_state(producer("sst_extra"))
+               state = :sys.get_state(producer("sst_extra"))
 
-      insert("sst_extra", "a")
+      assert state.heartbeat == 20_000
+
+      %{id: msg_id} = insert("sst_extra", "a")
       nudge("sst_extra")
       send(assert_running("sst_extra", "a"), :continue)
+      assert eventually(fn -> status("sst_extra", msg_id) == "completed" end)
+    end
+
+    # Between two renewals the claim would lapse, and the job run twice.
+    test "refuses a heartbeat that isn't shorter than the job_timeout it comes to" do
+      start_queues([sst_main: [concurrency: 1, job_timeout: 90_000]], heartbeat: 20_000)
+      refused = ~r/renews its claim every .*, so its :job_timeout must be finite and longer/
+
+      for {queue, opts} <- [
+            {"sst_extra", [job_timeout: 5_000, heartbeat: 5_000]},
+            # Against the global heartbeat, then the entry's job_timeout.
+            {"sst_extra", [job_timeout: 10_000]},
+            {"sst_extra", [job_timeout: :infinity]},
+            {:sst_main, [heartbeat: 90_000]}
+          ] do
+        assert_raise ArgumentError, refused, fn -> PgQueue.start_queue(queue, opts) end
+      end
+
+      assert running() == ["sst_main"]
+      assert :ok = PgQueue.start_queue("sst_extra", job_timeout: 10_000, heartbeat: 2_000)
     end
 
     test "leaves a queue that already runs as it is" do
@@ -209,9 +232,10 @@ defmodule PgQueue.StartStopTest do
                pid && Process.alive?(pid) && !:sys.get_state(pid).draining
              end)
 
-      insert(:sst_main, "again")
+      %{id: msg_id} = insert(:sst_main, "again")
       nudge(:sst_main)
       send(assert_running(:sst_main, "again"), :continue)
+      assert eventually(fn -> status(:sst_main, msg_id) == "completed" end)
       assert supervisors() == 1
     end
 
@@ -308,6 +332,18 @@ defmodule PgQueue.StartStopTest do
       assert %{fifo: true} = :sys.get_state(pid)
     end
 
+    test "a fifo queue that waits for its index keeps no shutdown waiting" do
+      start_queues([])
+      PgQueue.Testing.put_repo(BlockedRepo)
+      on_exit(fn -> PgQueue.Testing.put_repo(TestRepo) end)
+      assert :ok = GenServer.call(QueueManager, {:start, "sst_extra", [fifo: true]}, 1_000)
+      assert_receive {:query, _pid}, 1_000
+
+      # Not the 5 s its supervisor would give it.
+      {took, :ok} = :timer.tc(fn -> stop_supervised!(LocalQueues) end, :millisecond)
+      assert took < 1_000
+    end
+
     test "a started queue is pruned" do
       start_queues([])
       :ok = PgQueue.start_queue("sst_extra")
@@ -342,6 +378,8 @@ defmodule PgQueue.StartStopTest do
             [concurrency: nil],
             [poll_interval: 0],
             [job_timeout: 0],
+            [heartbeat: 0],
+            [heartbeat: :infinity],
             [fifo: 1],
             [prefix: "sst_"]
           ] do
@@ -356,6 +394,67 @@ defmodule PgQueue.StartStopTest do
     test "start and stop are an error where no queue runs" do
       assert {:error, :not_running} = PgQueue.start_queue(:sst_main)
       assert {:error, :not_running} = PgQueue.stop_queue(:sst_main)
+    end
+  end
+
+  describe "the running jobs" do
+    test "are handed back when the node shuts down, a stopped queue's too" do
+      start_queues(sst_main: 1, sst_other: 1)
+
+      jobs =
+        for queue <- [:sst_main, :sst_other] do
+          insert(queue, "a")
+          nudge(queue)
+          assert_running(queue, "a")
+        end
+
+      :ok = PgQueue.stop_queue(:sst_main)
+      stop_supervised!(LocalQueues)
+
+      refute Enum.any?(jobs, &Process.alive?/1)
+      for queue <- [:sst_main, :sst_other], do: assert([%{read_ct: 1}] = Pgmq.read(queue, 60, 1))
+    end
+
+    # There is no message left to hand back, and its owner may well have
+    # dropped it from the job itself.
+    test "run on when their queue is dropped" do
+      start_queues(sst: [prefix: "sst_extra", concurrency: 1])
+      insert("sst_extra", "a")
+      nudge("sst_extra")
+      job = assert_running("sst_extra", "a")
+
+      Pgmq.drop("sst_extra")
+      settle()
+      assert eventually(fn -> running() == [] and supervisors() == 0 end)
+
+      ref = Process.monitor(job)
+      send(job, :continue)
+      assert_receive {:DOWN, ^ref, :process, ^job, :normal}, 2_000
+    end
+
+    # A producer traps exits to hand its jobs back, but must not outlive the
+    # registry: with no name, neither a stop nor the notifier would find it.
+    test "run on when the registry crashes, and their producer gets its name back" do
+      start_queues(sst_main: 1)
+      %{id: msg_id} = insert(:sst_main, "a")
+      nudge(:sst_main)
+      job = assert_running(:sst_main, "a")
+      old = producer(:sst_main)
+      :sys.get_state(old)
+
+      [{_id, partition, _type, _modules}] = Supervisor.which_children(PgQueue.Registry)
+      Process.exit(partition, :kill)
+
+      assert eventually(fn -> not Process.alive?(old) end)
+      # Should its restarts run out before the registry is back, the manager's
+      # next check starts the queue again.
+      assert eventually(fn ->
+               settle()
+               producer(:sst_main) != nil
+             end)
+
+      send(job, :continue)
+      assert eventually(fn -> status(:sst_main, msg_id) == "completed" end)
     end
   end
 
@@ -393,8 +492,30 @@ defmodule PgQueue.StartStopTest do
 
       assert %{concurrency: 4, job_timeout: :infinity} = :sys.get_state(producer("sst_extra"))
 
+      signal(%{
+        action: "start_queue",
+        queue: "sst_other",
+        opts: %{job_timeout: 90_000, heartbeat: 20_000}
+      })
+
+      assert %{job_timeout: 90_000, heartbeat: 20_000} = :sys.get_state(producer("sst_other"))
+      :ok = PgQueue.stop_queue("sst_other", local_only: true)
+
       signal(%{action: "stop_queue", queue: "sst_main", opts: %{}})
       assert eventually(fn -> running() == ["sst_extra"] end)
+    end
+
+    # The node that sent it checked its options against its own config.
+    test "a start that doesn't fit this node's config is not made here" do
+      start_notifier([])
+      start_queues([], notify: true, heartbeat: 20_000)
+
+      signal(%{action: "start_queue", queue: "sst_extra", opts: %{job_timeout: 10_000}})
+      settle()
+      assert running() == []
+
+      signal(%{action: "start_queue", queue: "sst_extra", opts: %{job_timeout: 90_000}})
+      assert %{heartbeat: 20_000} = :sys.get_state(producer("sst_extra"))
     end
 
     test "signals this version doesn't know, or can't read, are ignored" do

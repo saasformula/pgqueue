@@ -26,6 +26,9 @@ install (100% pl/pgSQL, no `CREATE EXTENSION`).
 - At-least-once delivery with per-queue concurrency limits.
 - `Ecto.Multi` steps (`insert/3,4`, `insert_all/3,4`) that enqueue jobs with
   the rest of a transaction.
+- **Quick recovery, however long the job** — with a `heartbeat`, a running
+  job renews its claim, so a crashed node's jobs run elsewhere within a short
+  `job_timeout`; a node that shuts down hands its running jobs back at once.
 - Retries with exponential backoff (Oban-style `max_attempts`, a per-worker
   `backoff:` shape or `backoff/1`), per-attempt `timeout:`, plus
   `{:cancel, _}`, `{:discard, _}`, and attempt-neutral `{:snooze, _}`.
@@ -83,7 +86,7 @@ install (100% pl/pgSQL, no `CREATE EXTENSION`).
      queues: [default: 10, mailers: 5, webhooks: [concurrency: 5, fifo: true]],
      notify: true,
      poll_interval: :timer.seconds(1),
-     job_timeout: 300,
+     job_timeout: :timer.minutes(5),
      prune_max_age: 60 * 60 * 24 * 7,
      prune_interval: :timer.hours(1)
    ```
@@ -98,10 +101,14 @@ install (100% pl/pgSQL, no `CREATE EXTENSION`).
    its job runs, and lapses once its runner is gone:
    `layouts: [concurrency: 2, job_timeout: 90_000, heartbeat: 20_000]` runs
    a job for as long as it needs, and claims a crashed runner's job again
-   within 90 seconds. A producer that shuts down, as in a deploy, stops its
-   running jobs and makes them visible again at once, without counting the
-   attempt, so another instance runs them right away. Other keys: `notify_throttle_ms`
-   (default 250), `queue_scan_interval`
+   within 90 seconds. It must be shorter than the queue's `job_timeout`, which
+   can't be `:infinity` then: `PgQueue.child_specs/0` raises otherwise.
+
+   A producer that shuts down, as in a deploy, stops its running jobs and
+   makes them visible again at once, with or without a heartbeat and without
+   counting the attempt, so another instance runs them right away.
+
+   Other keys: `notify_throttle_ms` (default 250), `queue_scan_interval`
    (see below), `crontab` and `timezone` (see "Scheduled jobs"), `extensions`
    (see below), `testing` (`:inline` / `:manual`),
    `db_worker_logs` (default `true`, see "Telemetry and worker_logs"),
@@ -289,9 +296,10 @@ paused queue. A queue created after `pause_all_queues/0` is not paused.
 :ok = PgQueue.stop_queue(:mailers, local_only: true)
 ```
 
-A stopped queue claims nothing more; its running jobs finish and its messages
-stay. With `notify: true` a start or stop reaches every node, unless
-`local_only: true`. Without `notify: true` only the calling node changes.
+A stopped queue claims nothing more; its running jobs finish (or are handed
+back, if the node shuts down first) and its messages stay. With `notify: true`
+a start or stop reaches every node, unless `local_only: true`. Without
+`notify: true` only the calling node changes.
 
 With `notify: true`, a call in a transaction takes effect at the commit, on the
 calling node too, and not at all on a rollback, so a queue can be created and

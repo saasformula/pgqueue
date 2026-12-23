@@ -20,8 +20,9 @@ defmodule PgQueue.Producer do
   it kills the jobs it is running and makes their messages visible again at
   once, taking back the attempt each claim counted, then notifies the queue,
   so another instance runs them right away instead of after their claim runs
-  out. A job that finished first keeps its outcome. A producer that crashes
-  leaves its jobs running: they acknowledge themselves.
+  out. That includes the jobs a stopped queue was still finishing. A job that
+  finished first keeps its outcome. A producer that crashes, or whose queue
+  was dropped, leaves its jobs running: they acknowledge themselves.
 
   A single periodic timer drives polling; finishing a job triggers an immediate
   top-up dispatch without stacking extra timers, and `PgQueue.Notifier` can
@@ -99,9 +100,6 @@ defmodule PgQueue.Producer do
       claim_queued: false
     }
 
-    # So a shutdown runs terminate/2, which releases the running jobs.
-    Process.flag(:trap_exit, true)
-
     # No query in here: `PgQueue.QueueManager` waits for it, and would keep
     # every other start and stop on this node waiting too.
     {:ok, configure(state, opts), {:continue, :poll}}
@@ -127,6 +125,11 @@ defmodule PgQueue.Producer do
 
   def handle_continue(:poll, state) do
     ensure_fifo_index(state)
+
+    # So a shutdown runs terminate/2, which releases the running jobs. Only
+    # from here on, before the first claim: a shutdown need not wait for the
+    # index.
+    Process.flag(:trap_exit, true)
     {:noreply, state |> dispatch() |> schedule_poll()}
   end
 
@@ -135,6 +138,10 @@ defmodule PgQueue.Producer do
 
   # The queue was stopped on this node.
   def handle_info(:drain, state), do: continue(%{state | draining: true})
+
+  # The queue no longer exists, so its running jobs have no message to hand
+  # back: they run on, on their own.
+  def handle_info(:dropped, state), do: {:stop, :normal, %{state | running: %{}}}
 
   # It was started again before the running jobs finished, maybe with other
   # options, which apply from now on: hence the new timer. A timer that has
@@ -178,6 +185,13 @@ defmodule PgQueue.Producer do
     safe_apply_result(state.queue, job, {:error, {:down, reason}})
     continue(%{state | running: running})
   end
+
+  # Exits are trapped for the shutdown alone (its supervisor's never comes
+  # here): any other linked process still takes the producer down with it.
+  # That is `PgQueue.Registry`, which would come back without this producer's
+  # name, leaving it running where neither a stop nor the notifier finds it.
+  def handle_info({:EXIT, _pid, reason}, state) when reason != :normal,
+    do: {:stop, reason, state}
 
   def handle_info(_msg, state), do: {:noreply, state}
 
