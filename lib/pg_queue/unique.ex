@@ -45,8 +45,9 @@ defmodule PgQueue.Unique do
     * A finished job counts while the archive holds it, if it was enqueued
       within `:period` and its outcome is among `:states`. The pruner bounds
       even `period: :infinity`: past `prune_max_age` the job is gone and no
-      longer counts, as with Oban's pruner. A job whose outcome is still
-      being recorded counts whatever it turns out to be.
+      longer counts, as with Oban's pruner. A job archived without an
+      outcome, as by calling `pgmq.archive` directly, counts under any
+      `:states` that count finished jobs.
     * A job that completes under `ack: :delete` or `ack: :ignore` leaves
       no archive row (a cancelled or discarded one is always archived), so
       `:states` that count completed jobs (`:successful`, the default, and

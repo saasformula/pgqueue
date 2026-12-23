@@ -43,10 +43,11 @@ Grouped by concern. Each decision gives its reason and ends with the modules beh
 
 ### Storage: pgmq
 
-- **pgmq does the queueing.** pgmq handles claiming (`FOR UPDATE SKIP LOCKED`), the visibility timeout and the delivery count (`read_ct`). `PgQueue.Pgmq` adds only what pgmq lacks: an Oban-style `status` and `meta` stamped on the archived row, and `snooze` (`set_vt` plus a `read_ct` rollback). (`PgQueue.Pgmq`)
+- **pgmq does the queueing.** pgmq handles claiming (`FOR UPDATE SKIP LOCKED`), the visibility timeout and the delivery count (`read_ct`). `PgQueue.Pgmq` adds only what pgmq lacks: an Oban-style `status` and `meta` stamped on the archived message, and `snooze` (`set_vt` plus a `read_ct` rollback). (`PgQueue.Pgmq`)
 - **pgmq is vendored as pure SQL.** It installs without `CREATE EXTENSION`, so it runs on a stock Postgres image. The installer splits the script into statements itself, because Ecto's Postgres adapter runs one statement per query. The install is atomic and idempotent, and runs from a migration or on its own. (`PgQueue.Migration`, `mix pgqueue.install`)
 - **A message is addressed by `msg_id` and `enqueued_at`.** A queue that is dropped and created again restarts its ids at 1, so an id alone could acknowledge the new queue's message. (`PgQueue.Pgmq`, `PgQueue`)
 - **Acks report whether they removed the message.** `delete/3` and `archive/5` return that, so a caller acking inside its own transaction can roll back when another execution got there first. (`PgQueue.Pgmq`)
+- **A job is archived with its outcome, in one statement.** `archive/5` stamps the outcome on the queued message and passes it to `pgmq.archive` in the same statement, so a process killed at any point can't leave an archived job without a status, which a chain's hold would miss. Two statements in a transaction would be as safe, for three more round trips per job (the second statement, `BEGIN` and `COMMIT`). Copying `pgmq.archive`'s SQL would write less, but would tie pgqueue to the columns of one pgmq version, and a host may have installed another. Only when the message is already gone does a second statement run, to stamp one archived elsewhere without a status. (`PgQueue.Pgmq`)
 - **Frequent statements are prepared.** Claiming, sending and acking run as named prepared statements, one round trip each instead of two. Behind a pooler in transaction mode, which can't keep prepared statements, `prepared_statements: false` turns this off. (`PgQueue.Pgmq`)
 
 ### Queues

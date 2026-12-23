@@ -418,11 +418,11 @@ defmodule PgQueue.UniqueTest do
       assert {:ok, %{conflict?: false}} = enqueue(PeriodWorker.new(%{n: 1}))
     end
 
-    test "counts an archived job whose outcome is not recorded yet" do
+    test "counts an archived job that has no outcome" do
       {:ok, %{id: id}} = enqueue(SuccessfulWorker.new(%{outcome: "discard"}))
       assert %{discarded: 1} = PgQueue.drain_queue(@queue)
 
-      # As between pgmq.archive and the stamp of the outcome that follows it.
+      # As when pgmq.archive is called directly.
       TestRepo.query!("UPDATE pgmq.a_uniques SET message = message - '__pgqueue_status'")
 
       assert {:ok, %{id: ^id, conflict?: true}} =
