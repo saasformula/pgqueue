@@ -54,7 +54,8 @@ defmodule PgQueue.QueueManager do
     "concurrency" => :concurrency,
     "fifo" => :fifo,
     "poll_interval" => :poll_interval,
-    "job_timeout" => :job_timeout
+    "job_timeout" => :job_timeout,
+    "heartbeat" => :heartbeat
   }
 
   # ── Public API ──
@@ -67,18 +68,18 @@ defmodule PgQueue.QueueManager do
     Queues.validate_start_opts!(opts)
     signal? = signal?(local_only)
 
-    cond do
-      Process.whereis(__MODULE__) == nil ->
-        {:error, :not_running}
-
-      not exists?(name, signal?) ->
-        {:error, :unknown_queue}
-
-      true ->
+    with :ok <- call({:check, name, opts}) do
+      if exists?(name, signal?) do
         # A node without configured queues may never have created the table
         # every claim reads.
         Pause.ensure_table(Config.repo())
         change({:start, name, opts}, signal?)
+      else
+        {:error, :unknown_queue}
+      end
+    else
+      {:error, :not_running} -> {:error, :not_running}
+      {:error, why} -> raise ArgumentError, "queue #{inspect(name)} #{why}"
     end
   end
 
@@ -215,6 +216,7 @@ defmodule PgQueue.QueueManager do
       check_interval: Keyword.get(opts, :scan_interval, Config.fetch!(:queue_scan_interval)),
       poll_interval: Keyword.get(opts, :poll_interval, Config.fetch!(:poll_interval)),
       job_timeout: Keyword.get(opts, :job_timeout, Config.fetch!(:job_timeout)),
+      heartbeat: Keyword.get(opts, :heartbeat, Config.fetch!(:heartbeat)),
       notify: Keyword.get(opts, :notify, Config.fetch!(:notify)),
       signal_timeout: Keyword.get(opts, :signal_timeout, @signal_timeout),
       # signal id => {caller, request, timer}, for the callers on this node
@@ -235,13 +237,28 @@ defmodule PgQueue.QueueManager do
     {:ok, start_missing(state)}
   end
 
+  # Whether the options given for a queue fit those it gets from the config.
+  # Asked before the change, so that the caller gets the error.
   @impl true
+  def handle_call({:check, name, given}, _from, state),
+    do: {:reply, check(producer_opts(state, name, given)), state}
+
   def handle_call({:start, name, given}, _from, state) do
+    opts = producer_opts(state, name, given)
+
     if match?({:running, _opts}, lookup(name)) and is_map_key(state.supervisors, name) do
       {:reply, :ok, state}
     else
-      {reply, state} = start(state, name, producer_opts(state, name, given))
-      {:reply, reply, state}
+      # Another node checked them against its own config, which may differ.
+      case check(opts) do
+        :ok ->
+          {reply, state} = start(state, name, opts)
+          {:reply, reply, state}
+
+        {:error, why} ->
+          Logger.error("PgQueue: could not start queue #{name}: it #{why}")
+          {:reply, {:error, :start_failed}, state}
+      end
     end
   end
 
@@ -345,6 +362,8 @@ defmodule PgQueue.QueueManager do
 
   # ── Starting and stopping ──
 
+  defp check(opts), do: Queues.check_heartbeat(opts[:heartbeat], opts[:job_timeout])
+
   defp start(state, name, opts) do
     put(name, :running, opts)
 
@@ -386,7 +405,10 @@ defmodule PgQueue.QueueManager do
     end
   end
 
+  # The producer is told first, as the shutdown below would have it stop its
+  # jobs and hand them back to a queue that is gone.
   defp drop(state, name) do
+    with {_status, opts} <- lookup(name), do: tell(opts, :dropped)
     :ets.delete(@table, name)
     {supervisor, supervisors} = Map.pop(state.supervisors, name)
 
@@ -423,7 +445,7 @@ defmodule PgQueue.QueueManager do
   # restart budget. Temporary: once that is spent the queue stops, neither
   # restarted nor counted by PgQueue.QueueSupervisor, until the next check. The
   # producer is restarted when it crashes, and takes the supervisor down with
-  # it when it exits normally, which it does only once drained.
+  # it when it exits normally, which it does only once drained or dropped.
   defp queue_supervisor(name, opts) do
     producer =
       Supervisor.child_spec({Producer, opts}, restart: :transient, significant: true)
@@ -491,6 +513,7 @@ defmodule PgQueue.QueueManager do
       fifo: entry[:fifo],
       poll_interval: entry[:poll_interval] || state.poll_interval,
       job_timeout: entry[:job_timeout] || state.job_timeout,
+      heartbeat: entry[:heartbeat] || state.heartbeat,
       # Nothing here may create a queue the config does not name: its owner
       # may drop it at any time.
       runtime: exact == nil

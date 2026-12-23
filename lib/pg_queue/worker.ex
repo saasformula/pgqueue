@@ -35,9 +35,9 @@ defmodule PgQueue.Worker do
 
   `timeout: ms` (or a `timeout/1` definition) bounds each attempt: past it the
   run is killed and fails with `{:error, {:timeout, ms}}`, retried or discarded
-  like any failure. Keep it below the queue's `job_timeout` (the visibility
-  timeout), or the message is claimed again while the first run still goes.
-  Default `:infinity`.
+  like any failure. Without a `heartbeat` on the queue, keep it below the
+  queue's `job_timeout` (the visibility timeout), or the message is claimed
+  again while the first run still goes. Default `:infinity`.
 
   A worker can also define `on_discard/2`, called when the queue gives up on a
   job, right before its message is archived `discarded` (see the callback).
@@ -51,7 +51,9 @@ defmodule PgQueue.Worker do
     * `:delete` — deleted; nothing is kept.
     * `:ignore` — left alone, for a worker that deletes its message in the
       transaction that records its work. A message the worker didn't delete
-      is delivered again when its visibility timeout runs out.
+      is delivered again when its visibility timeout runs out. On a queue
+      with a `heartbeat`, delete it last: from then until the transaction
+      ends, a renewal waits for it, holding a database connection.
 
   Set it on the worker or per job:
 

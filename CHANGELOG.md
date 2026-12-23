@@ -19,9 +19,18 @@ follows [Semantic Versioning](https://semver.org/).
   one once its running jobs finish. Both reach every node with `notify: true`,
   at the commit when called in a transaction, or this node only with
   `local_only: true`, and last until the node restarts.
+- A `heartbeat` (ms), global or per queue, renews a running job's claim for
+  another `job_timeout` each time. A job can then run for as long as it needs
+  on a queue with a short `job_timeout`, and a crashed node's jobs are claimed
+  again within that time. Off by default. It must be shorter than the queue's
+  `job_timeout`, or pgqueue refuses to start the queue.
 
 ### Changed
 
+- A producer that shuts down, as in a deploy, now stops its running jobs and
+  hands them back at once: another node runs them right away, whatever their
+  `job_timeout`, and the attempt isn't counted. They used to stay claimed
+  until their `job_timeout` passed, 3 days with the default `:infinity`.
 - Each configured queue now runs under a supervisor of its own, as queues
   created at runtime do. One whose producer keeps crashing stops alone and is
   started again within `queue_scan_interval`; its crashes no longer count
