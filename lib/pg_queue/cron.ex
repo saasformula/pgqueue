@@ -277,7 +277,7 @@ defmodule PgQueue.Cron do
     case {args, Keyword.keys(job_opts) -- @job_opts} do
       {args, []} when is_map(args) ->
         # validates now to avoid failing at each due minute
-        validate_job!(worker, args, opts)
+        validate_job!(worker, args, job_opts)
 
         %{
           key: key(schedule, worker, args),
@@ -307,7 +307,7 @@ defmodule PgQueue.Cron do
             "expected {expression, worker} or {expression, worker, opts}"
   end
 
-  defp validate_job!(worker, args, opts), do: worker.new(args, job_opts)
+  defp validate_job!(worker, args, job_opts), do: worker.new(args, job_opts)
 
   defp cron_metadata(schedule), do: %{cron: true, cron_expr: schedule}
 
