@@ -80,7 +80,9 @@ defmodule PgQueue.Migration do
       def down, do: :ok
 
   A concurrent build that fails leaves an invalid index of the same name
-  behind, which this skips: drop it, then run again.
+  behind, which this skips: drop it, then run again. Otherwise the next
+  `PgQueue.Pgmq.create/1`, so the next boot, rebuilds it, holding the queue's
+  writes meanwhile.
   """
   def up_unique_indexes(opts) do
     repo = Ecto.Migration.repo()

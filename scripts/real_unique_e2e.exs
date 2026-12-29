@@ -15,7 +15,8 @@
 #   * `Pgmq.create/1`, as every boot runs it, outlasting the repo's query
 #     timeout while the queue's tables are locked, as by a long index build;
 #   * `PgQueue.Migration.up/1` and `up_unique_indexes/1` with
-#     `concurrently: true`, run as real migrations.
+#     `concurrently: true`, run as real migrations, and `Pgmq.create/1`
+#     rebuilding the invalid index a failed concurrent build leaves.
 #
 # Run from the repo root, against the suite's `pgqueue_test` database unless
 # DATABASE_URL names another:
@@ -364,6 +365,27 @@ try do
       ["a_unique_e2e_migrated_unique_idx", true],
       ["q_unique_e2e_migrated_unique_idx", true]
     ]
+  )
+
+  # Two messages with one key make the build fail.
+  Repo.query!("DROP INDEX pgmq.q_unique_e2e_migrated_unique_idx")
+
+  Repo.query!(
+    "INSERT INTO pgmq.q_unique_e2e_migrated (vt, headers) " <>
+      "SELECT now(), '{\"x-pgqueue-unique\": \"k\"}' FROM generate_series(1, 2)"
+  )
+
+  [build_queue_index, _archive] =
+    Pgmq.unique_indexes_sql(:unique_e2e_migrated, concurrently: true)
+
+  {:error, _unique_violation} = Repo.query(build_queue_index)
+  Repo.query!("DELETE FROM pgmq.q_unique_e2e_migrated")
+  left_invalid? = ["q_unique_e2e_migrated_unique_idx", false] in index_state.()
+  :ok = Pgmq.create(:unique_e2e_migrated)
+
+  check.(
+    "Pgmq.create/1 rebuilds the invalid index of a failed concurrent build",
+    left_invalid? and Enum.all?(index_state.(), fn [_name, valid?] -> valid? end)
   )
 
   {:ok, first} = insert.(IncompleteWorker.new(%{"n" => 1}, queue: :unique_e2e_migrated))

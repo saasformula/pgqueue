@@ -88,7 +88,7 @@ defmodule PgQueue.Pgmq do
   @doc """
   Creates `queue` and its archive if absent (idempotent). Wraps `pgmq.create`.
 
-  It also creates the indexes unique jobs use when they are missing (see
+  It also builds the indexes unique jobs use when missing or invalid (see
   `PgQueue.Unique`), and sends the queue's name on `queue_created_channel/0`,
   delivered when the transaction commits, so every instance whose config has
   a matching prefix entry starts reading the queue at once (see
@@ -116,12 +116,29 @@ defmodule PgQueue.Pgmq do
 
         # pgmq takes names pgqueue cannot build table names from (see
         # `valid_name?/1`): those get no indexes, rather than an error.
-        if valid_name?(name), do: Enum.each(unique_indexes_sql(name), &ddl!(&1, []))
+        if valid_name?(name) do
+          Enum.each(unique_indexes_sql(name), &ddl!(&1, []))
+          rebuild_invalid_indexes(name)
+        end
       end,
       timeout: :infinity
     )
 
     :ok
+  end
+
+  # A concurrent build that failed leaves an invalid index behind: `IF NOT
+  # EXISTS` takes it for built, and unique inserts cannot use it. None is still
+  # being built here, as pgmq.create waits for that on both tables.
+  defp rebuild_invalid_indexes(name) do
+    %{rows: rows} =
+      query!(
+        "SELECT indexrelid::regclass::text FROM pg_index WHERE NOT indisvalid " <>
+          "AND indexrelid IN (to_regclass($1), to_regclass($2))",
+        ["pgmq.q_#{name}_unique_idx", "pgmq.a_#{name}_unique_idx"]
+      )
+
+    Enum.each(rows, fn [index] -> ddl!("REINDEX INDEX #{index}", []) end)
   end
 
   defp ddl!(sql, params), do: repo().query!(sql, params, timeout: :infinity)
