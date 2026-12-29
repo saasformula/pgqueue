@@ -391,6 +391,21 @@ defmodule PgQueue.UniqueTest do
       refute second == first
     end
 
+    test "says a job that conflicted before is enqueued, once it is" do
+      {:ok, _holder} = enqueue(IncompleteWorker.new(%{n: 1}))
+      {:ok, %{conflict?: true} = job} = enqueue(IncompleteWorker.new(%{n: 1}))
+      assert %{completed: 1} = PgQueue.drain_queue(@queue)
+
+      assert {:ok, %{id: id, conflict?: false}} = enqueue(job)
+      assert queued_ids() == [id]
+
+      # Sent in a batch, too, as a job that is no longer unique.
+      assert [%{conflict?: false}, %{conflict?: false}] =
+               with_testing_mode(:manual, fn ->
+                 PgQueue.insert_all(List.duplicate(%{job | unique: nil}, 2))
+               end)
+    end
+
     test "counts a completed job by default, but not a cancelled or discarded one" do
       {:ok, %{id: completed}} = enqueue(SuccessfulWorker.new(%{outcome: "ok"}))
       {:ok, _job} = enqueue(SuccessfulWorker.new(%{outcome: "cancel"}))

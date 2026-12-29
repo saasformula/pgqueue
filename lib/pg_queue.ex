@@ -229,9 +229,17 @@ defmodule PgQueue do
   # shape whether it runs inline (in-memory) or after a JSON/jsonb round-trip
   # through the queue — matching how Oban stringifies args at build time. The
   # queue is checked again here: a job need not come from a worker's `new/2`.
+  # Nor need it be new: one an earlier insert returned with `conflict?: true`
+  # may be inserted again, and says so only if it conflicts again.
   defp normalize(%Job{} = job) do
     Queues.validate_name!(job.queue)
-    %{job | args: json_normalize(job.args), metadata: json_normalize(job.metadata)}
+
+    %{
+      job
+      | args: json_normalize(job.args),
+        metadata: json_normalize(job.metadata),
+        conflict?: false
+    }
   end
 
   @doc """
