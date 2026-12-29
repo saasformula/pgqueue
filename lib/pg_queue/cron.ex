@@ -276,9 +276,8 @@ defmodule PgQueue.Cron do
 
     case {args, Keyword.keys(job_opts) -- @job_opts} do
       {args, []} when is_map(args) ->
-        # Built once now, for its checks (the queue's name, `:ack` with the
-        # worker's `unique:`): at each due minute, it would only fail in the log.
-        worker.new(args, job_opts)
+        # validates now to avoid failing at each due minute
+        validate_job!(worker, args, opts)
 
         %{
           key: key(schedule, worker, args),
@@ -307,6 +306,8 @@ defmodule PgQueue.Cron do
           "PgQueue.Cron: invalid crontab entry #{inspect(entry)}: " <>
             "expected {expression, worker} or {expression, worker, opts}"
   end
+
+  defp validate_job!(worker, args, opts), do: worker.new(args, job_opts)
 
   defp cron_metadata(schedule), do: %{cron: true, cron_expr: schedule}
 
