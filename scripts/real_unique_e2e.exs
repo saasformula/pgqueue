@@ -13,7 +13,8 @@
 #     commits, and is kept when the acknowledgement rolls back or records an
 #     outcome that does not count;
 #   * `Pgmq.create/1`, as every boot runs it, outlasting the repo's query
-#     timeout while the queue's tables are locked, as by a long index build;
+#     timeout while the queue's tables are locked, as by a long index build,
+#     and leaving alone a queue whose index is being built concurrently;
 #   * `PgQueue.Migration.up/1` and `up_unique_indexes/1` with
 #     `concurrently: true`, run as real migrations, and `Pgmq.create/1`
 #     rebuilding the invalid index a failed concurrent build leaves.
@@ -317,6 +318,7 @@ try do
   IO.puts("\n-- creating a queue takes longer than the query timeout --")
 
   {:ok, impatient} = Repo.start_link(name: nil, pool_size: 1, timeout: 100)
+  Repo.query!("DROP INDEX pgmq.a_unique_e2e_unique_idx")
   build = hold.(fn -> Repo.query!("LOCK TABLE pgmq.a_unique_e2e IN SHARE ROW EXCLUSIVE MODE") end)
 
   boot =
@@ -334,6 +336,51 @@ try do
   send(build.pid, :commit)
   Task.await(build)
   check.("Pgmq.create/1 waits past the repo's timeout", waited? and Task.await(boot) == :ok)
+
+  IO.puts("\n-- creating a queue whose index is being built concurrently --")
+
+  # An open transaction that wrote to a table keeps a concurrent build on it
+  # from finishing.
+  for table <- ["q_unique_e2e", "a_unique_e2e"] do
+    index = table <> "_unique_idx"
+    Repo.query!("DROP INDEX pgmq.#{index}")
+    writer = hold.(fn -> Repo.query!("LOCK TABLE pgmq.#{table} IN ROW EXCLUSIVE MODE") end)
+
+    sql =
+      Enum.find(Pgmq.unique_indexes_sql(:unique_e2e, concurrently: true), &(&1 =~ index))
+
+    build = Task.async(fn -> Repo.query!(sql, [], timeout: :infinity) end)
+
+    building? =
+      Enum.any?(1..500, fn _ ->
+        Process.sleep(10)
+
+        Repo.query!("SELECT 1 FROM pg_index WHERE indexrelid = to_regclass($1)", [
+          "pgmq." <> index
+        ]).num_rows ==
+          1
+      end)
+
+    boot = Task.async(fn -> Pgmq.create(:unique_e2e) end)
+    booted? = Task.yield(boot, 1_000) == {:ok, :ok}
+    send_job = Task.async(fn -> Pgmq.send(:unique_e2e, %{}) end)
+    sent? = match?({:ok, {:ok, _id}}, Task.yield(send_job, 1_000))
+    still_building? = Task.yield(build, 0) == nil
+
+    send(writer.pid, :commit)
+    Task.await(writer)
+    Task.await(build, 15_000)
+
+    %{rows: [[valid?]]} =
+      Repo.query!("SELECT indisvalid FROM pg_index WHERE indexrelid = to_regclass($1)", [
+        "pgmq." <> index
+      ])
+
+    check.(
+      "#{index}: a boot returns at once, sends go on, and the build finishes",
+      building? and booted? and sent? and still_building? and valid?
+    )
+  end
 
   IO.puts("\n-- migrations --")
 

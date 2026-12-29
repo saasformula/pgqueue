@@ -93,14 +93,42 @@ defmodule PgQueue.Pgmq do
   delivered when the transaction commits, so every instance whose config has
   a matching prefix entry starts reading the queue at once (see
   `PgQueue.Discovery`).
+
+  A queue that has it all, or whose indexes are being built concurrently, is
+  left as it is, without a lock on its tables.
   """
   @spec create(queue()) :: :ok
   def create(queue) do
     name = to_string(queue)
 
-    provision(name, fn ->
-      ddl!("SELECT pgmq.create($1), pg_notify($2, $1)", [name, @queue_created_channel])
-    end)
+    if valid_name?(name) and provisioned?(name) do
+      query!("SELECT pg_notify($1, $2)", [@queue_created_channel, name])
+      :ok
+    else
+      provision(name, fn ->
+        ddl!("SELECT pgmq.create($1), pg_notify($2, $1)", [name, @queue_created_channel])
+      end)
+    end
+  end
+
+  # Whether `create/1` has nothing to do. Asked first, as every boot creates
+  # every configured queue and `IF NOT EXISTS` locks the tables regardless:
+  # during a concurrent build of an index it would wait for that build, the
+  # queue's sends and claims waiting behind it, and could deadlock with it.
+  # That build leaves a valid index, or an invalid one for the next `create/1`.
+  defp provisioned?(name) do
+    sql = """
+    SELECT to_regclass($1) IS NOT NULL AND to_regclass($2) IS NOT NULL AND (
+      (SELECT count(*) = 2 FROM pg_index
+       WHERE indisvalid AND indexrelid IN (to_regclass($3), to_regclass($4)))
+      OR EXISTS (SELECT 1 FROM pg_stat_progress_create_index
+                 WHERE datname = current_database() AND command LIKE '%CONCURRENTLY'
+                   AND index_relid IN (to_regclass($3), to_regclass($4))))
+    """
+
+    tables = ["pgmq.q_#{name}", "pgmq.a_#{name}"]
+    %{rows: [[provisioned?]]} = query!(sql, tables ++ Enum.map(tables, &(&1 <> "_unique_idx")))
+    provisioned?
   end
 
   # pgmq.create, then the unique jobs' indexes, in one transaction: the queue
@@ -570,7 +598,12 @@ defmodule PgQueue.Pgmq do
     name = to_string(queue)
 
     with :ok <- ensure_exists(name, opts) do
-      query!("SELECT pgmq.create_fifo_index($1)", [name])
+      # Not even asked for when it is there: see `provisioned?/1`.
+      query!(
+        "SELECT pgmq.create_fifo_index($1) WHERE to_regclass($2) IS NULL",
+        [name, "pgmq.#{queue_table(name)}_fifo_idx"]
+      )
+
       :ok
     end
   end

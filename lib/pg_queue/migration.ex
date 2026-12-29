@@ -79,6 +79,9 @@ defmodule PgQueue.Migration do
       def up, do: PgQueue.Migration.up_unique_indexes(queues: [:default], concurrently: true)
       def down, do: :ok
 
+  A node that boots during a concurrent build leaves the queue to it, and its
+  unique inserts there raise until the queue table's index is built.
+
   A concurrent build that fails leaves an invalid index of the same name
   behind, which this skips: drop it, then run again. Otherwise the next
   `PgQueue.Pgmq.create/1`, so the next boot, rebuilds it, holding the queue's
