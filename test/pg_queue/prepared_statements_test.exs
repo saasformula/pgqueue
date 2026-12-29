@@ -11,7 +11,14 @@ defmodule PgQueue.PreparedStatementsTest do
 
   @queue :prepared
 
+  # Each test gets a connection of its own: prepared statements outlive the
+  # sandbox's rollback, so one from the suite's pool may still hold those of
+  # the tests that used it before.
   setup do
+    repo = start_supervised!({TestRepo, name: nil, pool_size: 1})
+    :ok = Ecto.Adapters.SQL.Sandbox.checkout(repo)
+    TestRepo.put_dynamic_repo(repo)
+
     Pgmq.create(@queue)
     :ok
   end
