@@ -56,6 +56,10 @@ defmodule PgQueue.Chain do
       use PgQueue.Chain,
         chain: [by: [args: :account_id], on_cancelled: :hold, on_discarded: :hold]
 
+  If a duplicate of a unique job (see `PgQueue.Unique`) is already queued
+  behind the hold, delete the held job from the archive instead of requeueing
+  it: the duplicate has its key, so requeueing raises.
+
   A hold reads the predecessor's archived record. A cancelled or discarded job
   is archived whatever its `ack`, so a hold works under `ack: :delete` and
   `ack: :ignore` too.
