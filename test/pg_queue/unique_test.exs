@@ -324,7 +324,7 @@ defmodule PgQueue.UniqueTest do
       namespace = Base.decode16!("6ba7b8109dad11d180b400c04fd430c8", case: :lower)
 
       assert Unique.uuid_v8([namespace, "www.example.com"]) ==
-               Ecto.UUID.dump!("5c146b14-3c52-8afd-938a-375d0df1fbf6")
+               "5c146b14-3c52-8afd-938a-375d0df1fbf6"
     end
   end
 

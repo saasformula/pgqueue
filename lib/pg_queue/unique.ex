@@ -156,21 +156,24 @@ defmodule PgQueue.Unique do
   def key(%Job{unique: %{fields: fields, keys: keys}} = job) do
     covered = Map.new(fields, &{@stored_names[&1], value(job, &1, keys)})
 
-    covered |> canonical() |> uuid_v8() |> Ecto.UUID.load!()
+    uuid_v8(canonical(covered))
   end
 
   @doc """
-  The UUIDv8 (RFC 9562) of `data`, as its 16 raw bytes: the first 128 bits of
-  its SHA-256, with the version and variant bits set. The same data always
-  gives the same UUID. `Ecto.UUID.load!/1` turns it into text:
+  The UUIDv8 (RFC 9562) of `data`: the first 128 bits of its SHA-256, with the
+  version and variant bits set. The same data always gives the same UUID.
 
-      iex> "pgqueue" |> PgQueue.Unique.uuid_v8() |> Ecto.UUID.load!()
+      iex> PgQueue.Unique.uuid_v8("pgqueue")
       "66eafb31-f3df-84b5-94d2-eedb85cb4920"
   """
-  @spec uuid_v8(iodata()) :: Ecto.UUID.raw()
+  @spec uuid_v8(iodata()) :: String.t()
   def uuid_v8(data) do
     <<a::48, _version::4, b::12, _variant::2, c::62, _rest::binary>> = :crypto.hash(:sha256, data)
-    <<a::48, 8::4, b::12, 2::2, c::62>>
+
+    <<p1::binary-size(8), p2::binary-size(4), p3::binary-size(4), p4::binary-size(4), p5::binary>> =
+      Base.encode16(<<a::48, 8::4, b::12, 2::2, c::62>>, case: :lower)
+
+    Enum.join([p1, p2, p3, p4, p5], "-")
   end
 
   defp value(%Job{worker: worker}, :worker, _keys), do: to_string(worker)
