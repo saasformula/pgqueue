@@ -79,6 +79,9 @@ defmodule PgQueue.Migration do
       def up, do: PgQueue.Migration.up_unique_indexes(queues: [:default], concurrently: true)
       def down, do: :ok
 
+  A queue that does not exist yet, as in a new database whose queues are created
+  at boot, is skipped: it gets the indexes when it is created.
+
   A node that boots during a concurrent build leaves the queue to it, and its
   unique inserts there raise until the queue table's index is built.
 
@@ -92,10 +95,17 @@ defmodule PgQueue.Migration do
     concurrently = Keyword.get(opts, :concurrently, false)
 
     for queue <- queues(opts),
+        exists?(repo, queue),
         sql <- PgQueue.Pgmq.unique_indexes_sql(queue, concurrently: concurrently),
         do: repo.query!(sql, [], timeout: :infinity)
 
     :ok
+  end
+
+  defp exists?(repo, queue) do
+    table = "pgmq." <> PgQueue.Pgmq.queue_table(queue)
+    %{rows: [[exists?]]} = repo.query!("SELECT to_regclass($1::text) IS NOT NULL", [table])
+    exists?
   end
 
   @doc """
