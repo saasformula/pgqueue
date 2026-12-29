@@ -64,14 +64,14 @@ defmodule PgQueue.Unique do
 
   ## How it is enforced
 
-  The key is the first 128 bits of the SHA-256 of the covered fields as
-  canonical JSON (object keys sorted), in 32 hex digits, carried in the
-  message's `x-pgqueue-unique` header. Each queue has two partial indexes
-  over the messages that carry one: a unique index on the queue table, which
-  is what keeps one queued job per key, and an index on the archive by key
-  and `enqueued_at`, which finds the finished ones. A job without a key has
-  no entry in either and pays nothing: it is enqueued with `pgmq.send` as
-  ever.
+  The key is a UUIDv8 made from the SHA-256 of the covered fields as
+  canonical JSON (object keys sorted; see `uuid_v8/1`), carried in the
+  message's `x-pgqueue-unique` header. Each queue has two partial indexes, on
+  the key as a `uuid`, over the messages that carry one: a unique index on
+  the queue table, which is what keeps one queued job per key, and an index
+  on the archive by key and `enqueued_at`, which finds the finished ones. A
+  job without a key has no entry in either and pays nothing: it is enqueued
+  with `pgmq.send` as ever.
 
   A unique insert is one `INSERT ... ON CONFLICT DO NOTHING` statement: it
   inserts the job, or returns the id of the job holding the key, with no
@@ -156,10 +156,24 @@ defmodule PgQueue.Unique do
   def key(%Job{unique: %{fields: fields, keys: keys}} = job) do
     covered = Map.new(fields, &{@stored_names[&1], value(job, &1, keys)})
 
-    :sha256
-    |> :crypto.hash(canonical(covered))
-    |> binary_part(0, 16)
-    |> Base.encode16(case: :lower)
+    uuid_v8(canonical(covered))
+  end
+
+  @doc """
+  The UUIDv8 (RFC 9562) of `data`: the first 128 bits of its SHA-256, with the
+  version and variant bits set. The same data always gives the same UUID.
+
+      iex> PgQueue.Unique.uuid_v8("pgqueue")
+      "66eafb31-f3df-84b5-94d2-eedb85cb4920"
+  """
+  @spec uuid_v8(iodata()) :: String.t()
+  def uuid_v8(data) do
+    <<a::48, _version::4, b::12, _variant::2, c::62, _rest::binary>> = :crypto.hash(:sha256, data)
+
+    <<p1::binary-size(8), p2::binary-size(4), p3::binary-size(4), p4::binary-size(4), p5::binary>> =
+      Base.encode16(<<a::48, 8::4, b::12, 2::2, c::62>>, case: :lower)
+
+    Enum.join([p1, p2, p3, p4, p5], "-")
   end
 
   defp value(%Job{worker: worker}, :worker, _keys), do: to_string(worker)

@@ -62,9 +62,10 @@ defmodule PgQueue.Pgmq do
   # The header carrying a unique job's key (see `PgQueue.Unique`), and the
   # index expression and predicate over it: unique on each queue table, by
   # key and `enqueued_at` on each archive. Messages without the header have
-  # no entry in either.
+  # no entry in either. The key is a UUID, indexed as one: 16 bytes an entry
+  # rather than the text's 36.
   @unique_header "x-pgqueue-unique"
-  @unique_key "(headers ->> '#{@unique_header}')"
+  @unique_key "((headers ->> '#{@unique_header}')::uuid)"
   @has_unique_key "headers ? '#{@unique_header}'"
 
   # Reserved message keys carrying the Oban-style terminal state that pgmq's
@@ -302,7 +303,7 @@ defmodule PgQueue.Pgmq do
   on a conflict. With `:finished`, that statement also looks in the archive,
   and a second one looks again — in the caller's transaction, or in one of
   its own — and withdraws the new job when a holder was archived while the
-  first waited on it.
+  first waited on it. `key` must be a UUID: it is indexed as one.
 
   ## Options
     * `:delay` / `:group` - as in `send/3`.
@@ -457,9 +458,10 @@ defmodule PgQueue.Pgmq do
   # whose params are numbered from `$next`. An archived message counts with
   # one of the outcomes, or with none (archived by something other than
   # `archive/5`, or by a version that stamped it afterwards), and enqueued
-  # within the period.
+  # within the period. The key goes through `text`, as Postgrex would take a
+  # `uuid` parameter in its 16-byte form only.
   defp holders_where(key_ref, nil, _next),
-    do: {"#{@unique_key} = #{key_ref} AND #{@has_unique_key}", nil, []}
+    do: {"#{@unique_key} = #{key_ref}::text::uuid AND #{@has_unique_key}", nil, []}
 
   defp holders_where(key_ref, %{statuses: statuses, period: period}, next) do
     {queued, nil, []} = holders_where(key_ref, nil, next)

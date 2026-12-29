@@ -271,7 +271,7 @@ defmodule PgQueue.UniqueTest do
       key = Unique.key(SuccessfulWorker.new(%{"b" => 2, "a" => %{"y" => [1, 2], "x" => nil}}))
 
       assert key == Unique.key(SuccessfulWorker.new(%{a: %{x: nil, y: [1, 2]}, b: 2}))
-      assert key =~ ~r/\A[0-9a-f]{32}\z/
+      assert key =~ ~r/\A[0-9a-f]{8}-[0-9a-f]{4}-8[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\z/
     end
 
     test "changes with the args and the worker, and with the metadata only when it covers it" do
@@ -305,16 +305,26 @@ defmodule PgQueue.UniqueTest do
         unique: Unique.normalize!(true)
       }
 
-      # The first 32 hex digits of the SHA-256 of
+      # The UUIDv8 made from the SHA-256 of
       # {"args":{"at":{"a":null,"z":1.5},"id":1,"tags":["a","b"]},"worker":"Elixir.Some.Worker"}
-      assert Unique.key(job) == "7038264399133b3bcf1ea924f6c7620a"
+      assert Unique.key(job) == "70382643-9913-8b3b-8f1e-a924f6c7620a"
       assert Unique.key(%{job | worker: Some.Worker}) == Unique.key(job)
 
       # Of {"meta":{"trace":"a"},"worker":"Elixir.Some.Worker"}: a key names
       # the metadata as the message does.
       unique = Unique.normalize!(fields: [:worker, :metadata])
       job = %{job | metadata: %{"trace" => "a"}, unique: unique}
-      assert Unique.key(job) == "9d4a4066129edd2eeeeb16d9046a08ad"
+      assert Unique.key(job) == "9d4a4066-129e-8d2e-aeeb-16d9046a08ad"
+    end
+  end
+
+  describe "uuid_v8/1" do
+    test "gives the UUID of RFC 9562's name-based SHA-256 example" do
+      # Appendix B.2: the DNS namespace, then the name.
+      namespace = Base.decode16!("6ba7b8109dad11d180b400c04fd430c8", case: :lower)
+
+      assert Unique.uuid_v8([namespace, "www.example.com"]) ==
+               "5c146b14-3c52-8afd-938a-375d0df1fbf6"
     end
   end
 
@@ -336,6 +346,17 @@ defmodule PgQueue.UniqueTest do
 
       assert [%{headers: %{"x-pgqueue-unique" => key}}] = Pgmq.list(@queue)
       assert key == Unique.key(job)
+    end
+
+    test "has its key indexed as a uuid" do
+      assert %{rows: [[queue_index], [archive_index]]} =
+               TestRepo.query!(
+                 "SELECT indexdef FROM pg_indexes WHERE schemaname = 'pgmq' AND indexname IN " <>
+                   "('q_uniques_unique_idx', 'a_uniques_unique_idx') ORDER BY indexname DESC"
+               )
+
+      assert queue_index =~ "::uuid"
+      assert archive_index =~ "::uuid"
     end
 
     test "leaves a job that is not unique alone" do

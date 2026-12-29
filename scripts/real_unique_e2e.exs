@@ -419,7 +419,7 @@ try do
 
   Repo.query!(
     "INSERT INTO pgmq.q_unique_e2e_migrated (vt, headers) " <>
-      "SELECT now(), '{\"x-pgqueue-unique\": \"k\"}' FROM generate_series(1, 2)"
+      "SELECT now(), '{\"x-pgqueue-unique\": \"#{PgQueue.Unique.uuid_v8("k")}\"}' FROM generate_series(1, 2)"
   )
 
   [build_queue_index, _archive] =

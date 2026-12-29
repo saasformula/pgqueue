@@ -279,7 +279,7 @@ job the same way, one at a time between the batches of the others. The options a
   row. `states: :incomplete`, or a list adding only `:cancelled` and
   `:discarded` to the queued states, works with any `ack`.
 
-The key, a hash of the covered fields, rides in the message's
+The key, a UUIDv8 hashed from the covered fields, rides in the message's
 `x-pgqueue-unique` header. A partial unique index on the queue table holds
 one queued job per key and a partial index on the archive finds the finished
 ones, so a unique insert is a single statement when only queued jobs count,
