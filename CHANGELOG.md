@@ -8,17 +8,17 @@ follows [Semantic Versioning](https://semver.org/).
 
 ### Added
 
-- `PgQueue.pause_queue/1` and `resume_queue/1` stop and restart claiming on
-  every node, with `queue_paused?/1` and `paused_queues/0` to inspect it. The
-  pause is kept in a new `paused_queues` table, created at boot when missing
-  or by running `PgQueue.Migration.install_pgmq/1` again.
-- `PgQueue.pause_all_queues/0` and `resume_all_queues/0` do the same for every
-  queue that exists at that moment, those created at runtime included.
-- `PgQueue.start_queue/2` runs a queue the config doesn't, with its own
-  `concurrency:` and other entry options, and `stop_queue/2` stops running
-  one once its running jobs finish. Both reach every node with `notify: true`,
-  at the commit when called in a transaction, or this node only with
-  `local_only: true`, and last until the node restarts.
+- Oban-style unique jobs (`PgQueue.Unique`): `unique:` on a worker or per job
+  keeps a duplicate from being enqueued while a job with its key is queued,
+  or finished within `period`. `insert/2` returns the job holding the key,
+  with `conflict?: true`; `insert_all/2`, Multi steps and cron entries do the
+  same. Enforced by a partial unique index per queue, which every queue gets
+  when it is created. Queues created by an earlier version get theirs at
+  the next boot if the config names them, or without holding their writes
+  from a migration calling `PgQueue.Migration.up_unique_indexes/1` with
+  `concurrently: true`. Queues created at runtime, which a `prefix:` entry
+  covers, don't get theirs at boot: drain each one and create it again
+  before sending it unique jobs, which raise until then.
 - A `heartbeat` (ms), global or per queue, renews a running job's claim for
   another `job_timeout` each time. A job can then run for as long as it needs
   on a queue with a short `job_timeout`, and a crashed node's jobs are claimed
@@ -31,6 +31,42 @@ follows [Semantic Versioning](https://semver.org/).
   hands them back at once: another node runs them right away, whatever their
   `job_timeout`, and the attempt isn't counted. They used to stay claimed
   until their `job_timeout` passed, 3 days with the default `:infinity`.
+- Snoozing a job takes one round trip to Postgres instead of three.
+
+### Fixed
+
+- A snoozed job never loses an attempt. The snooze rescheduled the job, then
+  gave back the attempt with a second statement, so a job whose process was
+  killed between the two, as when its node shut down, had used one up. A
+  `PgQueue.Chain` job waiting for the one before it snoozes again and again,
+  so it was the likeliest to be hit. Both are now one statement.
+
+## [0.3.0] - 2026-12-23
+
+### Added
+
+- `PgQueue.pause_queue/1` and `resume_queue/1` stop and restart claiming on
+  every node, with `queue_paused?/1` and `paused_queues/0` to inspect it. The
+  pause is kept in a new `paused_queues` table, created at boot when missing
+  or by running `PgQueue.Migration.install_pgmq/1` again.
+- `PgQueue.pause_all_queues/0` and `resume_all_queues/0` do the same for every
+  queue that exists at that moment, those created at runtime included.
+- `PgQueue.start_queue/2` runs a queue the config doesn't, with its own
+  `concurrency:` and other entry options, and `stop_queue/2` stops running
+  one once its running jobs finish. Both reach every node with `notify: true`,
+  at the commit when called in a transaction, or this node only with
+  `local_only: true`, and last until the node restarts.
+
+### Changed
+
+- **Breaking:** `meta` is now `metadata`: the `PgQueue.Job` field, the option
+  of `new/2` and of a `crontab:` entry, the `PgQueue.Chain` source
+  (`by: [metadata: :source_id]`), and the outcome in what
+  `PgQueue.Pgmq.archived/1` and `archived_matching/3` return. The former name
+  raises as an option or a source. Messages still store both under `"meta"`
+  and `"__pgqueue_meta"`, so jobs already queued or archived need no
+  migration, nodes on both versions can share a queue, and a pattern given to
+  `queued_matching/3` or `archived_matching/3` keeps `"meta"`.
 - Each configured queue now runs under a supervisor of its own, as queues
   created at runtime do. One whose producer keeps crashing stops alone and is
   started again within `queue_scan_interval`; its crashes no longer count
@@ -148,7 +184,8 @@ First release on hex.pm. Requires Elixir 1.18 or later.
   month.
 - Inline and manual test modes with `assert_enqueued` helpers.
 
-[Unreleased]: https://github.com/saasformula/pgqueue/compare/v0.2.1...HEAD
+[Unreleased]: https://github.com/saasformula/pgqueue/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/saasformula/pgqueue/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/saasformula/pgqueue/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/saasformula/pgqueue/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/saasformula/pgqueue/compare/v0.1.0...v0.1.1

@@ -11,10 +11,17 @@ defmodule PgQueue.Job do
   removed, or only a newer node has it), it stays the raw string and
   `PgQueue.run_job/1` fails the job with `{:error, {:unknown_worker, name}}`.
 
+  `metadata` is a map stored alongside the args, under `"meta"` in the message.
+
   `ack` is how the queue acknowledges the finished job: `:archive` (the
   default), `:delete` or `:ignore` — see "Acknowledgement" in
   `PgQueue.Worker`. It's assigned to `:invalid` when the dev sets an
   unknown value.
+
+  `unique` holds the job's unique options (see `PgQueue.Unique`), `nil` for
+  a job that has none. `conflict?` is `true` on the job `PgQueue.insert/2`
+  returns when it did not insert it, because another job with its key
+  counts: `id` is then that job's message.
   """
 
   @enforce_keys [:queue, :worker, :args, :max_attempts]
@@ -27,8 +34,10 @@ defmodule PgQueue.Job do
     :attempt,
     :enqueued_at,
     :schedule_in,
+    :unique,
     ack: :archive,
-    meta: %{}
+    metadata: %{},
+    conflict?: false
   ]
 
   @type t :: %__MODULE__{
@@ -40,8 +49,10 @@ defmodule PgQueue.Job do
           attempt: pos_integer() | nil,
           enqueued_at: DateTime.t() | nil,
           schedule_in: non_neg_integer() | nil,
+          unique: PgQueue.Unique.t() | nil,
           ack: ack(),
-          meta: map()
+          metadata: map(),
+          conflict?: boolean()
         }
 
   @type ack :: :archive | :delete | :ignore | :invalid

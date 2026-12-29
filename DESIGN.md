@@ -8,13 +8,14 @@ What each module is responsible for, then the decisions behind PgQueue's design.
 |---|---|
 | `PgQueue` | The public API: enqueueing (`insert`, `insert_all` and their `Ecto.Multi` steps), running a claimed job and acking its outcome, pausing, starting and stopping queues, `drain_queue/2`, telemetry, and `child_specs/0`, the tree the host supervises |
 | `PgQueue.Config` | Reading `config :pgqueue, PgQueue`, and every default |
-| `PgQueue.Pgmq` | Calls to pgmq's SQL functions, plus what pgmq lacks: the archive stamp, snooze, renewing and releasing a claim, the queue-created notify and the notify triggers |
-| `PgQueue.Migration` | Installing the vendored pgmq and the `cron_enqueuing` and `paused_queues` tables, creating and dropping queues, and creating `worker_logs` |
+| `PgQueue.Pgmq` | Calls to pgmq's SQL functions, plus what pgmq lacks: the archive stamp, snooze, renewing and releasing a claim, the queue-created notify, the notify triggers and the unique insert |
+| `PgQueue.Migration` | Installing the vendored pgmq and the `cron_enqueuing` and `paused_queues` tables, creating and dropping queues, building unique-job indexes on existing queues, and creating `worker_logs` |
 | `PgQueue.Initializer` | Creating the configured queues at boot, and with them `paused_queues` when it is missing |
 | `PgQueue.Producer` | Claiming one queue's jobs and running each in its own task, within the queue's concurrency, and handing back those still running when it shuts down |
 | `PgQueue.Heartbeat` (internal) | Renewing a running job's claim |
 | `PgQueue.Worker` | The worker behaviour and `use` macro: options, `new/2`, `backoff/1`, `timeout/1` and `on_discard/2` |
 | `PgQueue.Job` | The job struct |
+| `PgQueue.Unique` | Unique jobs: checking the options, computing a job's key, and deciding which jobs count as duplicates |
 | `PgQueue.Pruner` | Deleting archived jobs older than `prune_max_age`, and running each extension's pruning |
 | `PgQueue.Queues` (internal) | Parsing the `queues:` config into exact entries, each naming one queue, and prefix entries, each covering the runtime queues whose name starts with its prefix |
 | `PgQueue.QueueManager` (internal) | Which queues run on this node: starting the configured ones, `start_queue/2` and `stop_queue/2` here and from other nodes, and starting again a queue that crashed too often |
@@ -43,12 +44,13 @@ Grouped by concern. Each decision gives its reason and ends with the modules beh
 
 ### Storage: pgmq
 
-- **pgmq does the queueing.** pgmq handles claiming (`FOR UPDATE SKIP LOCKED`), the visibility timeout and the delivery count (`read_ct`). `PgQueue.Pgmq` adds only what pgmq lacks: an Oban-style `status` and `meta` stamped on the archived message, `snooze` (`set_vt` plus a `read_ct` rollback), and `renew` and `release` for a running job's claim. (`PgQueue.Pgmq`)
+- **pgmq does the queueing.** pgmq handles claiming (`FOR UPDATE SKIP LOCKED`), the visibility timeout and the delivery count (`read_ct`). `PgQueue.Pgmq` adds only what pgmq lacks: an Oban-style `status` and `metadata` stamped on the archived message, `snooze` (`set_vt` plus a `read_ct` rollback), and `renew` and `release` for a running job's claim. (`PgQueue.Pgmq`)
 - **pgmq is vendored as pure SQL.** It installs without `CREATE EXTENSION`, so it runs on a stock Postgres image. The installer splits the script into statements itself, because Ecto's Postgres adapter runs one statement per query. The install is atomic and idempotent, and runs from a migration or on its own. (`PgQueue.Migration`, `mix pgqueue.install`)
 - **A message is addressed by `msg_id` and `enqueued_at`.** A queue that is dropped and created again restarts its ids at 1, so an id alone could acknowledge the new queue's message. (`PgQueue.Pgmq`, `PgQueue`)
 - **Acks report whether they removed the message.** `delete/3` and `archive/5` return that, so a caller acking inside its own transaction can roll back when another execution got there first. (`PgQueue.Pgmq`)
 - **A job is archived with its outcome, in one statement.** `archive/5` stamps the outcome on the queued message and passes it to `pgmq.archive` in the same statement, so a process killed at any point can't leave an archived job without a status, which a chain's hold would miss. Two statements in a transaction would be as safe, for three more round trips per job (the second statement, `BEGIN` and `COMMIT`). Copying `pgmq.archive`'s SQL would write less, but would tie pgqueue to the columns of one pgmq version, and a host may have installed another. Only when the message is already gone does a second statement run, to stamp one archived elsewhere without a status. (`PgQueue.Pgmq`)
 - **Frequent statements are prepared.** Claiming, sending and acking run as named prepared statements, one round trip each instead of two. Behind a pooler in transaction mode, which can't keep prepared statements, `prepared_statements: false` turns this off. (`PgQueue.Pgmq`)
+- **A snooze is one statement.** `snooze/4` rolls `read_ct` back and passes the message to `pgmq.set_vt` in the same statement, so a process killed at any point can't leave a job rescheduled but an attempt short. It calls `pgmq.set_vt` instead of copying its SQL, because a host may have installed another pgmq version. (`PgQueue.Pgmq`)
 
 ### Queues
 
@@ -85,6 +87,16 @@ Grouped by concern. Each decision gives its reason and ends with the modules beh
 - **`on_discard/2` runs before the final ack.** If it raises, the message stays claimed and is delivered again. (`PgQueue`, `PgQueue.Worker`)
 - **Poison messages never crash a claimer.** An unknown worker name (renamed, or one only newer nodes have during a rolling deploy) fails through the normal retry path, so a newer node can still pick the job up. A message that can't be decoded at all is archived `discarded` when it is claimed. Dispatch then wakes itself, so a batch of poison messages doesn't leave capacity idle until the next poll. (`PgQueue`, `PgQueue.Producer`)
 
+### Unique jobs
+
+- **Uniqueness is enforced by an index, not a lock and a query.** Each queue table has a partial unique index on the job's key, so a unique insert is one `INSERT ... ON CONFLICT DO NOTHING` that returns the job holding the key. Concurrent inserts of one key can't both succeed. Oban's open-source engine checks with locks and queries instead, and its docs warn that it can let a duplicate through. (`PgQueue.Pgmq`, `PgQueue.Unique`)
+- **A queued job always holds its key, however old.** Oban lets a duplicate through once the queued job is older than `period`; here `period` only bounds finished jobs. (`PgQueue.Unique`)
+- **Finished jobs count from the archive.** A partial index on the archive finds them within `period`, and `prune_max_age` bounds even `period: :infinity`. A holder can be archived while an insert waits on it, so a second statement in the same transaction withdraws the new job when that happened. (`PgQueue.Pgmq`)
+- **Counting completed jobs needs them archived.** A job completed under `ack: :delete` or `ack: :ignore` leaves no row, so states that count completed jobs refuse those acks, when the worker compiles and again at insert. (`PgQueue.Unique`, `PgQueue.Worker`)
+- **`insert_all` inserts each unique job on its own,** in order and inside its transaction, between the batches of the other jobs. So a duplicate later in the same list is caught, like one enqueued before. Two calls that share keys in different orders can deadlock; the one Postgres rolls back runs again, alone, unless it is in the caller's transaction, which only the caller can retry. Calls hold a shared advisory lock that such a rerun takes exclusively, so calls that don't deadlock never wait for each other on it. (`PgQueue`, `PgQueue.Pgmq`)
+- **The key format must stay stable.** It is a UUIDv8 made from the SHA-256 of the covered fields as canonical JSON, carried in the `x-pgqueue-unique` header; changing it would let every queued job be duplicated once. (`PgQueue.Unique`)
+- **Every queue gets the indexes when it is created.** Queues created before unique jobs existed get them at boot, or from a migration that builds them concurrently, without blocking writes. (`PgQueue.Pgmq`, `PgQueue.Migration`)
+
 ### Ordering
 
 - **Per-partition FIFO uses pgmq's FIFO machinery.** A chained job carries pgmq's `x-pgmq-group` header for its partition. On a `fifo: true` queue, the producer claims with `read_grouped_head`, which takes one in-flight message per group. Keep fifo queues for chains only: plain workers all share the default group, so they would run one at a time. (`PgQueue.Chain`, `PgQueue.Pgmq`, `PgQueue.Producer`)
@@ -100,7 +112,7 @@ Grouped by concern. Each decision gives its reason and ends with the modules beh
 ### Scheduling
 
 - **Every node schedules, and the database picks the winner.** Each minute, for each due entry, every node claims the minute in `cron_enqueuing` with an upsert and enqueues the entry's job in the same transaction. Concurrent schedulers queue up on the row lock, and the losers enqueue nothing. A failed send rolls the claim back, so another node can still take the minute. With no leader, any node can die without stopping the schedule. (`PgQueue.Cron`)
-- **The scheduled job is the entry's own worker job.** So the worker's timeout, backoff, `on_discard/2`, telemetry, `worker_logs` and chain group all apply, and retries and snoozes run normally. As in Oban, two minutes' runs can overlap. (`PgQueue.Cron`)
+- **The scheduled job is the entry's own worker job.** So the worker's timeout, backoff, `on_discard/2`, telemetry, `worker_logs` and chain group all apply, and retries and snoozes run normally. As in Oban, two minutes' runs can overlap, unless the worker is unique: a minute whose job's key is held is claimed and enqueues nothing new. (`PgQueue.Cron`)
 - **`cron_enqueuing` is state, not history.** It holds one row per entry, overwritten each minute. (`PgQueue.Cron`, `PgQueue.Migration`)
 - **Missed minutes are skipped, not caught up.** Expressions follow POSIX cron: when both day fields are restricted, a day matching either one runs (unlike Oban). (`PgQueue.Cron`, `PgQueue.Cron.Expression`)
 - **A library can run its own scheduler** (`{PgQueue.Cron, name:, crontab:}`) instead of adding to the host's crontab. (`PgQueue.Cron`)
@@ -120,4 +132,4 @@ Grouped by concern. Each decision gives its reason and ends with the modules beh
 ### Testing
 
 - **Host tests need no running queue.** `testing: :inline` runs jobs at insert time. `:manual` keeps them for `assert_enqueued/1`. `drain_queue/2` runs a queue's jobs synchronously. (`PgQueue.Testing`, `PgQueue`)
-- **What the sandbox can't show runs as scripts.** The `scripts/real_*.exs` scripts cover committed transactions, real clocks, a live producer and notifier, and schedulers racing for the same minute, against a real database. Each script cleans up its rows before and after it runs, because the test suite shares that database. (`scripts/`)
+- **What the sandbox can't show runs as scripts.** The `scripts/real_*.exs` scripts cover committed transactions, real clocks, a live producer and notifier, schedulers racing for the same minute, and unique inserts racing each other, against a real database. Each script cleans up its rows before and after it runs, because the test suite shares that database. (`scripts/`)

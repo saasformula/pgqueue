@@ -130,9 +130,9 @@ try do
   true = Pgmq.archive(q2, mid, "cancelled", %{reason: "nope"})
 
   check.(
-    "archive/4 archives via pgmq.archive with a stamped status + meta",
+    "archive/4 archives via pgmq.archive with a stamped status + metadata",
     Pgmq.list(q2) == [] and
-      match?([%{status: "cancelled", meta: %{"reason" => "nope"}}], Pgmq.archived(q2))
+      match?([%{status: "cancelled", metadata: %{"reason" => "nope"}}], Pgmq.archived(q2))
   )
 
   check.(
@@ -207,7 +207,7 @@ try do
 
   check.(
     "drain: {:cancel, _} -> cancelled",
-    match?([%{status: "cancelled", meta: %{"reason" => ":requested"}}], Pgmq.archived(cq))
+    match?([%{status: "cancelled", metadata: %{"reason" => ":requested"}}], Pgmq.archived(cq))
   )
 
   dq = :smoke_discard

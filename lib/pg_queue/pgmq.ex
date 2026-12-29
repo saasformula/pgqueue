@@ -9,21 +9,24 @@ defmodule PgQueue.Pgmq do
 
     * `create/1` / `drop/1` — provision a queue (`pgmq.create` / `pgmq.drop_queue`),
       which creates the per-queue tables `pgmq.q_<name>` and `pgmq.a_<name>`;
-      `create/1` also announces the queue on `queue_created_channel/0`;
+      `create/1` also adds the indexes unique jobs use and announces the
+      queue on `queue_created_channel/0`;
     * `list_queues/0` — `pgmq.list_queues`, the names of every queue;
     * `send/3` / `send_batch/3` — `pgmq.send` / `pgmq.send_batch`;
+    * `send_unique/4` — `pgmq.send`'s insert with `ON CONFLICT DO NOTHING`
+      against the queue's unique index (see `PgQueue.Unique`);
     * `read/3` — `pgmq.read` (claims up to `qty`, hides them for `vt` seconds,
       bumps `read_ct`; best-effort FIFO);
     * `read_grouped_head/3` / `create_fifo_index/1` — pgmq's strict-FIFO
       grouped reads (`pgmq.read_grouped_head`, one in-flight message per
       `x-pgmq-group`) and the supporting headers index;
     * `delete/2` — `pgmq.delete`;
-    * `archive/4` — stamps the Oban-style terminal `status` and `meta` onto the
-      message and moves it with `pgmq.archive`, in one statement. pgmq's archive
-      table has no such columns, so the outcome is carried inside the message
-      JSON (under reserved keys) and read back by `archived/1`;
+    * `archive/4` — stamps the Oban-style terminal `status` and `metadata` onto
+      the message and moves it with `pgmq.archive`, in one statement. pgmq's
+      archive table has no such columns, so the outcome is carried inside the
+      message JSON (under reserved keys) and read back by `archived/1`;
     * `set_vt/3` / `snooze/3` — `pgmq.set_vt` (snooze also rolls back the `read_ct`
-      the claim added, since pgmq has no snooze primitive);
+      the claim added, in the same statement, since pgmq has no snooze primitive);
     * `renew/4` / `release/2` — a running job's claim, kept alive by its
       heartbeat and handed back when its producer shuts down: each one
       `UPDATE` of the queue's table, since `pgmq.set_vt` reads the message back
@@ -60,11 +63,21 @@ defmodule PgQueue.Pgmq do
   # into one shared default group on grouped reads.
   @group_header "x-pgmq-group"
 
+  # The header carrying a unique job's key (see `PgQueue.Unique`), and the
+  # index expression and predicate over it: unique on each queue table, by
+  # key and `enqueued_at` on each archive. Messages without the header have
+  # no entry in either. The key is a UUID, indexed as one: 16 bytes an entry
+  # rather than the text's 36.
+  @unique_header "x-pgqueue-unique"
+  @unique_key "((headers ->> '#{@unique_header}')::uuid)"
+  @has_unique_key "headers ? '#{@unique_header}'"
+
   # Reserved message keys carrying the Oban-style terminal state that pgmq's
   # archive table can't hold on its own. Stamped by `archive/4`, read by
-  # `archived/1`, and stripped back out so the job payload stays clean.
+  # `archived/1`, and stripped back out so the job payload stays clean. Stored
+  # data, read by other tools too: renaming one orphans what is already stamped.
   @status_key "__pgqueue_status"
-  @meta_key "__pgqueue_meta"
+  @metadata_key "__pgqueue_meta"
 
   # `create/1` announces each queue here, for `PgQueue.Discovery`.
   @queue_created_channel "pgqueue.queue_created"
@@ -80,18 +93,104 @@ defmodule PgQueue.Pgmq do
   @doc """
   Creates `queue` and its archive if absent (idempotent). Wraps `pgmq.create`.
 
-  It also sends the queue's name on `queue_created_channel/0`, delivered when
-  the transaction commits, so every instance whose config has a matching
-  prefix entry starts reading the queue at once (see `PgQueue.Discovery`).
+  It also builds the indexes unique jobs use when missing or invalid (see
+  `PgQueue.Unique`), and sends the queue's name on `queue_created_channel/0`,
+  delivered when the transaction commits, so every instance whose config has
+  a matching prefix entry starts reading the queue at once (see
+  `PgQueue.Discovery`).
+
+  A queue that has it all, or whose indexes are being built concurrently, is
+  left as it is, without a lock on its tables.
   """
   @spec create(queue()) :: :ok
   def create(queue) do
-    query!("SELECT pgmq.create($1), pg_notify($2, $1)", [
-      to_string(queue),
-      @queue_created_channel
-    ])
+    name = to_string(queue)
+
+    if valid_name?(name) and provisioned?(name) do
+      query!("SELECT pg_notify($1, $2)", [@queue_created_channel, name])
+      :ok
+    else
+      provision(name, fn ->
+        ddl!("SELECT pgmq.create($1), pg_notify($2, $1)", [name, @queue_created_channel])
+      end)
+    end
+  end
+
+  # Whether `create/1` has nothing to do. Asked first, as every boot creates
+  # every configured queue and `IF NOT EXISTS` locks the tables regardless:
+  # during a concurrent build of an index it would wait for that build, the
+  # queue's sends and claims waiting behind it, and could deadlock with it.
+  # That build leaves a valid index, or an invalid one for the next `create/1`.
+  defp provisioned?(name) do
+    sql = """
+    SELECT to_regclass($1) IS NOT NULL AND to_regclass($2) IS NOT NULL AND (
+      (SELECT count(*) = 2 FROM pg_index
+       WHERE indisvalid AND indexrelid IN (to_regclass($3), to_regclass($4)))
+      OR EXISTS (SELECT 1 FROM pg_stat_progress_create_index
+                 WHERE datname = current_database() AND command LIKE '%CONCURRENTLY'
+                   AND index_relid IN (to_regclass($3), to_regclass($4))))
+    """
+
+    tables = ["pgmq.q_#{name}", "pgmq.a_#{name}"]
+    %{rows: [[provisioned?]]} = query!(sql, tables ++ Enum.map(tables, &(&1 <> "_unique_idx")))
+    provisioned?
+  end
+
+  # pgmq.create, then the unique jobs' indexes, in one transaction: the queue
+  # lock pgmq.create takes is held until the transaction ends, so concurrent
+  # creates of a queue (every node booting at once) build its indexes one
+  # after the other instead of racing to the same index name. No timeout: the
+  # first build reads the whole archive, the other nodes wait for it, and cut
+  # short it would start over, and fail the boot, at every restart.
+  defp provision(name, create) do
+    transaction(
+      fn ->
+        create.()
+
+        # pgmq takes names pgqueue cannot build table names from (see
+        # `valid_name?/1`): those get no indexes, rather than an error.
+        if valid_name?(name) do
+          Enum.each(unique_indexes_sql(name), &ddl!(&1, []))
+          rebuild_invalid_indexes(name)
+        end
+      end,
+      timeout: :infinity
+    )
 
     :ok
+  end
+
+  # A concurrent build that failed leaves an invalid index behind: `IF NOT
+  # EXISTS` takes it for built, and unique inserts cannot use it. None is still
+  # being built here, as pgmq.create waits for that on both tables.
+  defp rebuild_invalid_indexes(name) do
+    %{rows: rows} =
+      query!(
+        "SELECT indexrelid::regclass::text FROM pg_index WHERE NOT indisvalid " <>
+          "AND indexrelid IN (to_regclass($1), to_regclass($2))",
+        ["pgmq.q_#{name}_unique_idx", "pgmq.a_#{name}_unique_idx"]
+      )
+
+    Enum.each(rows, fn [index] -> ddl!("REINDEX INDEX #{index}", []) end)
+  end
+
+  defp ddl!(sql, params), do: repo().query!(sql, params, timeout: :infinity)
+
+  @doc false
+  # The DDL of the indexes unique jobs use on `queue`, each `IF NOT EXISTS`.
+  # With `concurrently: true` they are built without holding the queue's
+  # writes, which only works outside a transaction.
+  @spec unique_indexes_sql(queue(), keyword()) :: [String.t()]
+  def unique_indexes_sql(queue, opts \\ []) do
+    name = safe_name!(queue)
+    concurrently = if Keyword.get(opts, :concurrently, false), do: "CONCURRENTLY ", else: ""
+
+    [
+      "CREATE UNIQUE INDEX #{concurrently}IF NOT EXISTS q_#{name}_unique_idx " <>
+        "ON pgmq.q_#{name} (#{@unique_key}) WHERE #{@has_unique_key}",
+      "CREATE INDEX #{concurrently}IF NOT EXISTS a_#{name}_unique_idx " <>
+        "ON pgmq.a_#{name} (#{@unique_key}, enqueued_at) WHERE #{@has_unique_key}"
+    ]
   end
 
   @doc "The NOTIFY channel `create/1` sends a new queue's name on."
@@ -142,8 +241,7 @@ defmodule PgQueue.Pgmq do
         :ok
 
       Keyword.get(opts, :create, true) ->
-        query!("SELECT pgmq.create($1)", [name])
-        :ok
+        provision(name, fn -> ddl!("SELECT pgmq.create($1)", [name]) end)
 
       true ->
         :absent
@@ -194,6 +292,203 @@ defmodule PgQueue.Pgmq do
       nil -> nil
       group -> %{@group_header => to_string(group)}
     end
+  end
+
+  @doc """
+  Enqueues `payload` on `queue` as a unique job with `key` (see
+  `PgQueue.Unique`) — unless a job with that key counts: one still on the
+  queue, or, with `:finished`, one archived with one of those outcomes
+  within `:period`. Returns `{:ok, msg_id}`, or `{:conflict, msg_id}` naming
+  the job that holds the key (`nil` in the rare case it left the queue
+  before it could be read).
+
+  It is `pgmq.send`'s insert with `ON CONFLICT DO NOTHING` against the
+  queue's unique index, in one statement that also returns the holder's id
+  on a conflict. With `:finished`, that statement also looks in the archive,
+  and a second one looks again — in the caller's transaction, or in one of
+  its own — and withdraws the new job when a holder was archived while the
+  first waited on it. `key` must be a UUID: it is indexed as one.
+
+  ## Options
+    * `:delay` / `:group` - as in `send/3`.
+    * `:finished` - the outcomes (`"completed"`, `"cancelled"`,
+      `"discarded"`) of archived jobs that count (default `[]`: only queued
+      jobs do).
+    * `:period` - how long, in seconds from its enqueueing, an archived job
+      counts, or `:infinity` (the default).
+  """
+  @spec send_unique(queue(), map(), String.t(), keyword()) ::
+          {:ok, integer()} | {:conflict, integer() | nil}
+  def send_unique(queue, payload, key, opts \\ []) do
+    name = to_string(queue)
+    headers = Map.put(send_headers(opts) || %{}, @unique_header, key)
+    delay = to_int(Keyword.get(opts, :delay, 0))
+
+    case Keyword.get(opts, :finished, []) do
+      [] ->
+        insert_unique(name, payload, headers, delay, key, nil)
+
+      statuses ->
+        finished = %{statuses: statuses, period: Keyword.get(opts, :period, :infinity)}
+
+        # Both statements commit together, so a withdrawn job is never seen.
+        transaction(fn ->
+          with {:ok, msg_id} <- insert_unique(name, payload, headers, delay, key, finished) do
+            withdraw_if_finished(name, msg_id, key, finished)
+          end
+        end)
+    end
+  rescue
+    error in Postgrex.Error ->
+      case error do
+        %{postgres: %{code: :invalid_column_reference}} ->
+          reraise ArgumentError,
+                  "PgQueue: queue #{inspect(to_string(queue))} has no index for unique jobs: " <>
+                    "it was created before pgqueue had them, or not through " <>
+                    "PgQueue.Pgmq.create/1. Run PgQueue.Pgmq.create/1 on it (idempotent; " <>
+                    "PgQueue.Initializer does for configured queues at boot).",
+                  __STACKTRACE__
+
+        _other ->
+          reraise error, __STACKTRACE__
+      end
+  end
+
+  @doc false
+  # The lock `PgQueue.insert_all/2` holds until its transaction ends when it
+  # sends unique jobs: `:shared` by the calls that run side by side,
+  # `:exclusive` by one that runs again after a deadlock.
+  @spec lock_unique_batches(:shared | :exclusive) :: :ok
+  def lock_unique_batches(mode) do
+    function =
+      case mode do
+        :shared -> "pg_advisory_xact_lock_shared"
+        :exclusive -> "pg_advisory_xact_lock"
+      end
+
+    query!("SELECT #{function}(hashtext('pgqueue.unique_batches'))", [], :cached)
+    :ok
+  end
+
+  # One statement: insert the job unless its key is held — by a queued job
+  # (the unique index) or, with `finished`, an archived one that counts —
+  # else return the holder's id, the queued one first. `found` is 0 for the
+  # job inserted, 1 for a queued holder and 2 for an archived one.
+  defp insert_unique(name, payload, headers, delay, key, finished) do
+    queue_table = "pgmq." <> queue_table(name)
+    archive_table = "pgmq." <> archive_table(name)
+    {queued, archived, params} = holders_where("$4", finished, 5)
+
+    {unless_archived, archived_holder} =
+      case archived do
+        nil ->
+          {"", ""}
+
+        archived ->
+          {"\n  WHERE NOT EXISTS (SELECT 1 FROM #{archive_table} WHERE #{archived})",
+           "\nUNION ALL\n(SELECT msg_id, 2 FROM #{archive_table} " <>
+             "WHERE #{archived} AND NOT EXISTS (SELECT 1 FROM inserted) " <>
+             "ORDER BY enqueued_at DESC LIMIT 1)"}
+      end
+
+    sql = """
+    WITH inserted AS (
+      INSERT INTO #{queue_table} (vt, message, headers)
+      SELECT clock_timestamp() + make_interval(secs => $3::integer), $1::jsonb, $2::jsonb#{unless_archived}
+      ON CONFLICT (#{@unique_key}) WHERE #{@has_unique_key} DO NOTHING
+      RETURNING msg_id
+    )
+    SELECT msg_id, 0 AS found FROM inserted
+    UNION ALL
+    SELECT msg_id, 1 FROM #{queue_table} WHERE #{queued} AND NOT EXISTS (SELECT 1 FROM inserted)#{archived_holder}
+    ORDER BY found LIMIT 1
+    """
+
+    case query!(sql, [payload, headers, delay, key | params]) do
+      %{rows: [[msg_id, 0]]} -> {:ok, msg_id}
+      %{rows: [[msg_id, _found]]} -> {:conflict, msg_id}
+      %{rows: []} -> {:conflict, holder(name, key, finished)}
+    end
+  end
+
+  # The insert gave way to a job that committed while it waited, after its
+  # snapshot was taken: a statement of its own, so a snapshot of its own,
+  # finds it. `nil` if it is already gone too.
+  defp holder(name, key, finished) do
+    {queued, archived, params} = holders_where("$1", finished, 2)
+
+    archived_holder =
+      if archived,
+        do:
+          "\nUNION ALL\n(SELECT msg_id, 2 FROM pgmq.#{archive_table(name)} " <>
+            "WHERE #{archived} ORDER BY enqueued_at DESC LIMIT 1)",
+        else: ""
+
+    sql =
+      "SELECT msg_id, 1 AS found FROM pgmq.#{queue_table(name)} WHERE #{queued}" <>
+        "#{archived_holder}\nORDER BY found LIMIT 1"
+
+    case query!(sql, [key | params]) do
+      %{rows: [[msg_id, _found]]} -> msg_id
+      %{rows: []} -> nil
+    end
+  end
+
+  # The second look at the archive, in a statement of its own and so with a
+  # snapshot taken after the insert: a holder archived while the insert
+  # waited on its queue row — in no snapshot of the insert's — shows here,
+  # and the new job is deleted before it commits, unseen by any producer.
+  defp withdraw_if_finished(name, msg_id, key, finished) do
+    {_queued, archived, params} = holders_where("$1", finished, 3)
+
+    sql = """
+    WITH holder AS (
+      SELECT msg_id FROM pgmq.#{archive_table(name)} WHERE #{archived}
+      ORDER BY enqueued_at DESC LIMIT 1
+    ), withdrawn AS (
+      DELETE FROM pgmq.#{queue_table(name)} WHERE msg_id = $2 AND EXISTS (SELECT 1 FROM holder)
+    )
+    SELECT msg_id FROM holder
+    """
+
+    case query!(sql, [key, msg_id | params]) do
+      %{rows: []} -> {:ok, msg_id}
+      %{rows: [[holder_id]]} -> {:conflict, holder_id}
+    end
+  end
+
+  # The WHERE clauses that find the messages holding the key in `key_ref`:
+  # on the queue table, and — when finished jobs count — on the archive,
+  # whose params are numbered from `$next`. An archived message counts with
+  # one of the outcomes, or with none (archived by something other than
+  # `archive/5`, or by a version that stamped it afterwards), and enqueued
+  # within the period. The key goes through `text`, as Postgrex would take a
+  # `uuid` parameter in its 16-byte form only.
+  defp holders_where(key_ref, nil, _next),
+    do: {"#{@unique_key} = #{key_ref}::text::uuid AND #{@has_unique_key}", nil, []}
+
+  defp holders_where(key_ref, %{statuses: statuses, period: period}, next) do
+    {queued, nil, []} = holders_where(key_ref, nil, next)
+
+    {outcome, params} =
+      if Enum.sort(statuses) == ["cancelled", "completed", "discarded"] do
+        {"", []}
+      else
+        {" AND (NOT (message ? '#{@status_key}') OR " <>
+           "message ->> '#{@status_key}' = ANY($#{next}::text[]))", [statuses]}
+      end
+
+    {since, params} =
+      case period do
+        :infinity ->
+          {"", params}
+
+        seconds ->
+          {" AND enqueued_at >= clock_timestamp() - " <>
+             "make_interval(secs => $#{next + length(params)}::integer)", params ++ [seconds]}
+      end
+
+    {queued, queued <> outcome <> since, params}
   end
 
   @doc """
@@ -309,7 +604,12 @@ defmodule PgQueue.Pgmq do
     name = to_string(queue)
 
     with :ok <- ensure_exists(name, opts) do
-      query!("SELECT pgmq.create_fifo_index($1)", [name])
+      # Not even asked for when it is there: see `provisioned?/1`.
+      query!(
+        "SELECT pgmq.create_fifo_index($1) WHERE to_regclass($2) IS NULL",
+        [name, "pgmq.#{queue_table(name)}_fifo_idx"]
+      )
+
       :ok
     end
   end
@@ -342,11 +642,11 @@ defmodule PgQueue.Pgmq do
 
   @doc """
   Archives a message with a terminal `status` (`"completed"`, `"cancelled"` or
-  `"discarded"`) and a `meta` map. Wraps `pgmq.archive`, and stamps the status
-  and meta onto the message JSON (pgmq's archive table has no columns for them),
-  so `archived/1` can report the outcome. Both happen in one statement: a caller
-  killed at any point leaves the message either on the queue or archived with
-  its outcome.
+  `"discarded"`) and a `metadata` map. Wraps `pgmq.archive`, and stamps the
+  status and metadata onto the message JSON (pgmq's archive table has no columns
+  for them), so `archived/1` can report the outcome. Both happen in one
+  statement: a caller killed at any point leaves the message either on the queue
+  or archived with its outcome.
 
   The stamp only lands when the message has no status yet — first stamp
   wins. So when a job is archived externally (e.g. an extension cancelling a
@@ -356,9 +656,9 @@ defmodule PgQueue.Pgmq do
   when it was already gone). Takes `:enqueued_at` (see `delete/3`).
   """
   @spec archive(queue(), integer(), String.t(), map(), keyword()) :: boolean()
-  def archive(queue, msg_id, status, meta \\ %{}, opts \\ []) do
+  def archive(queue, msg_id, status, metadata \\ %{}, opts \\ []) do
     name = to_string(queue)
-    stamp = %{@status_key => status, @meta_key => meta}
+    stamp = %{@status_key => status, @metadata_key => metadata}
     {same_message, params} = same_message(opts, [name, msg_id, stamp])
 
     # The message is stamped on the queue and moved from there: `pgmq.archive`
@@ -426,17 +726,24 @@ defmodule PgQueue.Pgmq do
   bump the current claim added, so a snooze does not consume a retry attempt.
 
   pgmq has no snooze primitive, so this is `pgmq.set_vt` plus a `read_ct`
-  decrement on the queue table. Takes `:enqueued_at` (see `delete/3`).
+  decrement on the queue table, in one statement: a caller killed at any point
+  leaves both done or neither. Takes `:enqueued_at` (see `delete/3`).
   """
   @spec snooze(queue(), integer(), non_neg_integer(), keyword()) :: :ok
   def snooze(queue, msg_id, vt_seconds, opts \\ []) do
-    :ok = set_vt(queue, msg_id, vt_seconds, opts)
-    {same_message, params} = same_message(opts, [msg_id])
+    name = to_string(queue)
+    {same_message, params} = same_message(opts, [name, msg_id, to_int(vt_seconds)])
 
+    # The UPDATE comes first and feeds `pgmq.set_vt`, which is VOLATILE and so
+    # sees the row as the UPDATE left it. The other way round, Postgres refuses
+    # to update a row that a function it called has just changed.
     query!(
-      "UPDATE pgmq.#{queue_table(queue)} SET read_ct = GREATEST(read_ct - 1, 0) " <>
-        "WHERE msg_id = $1#{same_message}",
-      params
+      "WITH uncounted AS (UPDATE pgmq.#{queue_table(name)} " <>
+        "SET read_ct = GREATEST(read_ct - 1, 0) " <>
+        "WHERE msg_id = $2::bigint#{same_message} RETURNING msg_id) " <>
+        "SELECT 1 FROM uncounted, pgmq.set_vt($1, uncounted.msg_id, $3::integer)",
+      params,
+      :cached
     )
 
     :ok
@@ -710,8 +1017,8 @@ defmodule PgQueue.Pgmq do
 
   @doc """
   Archived messages on `queue` whose JSON contains `match` (jsonb `@>`
-  containment), FIFO by `msg_id`, with the terminal status/meta popped out as in
-  `archived/1`.
+  containment), FIFO by `msg_id`, with the terminal status/metadata popped out
+  as in `archived/1`.
 
   ## Options
     * `:before` - only messages with `msg_id` lower than this
@@ -749,6 +1056,9 @@ defmodule PgQueue.Pgmq do
   `read_ct`, `enqueued_at` and `headers` (so retry accounting and FIFO grouping
   survive the round-trip). Returns `{:ok, new_msg_id}`, or `:error` when
   `msg_id` is not in the archive — e.g. to retry a discarded job.
+
+  A unique job takes its key back with it: while another job with that key
+  is queued, the insert breaks the queue's unique index and raises.
   """
   @spec requeue_archived(queue(), integer(), map()) :: {:ok, integer()} | :error
   def requeue_archived(queue, msg_id, message) when is_map(message) do
@@ -795,13 +1105,13 @@ defmodule PgQueue.Pgmq do
   end
 
   defp row_to_archived([msg_id, read_ct, message, archived_at]) do
-    {status, meta, payload} = pop_status(message)
+    {status, metadata, payload} = pop_status(message)
 
     %{
       msg_id: msg_id,
       read_ct: read_ct,
       status: status,
-      meta: meta,
+      metadata: metadata,
       message: payload,
       archived_at: archived_at
     }
@@ -809,8 +1119,8 @@ defmodule PgQueue.Pgmq do
 
   defp pop_status(message) when is_map(message) do
     status = Map.get(message, @status_key)
-    meta = Map.get(message, @meta_key, %{})
-    {status, meta, Map.drop(message, [@status_key, @meta_key])}
+    metadata = Map.get(message, @metadata_key, %{})
+    {status, metadata, Map.drop(message, [@status_key, @metadata_key])}
   end
 
   # ── Helpers ──
@@ -829,6 +1139,18 @@ defmodule PgQueue.Pgmq do
   end
 
   defp opts(_sql, nil), do: []
+
+  # Runs `fun` in the caller's transaction, or in one of its own, with `opts`.
+  defp transaction(fun, opts \\ []) do
+    repo = repo()
+
+    if repo.in_transaction?() do
+      fun.()
+    else
+      {:ok, result} = repo.transact(fn -> {:ok, fun.()} end, opts)
+      result
+    end
+  end
 
   # What a query finds on a queue that is not there: no rows, nothing touched.
   @absent %{rows: [], num_rows: 0}

@@ -1,7 +1,7 @@
 defmodule PgQueue.MixProject do
   use Mix.Project
 
-  @version "0.2.1"
+  @version "0.3.0"
   @source_url "https://github.com/saasformula/pgqueue"
 
   def project do
@@ -32,7 +32,7 @@ defmodule PgQueue.MixProject do
   # Library only — no `mod:`. The host app (which owns the Ecto repo) starts the
   # queue via `PgQueue.child_specs/0`, so the producers boot after the repo.
   def application do
-    [extra_applications: [:logger]]
+    [extra_applications: [:logger, :crypto]]
   end
 
   defp elixirc_paths(:test), do: ["lib", "test/support"]

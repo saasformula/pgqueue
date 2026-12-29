@@ -72,8 +72,8 @@ defmodule PgQueue.CronTest do
                fire(@tick, [{"*/5 * * * *", Tick}, {"0 * * * *", Tick}])
 
       assert job.args == %{}
-      assert job.meta == %{"cron" => true, "cron_expr" => "*/5 * * * *"}
-      assert [%PgQueue.Job{worker: Tick, meta: %{"cron" => true}}] = all_enqueued(@queue)
+      assert job.metadata == %{"cron" => true, "cron_expr" => "*/5 * * * *"}
+      assert [%PgQueue.Job{worker: Tick, metadata: %{"cron" => true}}] = all_enqueued(@queue)
     end
 
     test "enqueues nothing when no entry is due" do
@@ -86,12 +86,16 @@ defmodule PgQueue.CronTest do
 
       entry =
         {"* * * * *", Tick,
-         args: %{n: 1}, queue: :cron_other, max_attempts: 3, meta: %{source: "test"}, ack: :delete}
+         args: %{n: 1},
+         queue: :cron_other,
+         max_attempts: 3,
+         metadata: %{source: "test"},
+         ack: :delete}
 
       assert [job] = fire(@tick, [entry])
       assert %{worker: Tick, queue: :cron_other, max_attempts: 3, ack: :delete} = job
       assert job.args == %{"n" => 1}
-      assert job.meta == %{"cron" => true, "cron_expr" => "* * * * *", "source" => "test"}
+      assert job.metadata == %{"cron" => true, "cron_expr" => "* * * * *", "source" => "test"}
     end
 
     test "reads the expressions in the configured time zone" do

@@ -6,12 +6,21 @@ defmodule PgQueue.PreparedStatementsTest do
   """
   use PgQueue.QueueCase, async: false
 
+  alias Ecto.Adapters.SQL.Sandbox
   alias PgQueue.Pgmq
   alias PgQueue.TestRepo
 
   @queue :prepared
 
+  # Statements stay prepared on a connection when the sandbox rolls back, so
+  # the suite's pool may hold some from earlier tests. These run on a new
+  # connection of their own, sandboxed too.
   setup do
+    repo = start_supervised!({TestRepo, name: nil, pool_size: 1})
+    TestRepo.put_dynamic_repo(repo)
+    Sandbox.mode(repo, :manual)
+    :ok = Sandbox.checkout(repo)
+
     Pgmq.create(@queue)
     :ok
   end
@@ -25,11 +34,12 @@ defmodule PgQueue.PreparedStatementsTest do
   defp exercise do
     {:ok, _id} = Pgmq.send(@queue, %{"n" => 1})
     {:ok, _ids} = Pgmq.send_batch(@queue, [%{"n" => 2}, %{"n" => 3}, %{"n" => 4}])
-    [first, second | _] = Pgmq.read(@queue, 30, 3)
+    [first, second, third, fourth] = Pgmq.read(@queue, 30, 4)
     true = Pgmq.delete(@queue, first.msg_id)
     true = Pgmq.delete(@queue, second.msg_id, enqueued_at: second.enqueued_at)
-    :ok = Pgmq.set_vt(@queue, first.msg_id + 2, 0)
-    [third, fourth] = Pgmq.list(@queue)
+    :ok = Pgmq.set_vt(@queue, third.msg_id, 0)
+    :ok = Pgmq.snooze(@queue, third.msg_id, 0)
+    :ok = Pgmq.snooze(@queue, fourth.msg_id, 0, enqueued_at: fourth.enqueued_at)
     true = Pgmq.archive(@queue, third.msg_id, "completed")
     true = Pgmq.archive(@queue, fourth.msg_id, "completed", %{}, enqueued_at: fourth.enqueued_at)
   end
@@ -37,9 +47,9 @@ defmodule PgQueue.PreparedStatementsTest do
   test "the hot calls are prepared once per connection and reused" do
     exercise()
     names = prepared()
-    # send, send_batch, read, set_vt, and delete and archive, each also matched
-    # by enqueued_at
-    assert MapSet.size(names) == 8
+    # send, send_batch, read, set_vt, and delete, snooze and archive, each also
+    # matched by enqueued_at
+    assert MapSet.size(names) == 10
 
     exercise()
     assert prepared() == names

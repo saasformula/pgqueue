@@ -47,7 +47,9 @@ defmodule PgQueue.TelemetryWorkerLogsTest do
     :telemetry.attach_many(
       id,
       @events,
-      fn event, measurements, meta, _ -> send(parent, {:event, event, measurements, meta}) end,
+      fn event, measurements, metadata, _ ->
+        send(parent, {:event, event, measurements, metadata})
+      end,
       nil
     )
 
@@ -90,12 +92,12 @@ defmodule PgQueue.TelemetryWorkerLogsTest do
         assert_receive {:event, [:pgqueue, :job, :start], %{system_time: _},
                         %{job: ^job, worker: Worker, queue: :telemetry, attempt: 2}}
 
-        assert_receive {:event, [:pgqueue, :job, :stop], %{duration: d}, meta}
+        assert_receive {:event, [:pgqueue, :job, :stop], %{duration: d}, metadata}
         assert is_integer(d) and d >= 0
-        assert meta.job == job
-        assert meta.result_kind == unquote(kind)
-        assert meta.state == unquote(state)
-        assert meta.result != nil
+        assert metadata.job == job
+        assert metadata.result_kind == unquote(kind)
+        assert metadata.state == unquote(state)
+        assert metadata.result != nil
         refute_received {:event, [:pgqueue, :job, :exception], _, _}
       end
     end
@@ -105,8 +107,8 @@ defmodule PgQueue.TelemetryWorkerLogsTest do
       assert {:error, {:exception, %ArgumentError{}}} = outcome
 
       assert_receive {:event, [:pgqueue, :job, :start], _, _}
-      assert_receive {:event, [:pgqueue, :job, :exception], %{duration: _}, meta}
-      assert %{job: ^job, kind: :error, reason: %ArgumentError{}, stacktrace: [_ | _]} = meta
+      assert_receive {:event, [:pgqueue, :job, :exception], %{duration: _}, metadata}
+      assert %{job: ^job, kind: :error, reason: %ArgumentError{}, stacktrace: [_ | _]} = metadata
       refute_received {:event, [:pgqueue, :job, :stop], _, _}
     end
 

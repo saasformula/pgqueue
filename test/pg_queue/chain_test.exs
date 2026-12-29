@@ -14,6 +14,14 @@ defmodule PgQueue.CompositionTest.ChainByWorkerWorker do
   def process(job), do: PgQueue.CompositionTest.ChainRunner.run(job)
 end
 
+defmodule PgQueue.CompositionTest.ChainByMetadataWorker do
+  @moduledoc false
+  use PgQueue.Chain, queue: :composition_chain, chain: [by: [metadata: :source_id]]
+
+  @impl PgQueue.Chain
+  def process(job), do: PgQueue.CompositionTest.ChainRunner.run(job)
+end
+
 defmodule PgQueue.CompositionTest.ChainHoldWorker do
   @moduledoc false
   use PgQueue.Chain,
@@ -34,7 +42,14 @@ defmodule PgQueue.ChainTest do
 
   import PgQueue.Testing, only: [with_testing_mode: 2]
 
-  alias PgQueue.CompositionTest.{ChainByArgWorker, ChainByWorkerWorker, ChainHoldWorker, Log}
+  alias PgQueue.CompositionTest.{
+    ChainByArgWorker,
+    ChainByMetadataWorker,
+    ChainByWorkerWorker,
+    ChainHoldWorker,
+    Log
+  }
+
   alias PgQueue.Pgmq
 
   @queue :composition_chain
@@ -243,10 +258,30 @@ defmodule PgQueue.ChainTest do
     end)
   end
 
+  test "by: [metadata: key] partitions on the stored \"meta\"", %{run_id: run_id} do
+    manual(fn ->
+      # Scheduled, so only the chain can hold its successor back.
+      {:ok, a1} = insert_from("a", args(run_id, "a1"), schedule_in: 3600)
+      {:ok, a2} = insert_from("a", args(run_id, "a2"))
+      {:ok, _b1} = insert_from("b", args(run_id, "b1"))
+
+      # The group name is stored with each message, as "meta" is.
+      group = ~s(#{ChainByMetadataWorker}|meta.source_id="a")
+      assert %{"x-pgmq-group" => ^group} = queued_message(a1.id).headers
+
+      PgQueue.drain_queue(@queue)
+      assert Log.events(run_id) == ["b1"]
+      assert state(a2) == "pending"
+    end)
+  end
+
   test "options are checked when the worker compiles" do
     for {opts, message} <- [
-          {[chain: [by: [payload: :id]]], ~r/:by must be :worker or a list of args:\/meta: keys/},
-          {[chain: [by: :account]], ~r/:by must be :worker or a list of args:\/meta: keys/},
+          {[chain: [by: [meta: :id]]],
+           ~r/:by must be :worker or a list of args:\/metadata: keys/},
+          {[chain: [by: [payload: :id]]],
+           ~r/:by must be :worker or a list of args:\/metadata: keys/},
+          {[chain: [by: :account]], ~r/:by must be :worker or a list of args:\/metadata: keys/},
           {[chain: [on_cancelled: :halt]], ~r/:on_cancelled must be :ignore or :hold/},
           {[chain: [on_canceled: :hold]], ~r/unknown keys \[:on_canceled\]/},
           {[wait: 1.5], ~r/:wait must be a non-negative integer/}
@@ -267,6 +302,11 @@ defmodule PgQueue.ChainTest do
         end
       end
     )
+  end
+
+  defp insert_from(source_id, args, opts \\ []) do
+    opts = Keyword.put(opts, :metadata, %{source_id: source_id})
+    PgQueue.insert(ChainByMetadataWorker.new(args, opts))
   end
 
   defp args(run_id, label, opts \\ []) do

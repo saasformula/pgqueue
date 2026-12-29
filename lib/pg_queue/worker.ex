@@ -64,6 +64,21 @@ defmodule PgQueue.Worker do
   `max_attempts` and a message that cannot be decoded, is always archived
   with its outcome. The setting travels in the message, so the queue needs no
   worker module to apply it.
+
+  ## Unique jobs
+
+  `unique:` keeps a job from being enqueued while another with the same key
+  counts — Oban's option of the same name, enforced by an index on the
+  queue's table:
+
+      use PgQueue.Worker, queue: :sync, unique: [period: :infinity, states: :incomplete]
+
+      # or per job, replacing the worker's (`unique: false` turns it off):
+      MyWorker.new(args, unique: [keys: [:account_id], period: 300])
+
+  `PgQueue.insert/2` then returns the job with `conflict?: true` and the id
+  of the job that holds the key. See `PgQueue.Unique` for the options and
+  what counts.
   """
 
   alias PgQueue.Job
@@ -110,6 +125,7 @@ defmodule PgQueue.Worker do
     backoff = Keyword.get(opts, :backoff, [])
     timeout = Keyword.get(opts, :timeout, :infinity)
     ack = validate_ack!(Keyword.get(opts, :ack, :archive))
+    unique = Keyword.get(opts, :unique)
 
     # A name written out is checked as the worker compiles; one given by an
     # expression only when `new/2` builds a job.
@@ -117,6 +133,9 @@ defmodule PgQueue.Worker do
 
     quote do
       @behaviour PgQueue.Worker
+
+      # Checked and normalized once, as the worker compiles.
+      @__unique__ PgQueue.Unique.normalize!(unquote(unique), unquote(ack))
 
       @doc false
       def __queue__, do: unquote(queue)
@@ -130,21 +149,26 @@ defmodule PgQueue.Worker do
       ## Options
         * `:queue` - override the worker's default queue
         * `:max_attempts` - override the worker's default retry limit
-        * `:meta` - a metadata map stored alongside the args
+        * `:metadata` - a map stored alongside the args
         * `:schedule_in` - seconds to delay before the job becomes runnable
         * `:ack` - override the worker's acknowledgement, `:archive` or
           `:delete` or `:ignore` (see "Acknowledgement" in `PgQueue.Worker`)
+        * `:unique` - replace the worker's unique options, or turn them off
+          with `false` (see `PgQueue.Unique`)
       """
       @spec new(map(), keyword()) :: PgQueue.Job.t()
       def new(args, opts \\ []) when is_map(args) do
+        ack = PgQueue.Worker.validate_ack!(Keyword.get(opts, :ack, unquote(ack)))
+
         %PgQueue.Job{
           queue: PgQueue.Queues.validate_name!(Keyword.get(opts, :queue, unquote(queue))),
           worker: __MODULE__,
           args: args,
           max_attempts: Keyword.get(opts, :max_attempts, unquote(max_attempts)),
-          meta: Keyword.get(opts, :meta, %{}),
+          metadata: PgQueue.Worker.fetch_metadata!(opts),
           schedule_in: Keyword.get(opts, :schedule_in),
-          ack: PgQueue.Worker.validate_ack!(Keyword.get(opts, :ack, unquote(ack)))
+          ack: ack,
+          unique: PgQueue.Unique.__resolve__(Keyword.fetch(opts, :unique), @__unique__, ack)
         }
       end
 
@@ -167,6 +191,18 @@ defmodule PgQueue.Worker do
   def validate_ack!(ack) do
     raise ArgumentError,
           "PgQueue: :ack must be :archive, :delete or :ignore, got: #{inspect(ack)}"
+  end
+
+  # `new/2` ignores options it doesn't know, so a call still passing the option
+  # under its former name, `:meta`, would lose its map without a word.
+  @doc false
+  @spec fetch_metadata!(keyword()) :: map()
+  def fetch_metadata!(opts) do
+    if Keyword.has_key?(opts, :meta) do
+      raise ArgumentError, "PgQueue: the :meta option is now :metadata"
+    end
+
+    Keyword.get(opts, :metadata, %{})
   end
 
   @doc """
