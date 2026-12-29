@@ -4,6 +4,8 @@
 #
 #   * many inserts of one key at once, alone or inside `insert_all/2`
 #     calls: exactly one is enqueued, and the rest name it;
+#   * `insert_all/2` calls that take the same keys in opposite orders: the one
+#     Postgres rolls back for the deadlock runs again;
 #   * an insert that waits on another's uncommitted one names it once that
 #     commits (the insert's own snapshot predates it);
 #   * an insert that waits on the acknowledgement of the job holding its key:
@@ -210,6 +212,39 @@ try do
     "six insert_all/2 calls: one enqueues the unique job, the rest name it, all plain jobs go in",
     match?([_], winner_ids) and Enum.all?(losers, &(&1.id in winner_ids)) and
       length(Pgmq.list(:unique_e2e)) == 1 + 6 * 2
+  )
+
+  IO.puts("\n-- insert_all/2 calls taking the same keys in opposite orders --")
+
+  reset.()
+  accounts = Enum.to_list(1..200)
+
+  deadlocks = fn ->
+    Repo.query!("SELECT deadlocks FROM pg_stat_database WHERE datname = current_database()").rows
+  end
+
+  deadlocks_before = deadlocks.()
+
+  tasks =
+    for order <- [accounts, Enum.reverse(accounts)] do
+      Task.async(fn ->
+        PgQueue.Testing.with_testing_mode(:manual, fn ->
+          PgQueue.insert_all(Enum.map(order, &IncompleteWorker.new(%{"account" => &1})))
+        end)
+      end)
+    end
+
+  results = Enum.map(tasks, &Task.await(&1, 30_000))
+  # A backend reports its statistics up to a second late.
+  Process.sleep(1_100)
+
+  check.("the two calls deadlocked", deadlocks.() != deadlocks_before)
+
+  check.(
+    "both return: each job is enqueued once, and its duplicate names it",
+    results |> List.flatten() |> Enum.reject(& &1.conflict?) |> length() == 200 and
+      results |> List.flatten() |> Enum.map(& &1.id) |> Enum.uniq() |> length() == 200 and
+      length(Pgmq.list(:unique_e2e)) == 200
   )
 
   IO.puts("\n-- an insert waiting on an uncommitted one --")

@@ -297,6 +297,22 @@ defmodule PgQueue.Pgmq do
       end
   end
 
+  @doc false
+  # The lock `PgQueue.insert_all/2` holds until its transaction ends when it
+  # sends unique jobs: `:shared` by the calls that run side by side,
+  # `:exclusive` by one that runs again after a deadlock.
+  @spec lock_unique_batches(:shared | :exclusive) :: :ok
+  def lock_unique_batches(mode) do
+    function =
+      case mode do
+        :shared -> "pg_advisory_xact_lock_shared"
+        :exclusive -> "pg_advisory_xact_lock"
+      end
+
+    query!("SELECT #{function}(hashtext('pgqueue.unique_batches'))", [], :cached)
+    :ok
+  end
+
   # One statement: insert the job unless its key is held — by a queued job
   # (the unique index) or, with `finished`, an archived one that counts —
   # else return the holder's id, the queued one first. `found` is 0 for the

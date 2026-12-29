@@ -202,6 +202,12 @@ defmodule PgQueue do
   enqueued before, or by an earlier job in the same list — it comes back
   with `conflict?: true` and the holder's `id`, and is not enqueued.
 
+  Unique jobs keep their keys locked until the transaction ends, so two calls
+  that share keys in different orders can deadlock. Postgres then rolls one
+  back, and it runs again, alone. Inside a transaction of your own it raises
+  instead, as that transaction is lost: run it again, or give the jobs of
+  every such call the same order.
+
   Honors the current testing mode like `insert/2`: under `:inline` each job
   runs now, in order, and the first failure raises.
 
@@ -297,11 +303,32 @@ defmodule PgQueue do
         send_batch(jobs, opts)
 
       batches ->
-        {:ok, jobs} =
-          repo().transact(fn -> {:ok, Enum.flat_map(batches, &send_batch(&1, opts))} end)
-
-        jobs
+        # A deadlock aborts the caller's transaction too: only the caller can
+        # run that one again.
+        unique? = Enum.any?(jobs, &(&1.unique not in [nil, false]))
+        lock = if unique? and not repo().in_transaction?(), do: :shared
+        send_batches(batches, opts, lock)
     end
+  end
+
+  # A unique insert keeps its key locked until the transaction ends, so two
+  # calls that share keys in different orders can deadlock. Postgres rolls one
+  # of them back, and it runs again, alone: the calls share a lock that the
+  # second run takes for itself, since it would soon deadlock again with a
+  # call still taking the same keys.
+  defp send_batches(batches, opts, lock) do
+    {:ok, jobs} =
+      repo().transact(fn ->
+        if lock, do: Pgmq.lock_unique_batches(lock)
+        {:ok, Enum.flat_map(batches, &send_batch(&1, opts))}
+      end)
+
+    jobs
+  rescue
+    error in Postgrex.Error ->
+      if lock == :shared and match?(%{code: :deadlock_detected}, error.postgres),
+        do: send_batches(batches, opts, :exclusive),
+        else: reraise(error, __STACKTRACE__)
   end
 
   # A unique job's key is shared by no other job, so it is a batch of its own.
