@@ -166,14 +166,10 @@ defmodule PgQueue.Unique do
       iex> PgQueue.Unique.uuid_v8("pgqueue")
       "66eafb31-f3df-84b5-94d2-eedb85cb4920"
   """
-  @spec uuid_v8(iodata()) :: String.t()
+  @spec uuid_v8(iodata()) :: Ecto.UUID.t()
   def uuid_v8(data) do
     <<a::48, _version::4, b::12, _variant::2, c::62, _rest::binary>> = :crypto.hash(:sha256, data)
-
-    <<p1::binary-size(8), p2::binary-size(4), p3::binary-size(4), p4::binary-size(4), p5::binary>> =
-      Base.encode16(<<a::48, 8::4, b::12, 2::2, c::62>>, case: :lower)
-
-    Enum.join([p1, p2, p3, p4, p5], "-")
+    Ecto.UUID.load!(<<a::48, 8::4, b::12, 2::2, c::62>>)
   end
 
   defp value(%Job{worker: worker}, :worker, _keys), do: to_string(worker)
