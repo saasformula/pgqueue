@@ -92,6 +92,12 @@ defmodule PgQueue.Unique do
   them first with `PgQueue.Migration.up_unique_indexes/1` and
   `concurrently: true`. A unique insert on a queue created some other way
   raises until `PgQueue.Pgmq.create/1` has run on it.
+
+  Boot leaves alone the queues created at runtime, which a `prefix:` entry
+  covers. One created before pgqueue had unique jobs has no such indexes, and
+  unique inserts on it raise: drain it, drop it with `PgQueue.Pgmq.drop/1` and
+  create it again with `PgQueue.Pgmq.create/1`. Dropping a queue deletes its
+  archive too, and any job still on it.
   """
 
   alias PgQueue.Job
