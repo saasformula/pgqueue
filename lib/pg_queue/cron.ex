@@ -72,7 +72,6 @@ defmodule PgQueue.Cron do
   alias PgQueue.Config
   alias PgQueue.Cron.Expression
   alias PgQueue.Job
-  alias PgQueue.Queues
 
   # The `new/2` options an entry may set besides `:args`.
   @job_opts [:queue, :max_attempts, :metadata, :ack]
@@ -275,11 +274,12 @@ defmodule PgQueue.Cron do
 
     {args, job_opts} = Keyword.pop(opts, :args, %{})
 
-    # Checked now: at each due minute, `new/2` would only fail in the log.
-    if Keyword.has_key?(job_opts, :queue), do: Queues.validate_name!(job_opts[:queue])
-
     case {args, Keyword.keys(job_opts) -- @job_opts} do
       {args, []} when is_map(args) ->
+        # Built once now, for its checks (the queue's name, `:ack` with the
+        # worker's `unique:`): at each due minute, it would only fail in the log.
+        worker.new(args, job_opts)
+
         %{
           key: key(schedule, worker, args),
           schedule: schedule,

@@ -606,6 +606,14 @@ defmodule PgQueue.UniqueTest do
       assert [%Job{id: ^id, conflict?: true}] = fire.(DateTime.add(tick, 60))
       assert queued_ids() == [id]
     end
+
+    test "raises as the scheduler starts for an ack its unique options refuse" do
+      for ack <- [:delete, :ignore] do
+        assert_raise ArgumentError, ~r/need ack: :archive/, fn ->
+          PgQueue.Cron.start_link(crontab: [{"* * * * *", SuccessfulWorker, ack: ack}])
+        end
+      end
+    end
   end
 
   describe "the queue's indexes" do
