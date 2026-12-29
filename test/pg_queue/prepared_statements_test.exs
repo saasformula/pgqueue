@@ -6,12 +6,21 @@ defmodule PgQueue.PreparedStatementsTest do
   """
   use PgQueue.QueueCase, async: false
 
+  alias Ecto.Adapters.SQL.Sandbox
   alias PgQueue.Pgmq
   alias PgQueue.TestRepo
 
   @queue :prepared
 
+  # Statements stay prepared on a connection when the sandbox rolls back, so
+  # the suite's pool may hold some from earlier tests. These run on a new
+  # connection of their own, sandboxed too.
   setup do
+    repo = start_supervised!({TestRepo, name: nil, pool_size: 1})
+    TestRepo.put_dynamic_repo(repo)
+    Sandbox.mode(repo, :manual)
+    :ok = Sandbox.checkout(repo)
+
     Pgmq.create(@queue)
     :ok
   end

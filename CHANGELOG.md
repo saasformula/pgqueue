@@ -6,6 +6,20 @@ follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- Oban-style unique jobs (`PgQueue.Unique`): `unique:` on a worker or per job
+  keeps a duplicate from being enqueued while a job with its key is queued,
+  or finished within `period`. `insert/2` returns the job holding the key,
+  with `conflict?: true`; `insert_all/2`, Multi steps and cron entries do the
+  same. Enforced by a partial unique index per queue, which every queue gets
+  when it is created. Queues created by an earlier version get theirs at
+  the next boot if the config names them, or without holding their writes
+  from a migration calling `PgQueue.Migration.up_unique_indexes/1` with
+  `concurrently: true`. Queues created at runtime, which a `prefix:` entry
+  covers, don't get theirs at boot: drain each one and create it again
+  before sending it unique jobs, which raise until then.
+
 ## [0.3.0] - 2026-12-23
 
 ### Added

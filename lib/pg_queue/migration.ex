@@ -43,7 +43,8 @@ defmodule PgQueue.Migration do
   """
 
   @doc """
-  Installs pgmq (idempotent) and creates the given queues. Options:
+  Installs pgmq (idempotent) and creates the given queues, with the indexes
+  unique jobs use (see `PgQueue.Unique`). Options:
 
     * `:queues` - queues to create up front (names, atoms or strings; see
       "Queue names" in `PgQueue` for the ones pgqueue can run). Optional;
@@ -55,8 +56,56 @@ defmodule PgQueue.Migration do
     install_pgmq(repo)
 
     Enum.each(queues(opts), fn queue ->
-      repo.query!("SELECT pgmq.create($1)", [to_string(queue)])
+      repo.query!("SELECT pgmq.create($1)", [to_string(queue)], timeout: :infinity)
+
+      if PgQueue.Pgmq.valid_name?(queue) do
+        for sql <- PgQueue.Pgmq.unique_indexes_sql(queue),
+            do: repo.query!(sql, [], timeout: :infinity)
+      end
     end)
+  end
+
+  @doc """
+  Builds the indexes unique jobs use (see `PgQueue.Unique`) on existing
+  queues, when missing. `PgQueue.Pgmq.create/1` builds them too — at boot,
+  for every configured queue — but holds the queue's writes, and the boot,
+  while it reads the queue's archive. On a large archive, build them here
+  first with `concurrently: true`, which does not, from a migration that runs
+  outside a transaction:
+
+      @disable_ddl_transaction true
+      @disable_migration_lock true
+
+      def up, do: PgQueue.Migration.up_unique_indexes(queues: [:default], concurrently: true)
+      def down, do: :ok
+
+  A queue that does not exist yet, as in a new database whose queues are created
+  at boot, is skipped: it gets the indexes when it is created.
+
+  A node that boots during a concurrent build leaves the queue to it, and its
+  unique inserts there raise until the queue table's index is built.
+
+  A concurrent build that fails leaves an invalid index of the same name
+  behind, which this skips: drop it, then run again. Otherwise the next
+  `PgQueue.Pgmq.create/1`, so the next boot, rebuilds it, holding the queue's
+  writes meanwhile.
+  """
+  def up_unique_indexes(opts) do
+    repo = Ecto.Migration.repo()
+    concurrently = Keyword.get(opts, :concurrently, false)
+
+    for queue <- queues(opts),
+        exists?(repo, queue),
+        sql <- PgQueue.Pgmq.unique_indexes_sql(queue, concurrently: concurrently),
+        do: repo.query!(sql, [], timeout: :infinity)
+
+    :ok
+  end
+
+  defp exists?(repo, queue) do
+    table = "pgmq." <> PgQueue.Pgmq.queue_table(queue)
+    %{rows: [[exists?]]} = repo.query!("SELECT to_regclass($1::text) IS NOT NULL", [table])
+    exists?
   end
 
   @doc """

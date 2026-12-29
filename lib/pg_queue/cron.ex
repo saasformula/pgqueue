@@ -42,7 +42,9 @@ defmodule PgQueue.Cron do
   The job is the entry's worker's own, built by its `new/2`, so it runs like
   any other: the worker's `timeout/1`, `backoff/1` and `on_discard/2` apply,
   and its retries and snoozes run even once later minutes are enqueued. As
-  in Oban, nothing stops the runs of two minutes from overlapping.
+  in Oban, nothing stops the runs of two minutes from overlapping, unless the
+  worker is unique (see `PgQueue.Unique`): a minute whose job's key is held
+  is claimed and enqueues nothing new.
 
   An entry is identified by its worker, expression and args, so a changed
   schedule starts afresh, and two entries with the same three raise. The
@@ -70,7 +72,6 @@ defmodule PgQueue.Cron do
   alias PgQueue.Config
   alias PgQueue.Cron.Expression
   alias PgQueue.Job
-  alias PgQueue.Queues
 
   # The `new/2` options an entry may set besides `:args`.
   @job_opts [:queue, :max_attempts, :metadata, :ack]
@@ -273,11 +274,11 @@ defmodule PgQueue.Cron do
 
     {args, job_opts} = Keyword.pop(opts, :args, %{})
 
-    # Checked now: at each due minute, `new/2` would only fail in the log.
-    if Keyword.has_key?(job_opts, :queue), do: Queues.validate_name!(job_opts[:queue])
-
     case {args, Keyword.keys(job_opts) -- @job_opts} do
       {args, []} when is_map(args) ->
+        # validates now to avoid failing at each due minute
+        validate_job!(worker, args, job_opts)
+
         %{
           key: key(schedule, worker, args),
           schedule: schedule,
@@ -305,6 +306,8 @@ defmodule PgQueue.Cron do
           "PgQueue.Cron: invalid crontab entry #{inspect(entry)}: " <>
             "expected {expression, worker} or {expression, worker, opts}"
   end
+
+  defp validate_job!(worker, args, job_opts), do: worker.new(args, job_opts)
 
   defp cron_metadata(schedule), do: %{cron: true, cron_expr: schedule}
 

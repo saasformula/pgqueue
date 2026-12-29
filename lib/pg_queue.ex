@@ -16,6 +16,9 @@ defmodule PgQueue do
       by default; a completed job's is deleted outright under `ack: :delete`
       or left to its worker under `ack: :ignore` (see "Acknowledgement" in
       `PgQueue.Worker`);
+    * **unique jobs** — `unique:` keeps a duplicate from being enqueued while a
+      job with the same key is queued, or finished recently, enforced by an
+      index on the queue (see `PgQueue.Unique`);
     * **inline testing** — with `testing: :inline`, `insert/1` runs the job
       synchronously at enqueue time, exactly like Oban's inline test mode.
 
@@ -138,6 +141,7 @@ defmodule PgQueue do
   alias PgQueue.Pruner
   alias PgQueue.QueueManager
   alias PgQueue.Queues
+  alias PgQueue.Unique
   alias PgQueue.WorkerLog
 
   # Process-dictionary key for the per-process testing-mode override set by
@@ -155,6 +159,12 @@ defmodule PgQueue do
     * `:inline` — runs the job synchronously now (raising on failure), like Oban;
     * `:manual` — only inserts the job, so a test can assert it was enqueued;
     * otherwise — inserts the job for a running producer to pick up.
+
+  A job with unique options (see `PgQueue.Unique`) is not inserted while
+  another job with its key counts: the job returned then has
+  `conflict?: true` and that job's `id` (`nil` in the rare case that job
+  left the queue as the insert gave way to it). Inline mode runs it
+  regardless.
 
   Raises an `ArgumentError`, in every mode, when the job's queue has an
   invalid name (see "Queue names" above); `insert_all/2` then enqueues none of
@@ -187,6 +197,17 @@ defmodule PgQueue do
   `msg_id`s in the order given, so a `PgQueue.Chain` partition runs them in
   that order, exactly as if each had been inserted with `insert/2`.
 
+  A unique job (see `PgQueue.Unique`) is a batch of its own: it goes through
+  the same insert as with `insert/2`, so when its key is held — by a job
+  enqueued before, or by an earlier job in the same list — it comes back
+  with `conflict?: true` and the holder's `id`, and is not enqueued.
+
+  Unique jobs keep their keys locked until the transaction ends, so two calls
+  that share keys in different orders can deadlock. Postgres then rolls one
+  back, and it runs again, alone. Inside a transaction of your own it raises
+  instead, as that transaction is lost: run it again, or give the jobs of
+  every such call the same order.
+
   Honors the current testing mode like `insert/2`: under `:inline` each job
   runs now, in order, and the first failure raises.
 
@@ -208,9 +229,17 @@ defmodule PgQueue do
   # shape whether it runs inline (in-memory) or after a JSON/jsonb round-trip
   # through the queue — matching how Oban stringifies args at build time. The
   # queue is checked again here: a job need not come from a worker's `new/2`.
+  # Nor need it be new: one an earlier insert returned with `conflict?: true`
+  # may be inserted again, and says so only if it conflicts again.
   defp normalize(%Job{} = job) do
     Queues.validate_name!(job.queue)
-    %{job | args: json_normalize(job.args), metadata: json_normalize(job.metadata)}
+
+    %{
+      job
+      | args: json_normalize(job.args),
+        metadata: json_normalize(job.metadata),
+        conflict?: false
+    }
   end
 
   @doc """
@@ -249,10 +278,23 @@ defmodule PgQueue do
   defp json_normalize(map) when is_map(map), do: Jason.decode!(Jason.encode!(map))
 
   defp insert_enqueue(%Job{} = job, opts) do
-    {:ok, msg_id} =
-      Pgmq.send(job.queue, encode(job), delay: delay(job, opts), group: chain_group(job))
+    send_opts = [delay: delay(job, opts), group: chain_group(job)]
 
-    {:ok, %{job | id: msg_id}}
+    # Checked again here for a job built or changed without new/2.
+    case Unique.normalize!(job.unique, job.ack) do
+      nil ->
+        {:ok, msg_id} = Pgmq.send(job.queue, encode(job), send_opts)
+        {:ok, %{job | id: msg_id}}
+
+      %{finished: finished, period: period} = unique ->
+        job = %{job | unique: unique}
+        send_opts = [finished: finished, period: period] ++ send_opts
+
+        case Pgmq.send_unique(job.queue, encode(job), Unique.key(job), send_opts) do
+          {:ok, msg_id} -> {:ok, %{job | id: msg_id}}
+          {:conflict, msg_id} -> {:ok, %{job | id: msg_id, conflict?: true}}
+        end
+    end
   end
 
   defp delay(%Job{} = job, opts), do: Keyword.get(opts, :schedule_in) || job.schedule_in || 0
@@ -261,7 +303,7 @@ defmodule PgQueue do
   # given: grouping a job with a later one of the same queue and delay would
   # number it ahead of a job in between that has another delay.
   defp insert_all_enqueue(jobs, opts) do
-    case Enum.chunk_by(jobs, &{to_string(&1.queue), delay(&1, opts)}) do
+    case Enum.chunk_by(jobs, &batch_key(&1, opts)) do
       [] ->
         []
 
@@ -269,11 +311,44 @@ defmodule PgQueue do
         send_batch(jobs, opts)
 
       batches ->
-        {:ok, jobs} =
-          repo().transact(fn -> {:ok, Enum.flat_map(batches, &send_batch(&1, opts))} end)
-
-        jobs
+        # A deadlock aborts the caller's transaction too: only the caller can
+        # run that one again.
+        unique? = Enum.any?(jobs, &(&1.unique not in [nil, false]))
+        lock = if unique? and not repo().in_transaction?(), do: :shared
+        send_batches(batches, opts, lock)
     end
+  end
+
+  # A unique insert keeps its key locked until the transaction ends, so two
+  # calls that share keys in different orders can deadlock. Postgres rolls one
+  # of them back, and it runs again, alone: the calls share a lock that the
+  # second run takes for itself, since it would soon deadlock again with a
+  # call still taking the same keys.
+  defp send_batches(batches, opts, lock) do
+    {:ok, jobs} =
+      repo().transact(fn ->
+        if lock, do: Pgmq.lock_unique_batches(lock)
+        {:ok, Enum.flat_map(batches, &send_batch(&1, opts))}
+      end)
+
+    jobs
+  rescue
+    error in Postgrex.Error ->
+      if lock == :shared and match?(%{code: :deadlock_detected}, error.postgres),
+        do: send_batches(batches, opts, :exclusive),
+        else: reraise(error, __STACKTRACE__)
+  end
+
+  # A unique job's key is shared by no other job, so it is a batch of its own.
+  defp batch_key(%Job{unique: unique} = job, opts) when unique in [nil, false],
+    do: {to_string(job.queue), delay(job, opts)}
+
+  defp batch_key(%Job{}, _opts), do: make_ref()
+
+  # A unique job goes through the unique insert, as with insert/2.
+  defp send_batch([%Job{unique: unique} = job], opts) when unique not in [nil, false] do
+    {:ok, job} = insert_enqueue(job, opts)
+    [job]
   end
 
   defp send_batch([first | _] = jobs, opts) do
