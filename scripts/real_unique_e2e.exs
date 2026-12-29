@@ -12,6 +12,8 @@
 #     a duplicate of a job archived as one that counts is withdrawn before it
 #     commits, and is kept when the acknowledgement rolls back or records an
 #     outcome that does not count;
+#   * `Pgmq.create/1`, as every boot runs it, outlasting the repo's query
+#     timeout while the queue's tables are locked, as by a long index build;
 #   * `PgQueue.Migration.up/1` and `up_unique_indexes/1` with
 #     `concurrently: true`, run as real migrations.
 #
@@ -310,6 +312,27 @@ try do
     "the acknowledgement rolls back: the insert names the job still queued",
     blocked? and waited.conflict? and waited.id == holder_id and queued == [holder_id]
   )
+
+  IO.puts("\n-- creating a queue takes longer than the query timeout --")
+
+  {:ok, impatient} = Repo.start_link(name: nil, pool_size: 1, timeout: 100)
+  build = hold.(fn -> Repo.query!("LOCK TABLE pgmq.a_unique_e2e IN SHARE ROW EXCLUSIVE MODE") end)
+
+  boot =
+    Task.async(fn ->
+      Repo.put_dynamic_repo(impatient)
+
+      try do
+        Pgmq.create(:unique_e2e)
+      rescue
+        error in [DBConnection.ConnectionError, Postgrex.Error] -> error
+      end
+    end)
+
+  waited? = Task.yield(boot, 500) == nil
+  send(build.pid, :commit)
+  Task.await(build)
+  check.("Pgmq.create/1 waits past the repo's timeout", waited? and Task.await(boot) == :ok)
 
   IO.puts("\n-- migrations --")
 

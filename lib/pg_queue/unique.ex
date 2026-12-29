@@ -87,8 +87,9 @@ defmodule PgQueue.Unique do
   `PgQueue.Pgmq.create/1` and `PgQueue.Migration.up/1` create both indexes
   when they are missing, and `PgQueue.Initializer` runs `create/1` for every
   configured queue at boot, so the first boot after an upgrade builds them.
-  That build holds the queue's writes while it reads the archive: on a large
-  archive, build them first with `PgQueue.Migration.up_unique_indexes/1` and
+  That build holds the queue's writes while it reads the archive, and the boot
+  of every node waits for it, however long it takes: on a large archive, build
+  them first with `PgQueue.Migration.up_unique_indexes/1` and
   `concurrently: true`. A unique insert on a queue created some other way
   raises until `PgQueue.Pgmq.create/1` has run on it.
   """

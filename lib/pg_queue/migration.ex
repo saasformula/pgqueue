@@ -56,20 +56,22 @@ defmodule PgQueue.Migration do
     install_pgmq(repo)
 
     Enum.each(queues(opts), fn queue ->
-      repo.query!("SELECT pgmq.create($1)", [to_string(queue)])
+      repo.query!("SELECT pgmq.create($1)", [to_string(queue)], timeout: :infinity)
 
-      if PgQueue.Pgmq.valid_name?(queue),
-        do: Enum.each(PgQueue.Pgmq.unique_indexes_sql(queue), &repo.query!/1)
+      if PgQueue.Pgmq.valid_name?(queue) do
+        for sql <- PgQueue.Pgmq.unique_indexes_sql(queue),
+            do: repo.query!(sql, [], timeout: :infinity)
+      end
     end)
   end
 
   @doc """
   Builds the indexes unique jobs use (see `PgQueue.Unique`) on existing
   queues, when missing. `PgQueue.Pgmq.create/1` builds them too — at boot,
-  for every configured queue — but holds the queue's writes while it reads
-  the queue's archive. On a large archive, build them here first with
-  `concurrently: true`, which does not, from a migration that runs outside a
-  transaction:
+  for every configured queue — but holds the queue's writes, and the boot,
+  while it reads the queue's archive. On a large archive, build them here
+  first with `concurrently: true`, which does not, from a migration that runs
+  outside a transaction:
 
       @disable_ddl_transaction true
       @disable_migration_lock true

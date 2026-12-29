@@ -99,25 +99,32 @@ defmodule PgQueue.Pgmq do
     name = to_string(queue)
 
     provision(name, fn ->
-      query!("SELECT pgmq.create($1), pg_notify($2, $1)", [name, @queue_created_channel])
+      ddl!("SELECT pgmq.create($1), pg_notify($2, $1)", [name, @queue_created_channel])
     end)
   end
 
   # pgmq.create, then the unique jobs' indexes, in one transaction: the queue
   # lock pgmq.create takes is held until the transaction ends, so concurrent
   # creates of a queue (every node booting at once) build its indexes one
-  # after the other instead of racing to the same index name.
+  # after the other instead of racing to the same index name. No timeout: the
+  # first build reads the whole archive, the other nodes wait for it, and cut
+  # short it would start over, and fail the boot, at every restart.
   defp provision(name, create) do
-    transaction(fn ->
-      create.()
+    transaction(
+      fn ->
+        create.()
 
-      # pgmq takes names pgqueue cannot build table names from (see
-      # `valid_name?/1`): those get no indexes, rather than an error.
-      if valid_name?(name), do: Enum.each(unique_indexes_sql(name), &query!(&1, []))
-    end)
+        # pgmq takes names pgqueue cannot build table names from (see
+        # `valid_name?/1`): those get no indexes, rather than an error.
+        if valid_name?(name), do: Enum.each(unique_indexes_sql(name), &ddl!(&1, []))
+      end,
+      timeout: :infinity
+    )
 
     :ok
   end
+
+  defp ddl!(sql, params), do: repo().query!(sql, params, timeout: :infinity)
 
   @doc false
   # The DDL of the indexes unique jobs use on `queue`, each `IF NOT EXISTS`.
@@ -184,7 +191,7 @@ defmodule PgQueue.Pgmq do
         :ok
 
       Keyword.get(opts, :create, true) ->
-        provision(name, fn -> query!("SELECT pgmq.create($1)", [name]) end)
+        provision(name, fn -> ddl!("SELECT pgmq.create($1)", [name]) end)
 
       true ->
         :absent
@@ -1000,14 +1007,14 @@ defmodule PgQueue.Pgmq do
 
   defp opts(_sql, nil), do: []
 
-  # Runs `fun` in the caller's transaction, or in one of its own.
-  defp transaction(fun) do
+  # Runs `fun` in the caller's transaction, or in one of its own, with `opts`.
+  defp transaction(fun, opts \\ []) do
     repo = repo()
 
     if repo.in_transaction?() do
       fun.()
     else
-      {:ok, result} = repo.transact(fn -> {:ok, fun.()} end)
+      {:ok, result} = repo.transact(fn -> {:ok, fun.()} end, opts)
       result
     end
   end
