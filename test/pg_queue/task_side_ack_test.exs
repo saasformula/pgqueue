@@ -26,7 +26,7 @@ end
 defmodule PgQueue.TaskSideAckTest do
   @moduledoc """
   Covers task-side acknowledgement: a claimed job runs AND applies its own
-  outcome inside its task (`PgQueue.execute_claimed/2`), so the ack no longer
+  outcome inside its task (`PgQueue.execute_claimed/3`), so the ack no longer
   depends on the producer being alive when the job finishes. Three rules are
   conserved from the producer-mediated design:
 

@@ -3,16 +3,15 @@ defmodule PgQueue.Queues do
 
   # The `queues:` config, parsed. An entry is `<queue_name>: concurrency` or
   # `<queue_name>: [concurrency: n, fifo: bool, poll_interval: ms,
-  # job_timeout: ms]`
-  # (`job_timeout` may also be `:infinity`). An entry's `poll_interval` and
-  # `job_timeout` override the global ones, and are `nil` when it leaves them
-  # out. An entry whose options carry `prefix:` is a prefix entry: its key is
-  # just a name for the group, and it covers every queue whose name starts
-  # with the prefix (`workflows: [prefix: "wf_", concurrency: 5]`). Exact
-  # entries are started at boot by `PgQueue.QueueManager`; the queues of prefix
-  # entries once `PgQueue.Discovery` finds them. An
-  # exact entry wins over any prefix entry, and the longest prefix wins
-  # between prefix entries.
+  # job_timeout: ms, heartbeat: ms]` (`job_timeout` may also be `:infinity`).
+  # An entry's `poll_interval`, `job_timeout` and `heartbeat` override the
+  # global ones, and are `nil` when it leaves them out. An entry whose options
+  # carry `prefix:` is a prefix entry: its key is just a name for the group,
+  # and it covers every queue whose name starts with the prefix
+  # (`workflows: [prefix: "wf_", concurrency: 5]`). Exact entries are started
+  # at boot by `PgQueue.QueueManager`; the queues of prefix entries once
+  # `PgQueue.Discovery` finds them. An exact entry wins over any prefix entry,
+  # and the longest prefix wins between prefix entries.
 
   alias PgQueue.Pgmq
 
@@ -23,7 +22,8 @@ defmodule PgQueue.Queues do
           concurrency: non_neg_integer(),
           fifo: boolean(),
           poll_interval: pos_integer() | nil,
-          job_timeout: pos_integer() | :infinity | nil
+          job_timeout: pos_integer() | :infinity | nil,
+          heartbeat: pos_integer() | nil
         ]
   @type t :: %{exact: [{atom() | String.t(), opts()}], prefixes: [{String.t(), opts()}]}
 
@@ -82,6 +82,7 @@ defmodule PgQueue.Queues do
   defp valid_start_opt?(:job_timeout, value),
     do: value == :infinity or (is_integer(value) and value > 0)
 
+  defp valid_start_opt?(:heartbeat, value), do: is_integer(value) and value > 0
   defp valid_start_opt?(_key, _value), do: false
 
   @doc false
@@ -149,14 +150,21 @@ defmodule PgQueue.Queues do
   # A concurrency of 0 is a queue this instance provisions, notifies and
   # prunes but never claims from (an enqueue-only node).
   defp normalize!(_key, concurrency) when is_integer(concurrency) and concurrency >= 0,
-    do: [concurrency: concurrency, fifo: false, poll_interval: nil, job_timeout: nil]
+    do: [
+      concurrency: concurrency,
+      fifo: false,
+      poll_interval: nil,
+      job_timeout: nil,
+      heartbeat: nil
+    ]
 
   defp normalize!(key, opts) when is_list(opts) do
     [
       concurrency: Keyword.get(opts, :concurrency, 1),
       fifo: Keyword.get(opts, :fifo, false),
       poll_interval: Keyword.get(opts, :poll_interval),
-      job_timeout: job_timeout!(key, Keyword.get(opts, :job_timeout))
+      job_timeout: job_timeout!(key, Keyword.get(opts, :job_timeout)),
+      heartbeat: heartbeat!(key, Keyword.get(opts, :heartbeat))
     ]
   end
 
@@ -175,4 +183,61 @@ defmodule PgQueue.Queues do
     raise ArgumentError,
           "invalid queue entry #{inspect(key)}: :job_timeout must be a positive integer (ms) or :infinity, got: #{inspect(timeout)}"
   end
+
+  # How often a running job renews its claim (see `PgQueue.Heartbeat`); `nil`
+  # leaves the global `heartbeat` in force.
+  defp heartbeat!(_key, nil), do: nil
+  defp heartbeat!(_key, ms) when is_integer(ms) and ms > 0, do: ms
+
+  defp heartbeat!(key, heartbeat) do
+    raise ArgumentError,
+          "invalid queue entry #{inspect(key)}: :heartbeat must be a positive integer (ms), got: #{inspect(heartbeat)}"
+  end
+
+  @doc false
+  # Raises unless every queue's claim outlasts the time between two of its
+  # renewals: a queue with a `heartbeat`, its own or the global one, needs a
+  # `job_timeout` that is finite and longer than it. Otherwise the claim
+  # would lapse between two beats, and another claimer would take a job
+  # that is still running.
+  @spec check_heartbeats!(t(), keyword()) :: :ok
+  def check_heartbeats!(%{exact: exact, prefixes: prefixes}, config) do
+    global = config[:heartbeat]
+
+    unless is_nil(global) or (is_integer(global) and global > 0) do
+      raise ArgumentError,
+            ":heartbeat must be a positive integer (ms) or nil, got: #{inspect(global)}"
+    end
+
+    Enum.each(exact ++ prefixes, fn {key, opts} ->
+      heartbeat = opts[:heartbeat] || global
+      job_timeout = opts[:job_timeout] || config[:job_timeout]
+
+      with {:error, why} <- check_heartbeat(heartbeat, job_timeout),
+           do: raise(ArgumentError, "queue entry #{inspect(key)} #{why}")
+    end)
+  end
+
+  @doc false
+  # The same check, of one queue's settings.
+  @spec check_heartbeat(pos_integer() | nil, pos_integer() | :infinity) ::
+          :ok | {:error, String.t()}
+  def check_heartbeat(nil, _job_timeout), do: :ok
+
+  def check_heartbeat(heartbeat, job_timeout) do
+    if job_timeout != :infinity and heartbeat < claim_seconds(job_timeout) * 1_000 do
+      :ok
+    else
+      {:error,
+       "renews its claim every #{heartbeat}ms, so its :job_timeout must be finite and " <>
+         "longer than that, got: #{inspect(job_timeout)}"}
+    end
+  end
+
+  @doc false
+  # The seconds a claim hides a job for: its queue's `job_timeout`, in whole
+  # seconds as pgmq counts them (at least one), and 3 days for `:infinity`.
+  @spec claim_seconds(pos_integer() | :infinity) :: pos_integer()
+  def claim_seconds(:infinity), do: 3 * 86_400
+  def claim_seconds(ms), do: max(1, div(ms, 1_000))
 end

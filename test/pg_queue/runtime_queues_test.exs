@@ -53,11 +53,17 @@ defmodule PgQueue.RuntimeQueuesTest do
                concurrency: 5,
                fifo: false,
                poll_interval: nil,
-               job_timeout: nil
+               job_timeout: nil,
+               heartbeat: nil
              ]
 
-      assert Queues.prefix_match(queues, "rtq_big_x") ==
-               [concurrency: 8, fifo: false, poll_interval: 30_000, job_timeout: 300_000]
+      assert Queues.prefix_match(queues, "rtq_big_x") == [
+               concurrency: 8,
+               fifo: false,
+               poll_interval: 30_000,
+               job_timeout: 300_000,
+               heartbeat: nil
+             ]
 
       assert Queues.prefix_match(queues, "other") == nil
     end
@@ -78,7 +84,13 @@ defmodule PgQueue.RuntimeQueuesTest do
       queues = Queues.parse!(default: 0, mailers: [concurrency: 0])
 
       assert [
-               default: [concurrency: 0, fifo: false, poll_interval: nil, job_timeout: nil],
+               default: [
+                 concurrency: 0,
+                 fifo: false,
+                 poll_interval: nil,
+                 job_timeout: nil,
+                 heartbeat: nil
+               ],
                mailers: _
              ] = queues.exact
 
@@ -227,6 +239,11 @@ defmodule PgQueue.RuntimeQueuesTest do
 
       send(producer("rtq_jobs"), :notify)
       assert_receive {:ran, "rtq_jobs", %{"n" => 1}}, 5_000
+
+      # Acknowledged before the test ends: shutting the producer down kills a
+      # job still running, and one killed holding the sandbox's connection
+      # takes it down.
+      assert eventually(fn -> producer_state("rtq_jobs").running == %{} end)
     end
 
     test "skips queues with an exact entry and names pgqueue cannot use" do

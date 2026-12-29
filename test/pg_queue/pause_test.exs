@@ -172,7 +172,7 @@ defmodule PgQueue.PauseTest do
 
     test "claims nothing until resumed, and resuming wakes it" do
       :ok = PgQueue.pause_queue(@queue)
-      {:ok, _job} = insert("a")
+      {:ok, %{id: msg_id}} = insert("a")
 
       # A poll every minute: after its first claim, only resume_queue/1's
       # nudge can make it claim within this test.
@@ -182,17 +182,19 @@ defmodule PgQueue.PauseTest do
       :ok = PgQueue.resume_queue(@queue)
       assert_receive {:running, "a", pid}, 2_000
       send(pid, :continue)
+      assert wait_until(fn -> archived_status(msg_id) == "completed" end)
     end
 
     test "claims nothing while every queue is paused, and resuming all wakes it" do
       :ok = PgQueue.pause_all_queues()
-      {:ok, _job} = insert("all")
+      {:ok, %{id: msg_id}} = insert("all")
       start_producer()
       refute_receive {:running, "all", _pid}, 300
 
       :ok = PgQueue.resume_all_queues()
       assert_receive {:running, "all", pid}, 2_000
       send(pid, :continue)
+      assert wait_until(fn -> archived_status(msg_id) == "completed" end)
     end
 
     test "finishes the jobs it is running, and claims no more" do

@@ -84,6 +84,7 @@ defmodule PgQueue.MixProject do
       # DESIGN.md names these internal (@moduledoc false) modules: show them
       # as code without linking to a page that doesn't exist.
       skip_code_autolink_to: [
+        "PgQueue.Heartbeat",
         "PgQueue.LocalQueues",
         "PgQueue.Pause",
         "PgQueue.QueueManager",
