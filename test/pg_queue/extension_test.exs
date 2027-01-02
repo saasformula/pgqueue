@@ -30,7 +30,7 @@ defmodule PgQueue.ExtensionTest.BrokenPruner do
   def prune(_max_age), do: raise("broken prune")
 end
 
-defmodule PgQueue.ExtensionTest.DiscardHookWorker do
+defmodule PgQueue.ExtensionTest.HooksWorker do
   @moduledoc false
   use PgQueue.Worker, queue: :extension_test
 
@@ -41,6 +41,12 @@ defmodule PgQueue.ExtensionTest.DiscardHookWorker do
   def on_discard(%PgQueue.Job{args: args} = job, reason) do
     if args["raise"], do: raise("hook failed")
     send(:extension_probe, {:discarded, job.id, reason})
+  end
+
+  @impl true
+  def on_cancel(%PgQueue.Job{args: args} = job, reason) do
+    if args["raise"], do: raise("hook failed")
+    send(:extension_probe, {:cancelled, job.id, reason})
   end
 end
 
@@ -82,7 +88,7 @@ defmodule PgQueue.ExtensionTest do
   @moduledoc """
   Covers the hooks libraries plug into the queue with: `PgQueue.Extension`
   (children, notifier channels, pruning) and the worker callbacks
-  `on_discard/2`, `backoff/1` and `timeout/1`.
+  `on_cancel/2`, `on_discard/2`, `backoff/1` and `timeout/1`.
   """
   use PgQueue.QueueCase, async: false
 
@@ -91,7 +97,7 @@ defmodule PgQueue.ExtensionTest do
   alias PgQueue.ExtensionTest.{
     BrokenPruner,
     CustomBackoffWorker,
-    DiscardHookWorker,
+    HooksWorker,
     Recorder,
     ShapedBackoffWorker,
     SlowWorker
@@ -153,17 +159,21 @@ defmodule PgQueue.ExtensionTest do
   describe "on_discard/2" do
     test "runs when the queue gives up on a job, before its message is archived" do
       manual(fn ->
-        job = claimed(DiscardHookWorker, %{}, attempt: 3)
+        job = claimed(HooksWorker, %{}, attempt: 3)
 
         assert PgQueue.apply_result(@queue, job, {:error, :nope}) == :discarded
         assert_receive {:discarded, id, :nope} when id == job.id
-        assert %{status: "discarded"} = Enum.find(Pgmq.archived(@queue), &(&1.msg_id == job.id))
+
+        assert %{status: "discarded", metadata: metadata} =
+                 Enum.find(Pgmq.archived(@queue), &(&1.msg_id == job.id))
+
+        assert metadata == %{"reason" => ":nope"}
       end)
     end
 
     test "a failing hook leaves the message claimed for redelivery" do
       manual(fn ->
-        job = claimed(DiscardHookWorker, %{"raise" => true}, attempt: 3)
+        job = claimed(HooksWorker, %{"raise" => true}, attempt: 3)
 
         assert_raise RuntimeError, ~r/hook failed/, fn ->
           PgQueue.apply_result(@queue, job, {:error, :nope})
@@ -175,15 +185,51 @@ defmodule PgQueue.ExtensionTest do
       end)
     end
 
-    test "is not called for retries, or for a job that discards itself" do
+    test "is not called for retries, or for a job that cancels itself" do
       manual(fn ->
-        retried = claimed(DiscardHookWorker, %{}, attempt: 1)
+        retried = claimed(HooksWorker, %{}, attempt: 1)
         assert PgQueue.apply_result(@queue, retried, {:error, :nope}) == :retried
 
-        discarded = claimed(DiscardHookWorker, %{}, attempt: 1)
-        assert PgQueue.apply_result(@queue, discarded, {:discard, :mine}) == :discarded
+        cancelled = claimed(HooksWorker, %{}, attempt: 1)
+        assert PgQueue.apply_result(@queue, cancelled, {:cancel, :mine}) == :cancelled
 
         refute_receive {:discarded, _, _}
+      end)
+    end
+  end
+
+  describe "on_cancel/2" do
+    test "runs when a job cancels itself, before its message is archived" do
+      manual(fn ->
+        job = claimed(HooksWorker, %{}, attempt: 1)
+
+        assert PgQueue.apply_result(@queue, job, {:cancel, :mine}) == :cancelled
+        assert_receive {:cancelled, id, :mine} when id == job.id
+
+        assert %{status: "cancelled", metadata: %{"reason" => ":mine"}} =
+                 Enum.find(Pgmq.archived(@queue), &(&1.msg_id == job.id))
+      end)
+    end
+
+    test "a failing hook leaves the message claimed for redelivery" do
+      manual(fn ->
+        job = claimed(HooksWorker, %{"raise" => true}, attempt: 1)
+
+        assert_raise RuntimeError, ~r/hook failed/, fn ->
+          PgQueue.apply_result(@queue, job, {:cancel, :mine})
+        end
+
+        assert Pgmq.archived(@queue) == []
+        assert [%{msg_id: id}] = Pgmq.list(@queue)
+        assert id == job.id
+      end)
+    end
+
+    test "is not called for a job out of attempts" do
+      manual(fn ->
+        job = claimed(HooksWorker, %{}, attempt: 3)
+        assert PgQueue.apply_result(@queue, job, {:error, :nope}) == :discarded
+        refute_receive {:cancelled, _, _}
       end)
     end
   end

@@ -8,7 +8,7 @@ defmodule PgQueue.WorkerLog do
   `PgQueue.Migration.up_worker_logs/0` (see `PgQueue.Migration`).
 
   A row holds the job's message id, worker, queue, attempt, the result kind
-  (`error`, `cancel`, `discard`, `snooze`, `exception`, `unexpected`), an
+  (`error`, `cancel`, `snooze`, `exception`, `unexpected`), an
   error kind and the args' `tenant_code` when present. It NEVER holds an error
   message or the args: either can carry a person's contact details. The error
   kind is only a name — an exception's module, or the atom (or a tuple's
@@ -69,8 +69,9 @@ defmodule PgQueue.WorkerLog do
   def classify({:exception, kind, _reason}), do: {"exception", Atom.to_string(kind)}
   def classify({:error, reason}), do: {"error", reason_kind(reason)}
   def classify({:cancel, reason}), do: {"cancel", reason_kind(reason)}
-  def classify({:discard, reason}), do: {"discard", reason_kind(reason)}
-  def classify(:discard), do: {"discard", nil}
+  # Deprecated returns, which cancel the job.
+  def classify({:discard, reason}), do: {"cancel", reason_kind(reason)}
+  def classify(:discard), do: {"cancel", nil}
   def classify({:snooze, _seconds}), do: {"snooze", nil}
   def classify(_other), do: {"unexpected", nil}
 

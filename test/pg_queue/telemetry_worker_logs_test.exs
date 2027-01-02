@@ -11,6 +11,7 @@ defmodule PgQueue.TelemetryTest.Worker do
       "error_atom" -> {:error, :timeout}
       "cancel" -> {:cancel, :gone}
       "discard" -> {:discard, "secret jane@example.com"}
+      "bare_discard" -> :discard
       "snooze" -> {:snooze, 30}
       "raise" -> raise ArgumentError, "bad phone +55 11 99999-0000"
       "throw" -> throw(:oops)
@@ -83,7 +84,7 @@ defmodule PgQueue.TelemetryWorkerLogsTest do
           {"ok_value", :ok, :success},
           {"error", :error, :failure},
           {"cancel", :cancel, :cancelled},
-          {"discard", :discard, :discard},
+          {"discard", :cancel, :cancelled},
           {"snooze", :snooze, :snoozed}
         ] do
       test "start and stop for #{outcome}" do
@@ -118,6 +119,23 @@ defmodule PgQueue.TelemetryWorkerLogsTest do
     end
   end
 
+  describe "a deprecated discard return" do
+    test "cancels the job, with a warning" do
+      for {outcome, reason} <- [
+            {"discard", "secret jane@example.com"},
+            {"bare_discard", :discarded}
+          ] do
+        log =
+          ExUnit.CaptureLog.capture_log(fn ->
+            assert {_job, {:cancel, ^reason}} = run(outcome)
+          end)
+
+        assert log =~ "Return {:cancel, reason} instead"
+        refute log =~ "jane"
+      end
+    end
+  end
+
   describe "worker_logs" do
     test "no row for :ok and {:ok, _}" do
       run("ok")
@@ -135,7 +153,7 @@ defmodule PgQueue.TelemetryWorkerLogsTest do
                {"error", "smtp_rejected"},
                {"error", "timeout"},
                {"cancel", "gone"},
-               {"discard", nil},
+               {"cancel", nil},
                {"snooze", nil},
                {"exception", "ArgumentError"},
                {"exception", "throw"}

@@ -6,10 +6,16 @@ defmodule PgQueue.AckTest.Outcome do
     case outcome do
       "ok" -> :ok
       "cancel" -> {:cancel, :stop}
-      "discard" -> {:discard, :drop}
       "error" -> {:error, :boom}
       "snooze" -> {:snooze, 60}
     end
+  end
+
+  # Reports which messages are still queued when a hook runs, so a test can
+  # check it ran before the acknowledgement removed this one.
+  def report(hook, job) do
+    queued = Enum.map(PgQueue.Pgmq.list(job.queue), & &1.msg_id)
+    send(:pg_queue_ack_test, {hook, job.id, queued})
   end
 end
 
@@ -28,13 +34,11 @@ defmodule PgQueue.AckTest.DeleteWorker do
   @impl true
   def perform(job), do: PgQueue.AckTest.Outcome.of(job)
 
-  # Reports which messages are still queued when the hook runs, so a test can
-  # check it ran before the acknowledgement removed this one.
   @impl true
-  def on_discard(job, _reason) do
-    queued = Enum.map(PgQueue.Pgmq.list(job.queue), & &1.msg_id)
-    send(:pg_queue_ack_test, {:on_discard, job.id, queued})
-  end
+  def on_cancel(job, _reason), do: PgQueue.AckTest.Outcome.report(:on_cancel, job)
+
+  @impl true
+  def on_discard(job, _reason), do: PgQueue.AckTest.Outcome.report(:on_discard, job)
 end
 
 defmodule PgQueue.AckTest.IgnoreWorker do
@@ -54,7 +58,10 @@ defmodule PgQueue.AckTest.IgnoreWorker do
   end
 
   @impl true
-  def on_discard(job, _reason), do: send(:pg_queue_ack_test, {:on_discard, job.id})
+  def on_cancel(job, _reason), do: PgQueue.AckTest.Outcome.report(:on_cancel, job)
+
+  @impl true
+  def on_discard(job, _reason), do: PgQueue.AckTest.Outcome.report(:on_discard, job)
 end
 
 defmodule PgQueue.AckTest do
@@ -88,7 +95,7 @@ defmodule PgQueue.AckTest do
       for {outcome, status} <- [
             {"ok", "completed"},
             {"cancel", "cancelled"},
-            {"discard", "discarded"}
+            {"error", "discarded"}
           ] do
         {:ok, %{id: msg_id}} = enqueue(ArchiveWorker.new(%{outcome: outcome}))
 
@@ -111,16 +118,15 @@ defmodule PgQueue.AckTest do
       assert Pgmq.list(@queue) == []
     end
 
-    test "is archived with its outcome when it is cancelled or discards itself" do
-      for {outcome, status} <- [{"cancel", "cancelled"}, {"discard", "discarded"}] do
-        {:ok, %{id: msg_id}} = enqueue(DeleteWorker.new(%{outcome: outcome}))
+    test "is archived cancelled when it cancels itself, after on_cancel/2 ran" do
+      {:ok, %{id: msg_id}} = enqueue(DeleteWorker.new(%{outcome: "cancel"}))
 
-        PgQueue.drain_queue(@queue)
+      assert %{cancelled: 1} = PgQueue.drain_queue(@queue)
 
-        assert %{msg_id: ^msg_id, status: ^status} =
-                 Enum.find(Pgmq.archived(@queue), &(&1.msg_id == msg_id))
-      end
-
+      # The hook saw the message still on the queue: it ran first.
+      assert_received {:on_cancel, ^msg_id, [^msg_id]}
+      refute_received {:on_discard, _, _}
+      assert [%{msg_id: ^msg_id, status: "cancelled"}] = Pgmq.archived(@queue)
       assert Pgmq.list(@queue) == []
     end
 
@@ -181,16 +187,15 @@ defmodule PgQueue.AckTest do
       assert Pgmq.list(@queue) == []
     end
 
-    test "is archived with its outcome when it is cancelled or discards itself" do
-      for {outcome, status} <- [{"cancel", "cancelled"}, {"discard", "discarded"}] do
-        {:ok, %{id: msg_id}} = enqueue(IgnoreWorker.new(%{outcome: outcome}))
+    test "is archived cancelled when it cancels itself, after on_cancel/2 ran" do
+      {:ok, %{id: msg_id}} = enqueue(IgnoreWorker.new(%{outcome: "cancel"}))
 
-        PgQueue.drain_queue(@queue)
+      assert %{cancelled: 1} = PgQueue.drain_queue(@queue)
 
-        assert %{msg_id: ^msg_id, status: ^status} =
-                 Enum.find(Pgmq.archived(@queue), &(&1.msg_id == msg_id))
-      end
-
+      # The hook saw the message still on the queue: it ran first.
+      assert_received {:on_cancel, ^msg_id, [^msg_id]}
+      refute_received {:on_discard, _, _}
+      assert [%{msg_id: ^msg_id, status: "cancelled"}] = Pgmq.archived(@queue)
       assert Pgmq.list(@queue) == []
     end
 
@@ -206,7 +211,7 @@ defmodule PgQueue.AckTest do
       {:ok, %{id: msg_id}} = enqueue(IgnoreWorker.new(%{outcome: "error"}))
 
       assert %{discarded: 1} = PgQueue.drain_queue(@queue)
-      assert_received {:on_discard, ^msg_id}
+      assert_received {:on_discard, ^msg_id, [^msg_id]}
       assert [%{msg_id: ^msg_id, status: "discarded"}] = Pgmq.archived(@queue)
       assert Pgmq.list(@queue) == []
     end

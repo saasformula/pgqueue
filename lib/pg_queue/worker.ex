@@ -13,10 +13,13 @@ defmodule PgQueue.Worker do
 
     * `:ok` / `{:ok, _}`   — success; the job is archived as `completed`
     * `{:cancel, reason}`  — do not retry; archived as `cancelled`
-    * `{:discard, reason}` — do not retry; archived as `discarded`
     * `{:error, reason}`, or the function raises/exits — retried with backoff until
       `max_attempts` is reached, then archived as `discarded`
     * `{:snooze, seconds}` — rescheduled `seconds` later without consuming an attempt
+
+  A job gives up on itself with `{:cancel, reason}`; `discarded` is for the jobs
+  the queue gives up on. Returning `{:discard, reason}` is deprecated, as in
+  Oban: it logs a warning and cancels the job.
 
   `use` also defines `new/1,2`, which builds an unsaved `PgQueue.Job` to enqueue
   with `PgQueue.insert/1`. A `:queue` that is not a valid name (see "Queue
@@ -39,8 +42,9 @@ defmodule PgQueue.Worker do
   timeout), or the message is claimed again while the first run still goes.
   Default `:infinity`.
 
-  A worker can also define `on_discard/2`, called when the queue gives up on a
-  job, right before its message is archived `discarded` (see the callback).
+  A worker can also define `on_cancel/2`, called when a job cancels itself, and
+  `on_discard/2`, called when the queue gives up on one. Each runs right before
+  the message is archived (see the callbacks).
 
   ## Acknowledgement
 
@@ -86,7 +90,6 @@ defmodule PgQueue.Worker do
           :ok
           | {:ok, term()}
           | {:cancel, term()}
-          | {:discard, term()}
           | {:error, term()}
           | {:snooze, non_neg_integer()}
 
@@ -99,17 +102,24 @@ defmodule PgQueue.Worker do
   @callback timeout(Job.t()) :: timeout()
 
   @doc """
+  Called when the job returns `{:cancel, reason}`, right before its message is
+  archived `cancelled`, whatever its `ack`. Raising leaves the message claimed,
+  so it is redelivered and the job runs again.
+  """
+  @callback on_cancel(Job.t(), reason :: term()) :: any()
+
+  @doc """
   Called when the queue gives up on the job — its last attempt failed,
   crashed, timed out, or its task died before acking — right before the
   message is archived `discarded`, whatever its `ack`. For
   bookkeeping a run could not do itself (an extension settling state it
   keeps for the job). Raising leaves the message claimed, so it is
   redelivered and the discard tried again. Not called for a job that returns
-  `{:discard, reason}` itself.
+  `{:cancel, reason}`: see `c:on_cancel/2`.
   """
   @callback on_discard(Job.t(), reason :: term()) :: any()
 
-  @optional_callbacks backoff: 1, timeout: 1, on_discard: 2
+  @optional_callbacks backoff: 1, timeout: 1, on_cancel: 2, on_discard: 2
 
   @default_max_attempts 20
 

@@ -40,11 +40,11 @@ defmodule PgQueue.Cron do
   `PgQueue.Migration.up/1` and `mix pgqueue.install` too).
 
   The job is the entry's worker's own, built by its `new/2`, so it runs like
-  any other: the worker's `timeout/1`, `backoff/1` and `on_discard/2` apply,
-  and its retries and snoozes run even once later minutes are enqueued. As
-  in Oban, nothing stops the runs of two minutes from overlapping, unless the
-  worker is unique (see `PgQueue.Unique`): a minute whose job's key is held
-  is claimed and enqueues nothing new.
+  any other: the worker's `timeout/1`, `backoff/1`, `on_cancel/2` and
+  `on_discard/2` apply, and its retries and snoozes run even once later
+  minutes are enqueued. As in Oban, nothing stops the runs of two minutes
+  from overlapping, unless the worker is unique (see `PgQueue.Unique`): a
+  minute whose job's key is held is claimed and enqueues nothing new.
 
   An entry is identified by its worker, expression and args, so a changed
   schedule starts afresh, and two entries with the same three raise. The

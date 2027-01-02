@@ -381,7 +381,7 @@ defmodule PgQueue do
       {:error, reason} ->
         raise "PgQueue inline job #{inspect(job.worker)} failed: #{inspect(reason)}"
 
-      _ok_cancel_discard_or_snooze ->
+      _ok_cancel_or_snooze ->
         {:ok, job}
     end
   end
@@ -485,7 +485,7 @@ defmodule PgQueue do
 
     * `:ok` / `{:ok, value}` → success (archived `completed`)
     * `{:cancel, reason}` → cancelled, never retried
-    * `:discard` / `{:discard, reason}` → discarded
+    * `:discard` / `{:discard, reason}` → deprecated: cancelled, with a warning
     * `{:snooze, seconds}` → rescheduled without consuming an attempt
     * `{:error, reason}` → retried, or discarded past `max_attempts`
     * a raise / exit / throw → logged with its stacktrace (which Oban preserves
@@ -506,7 +506,6 @@ defmodule PgQueue do
   @spec run_job(Job.t()) ::
           {:ok, term()}
           | {:cancel, term()}
-          | {:discard, term()}
           | {:snooze, non_neg_integer()}
           | {:error, term()}
   def run_job(%Job{worker: worker}) when is_binary(worker) do
@@ -596,7 +595,6 @@ defmodule PgQueue do
   # Oban-style job state the outcome leads to (before retry bookkeeping).
   defp state_of({:ok, _}), do: :success
   defp state_of({:cancel, _}), do: :cancelled
-  defp state_of({:discard, _}), do: :discard
   defp state_of({:snooze, _}), do: :snoozed
   defp state_of({:error, _}), do: :failure
 
@@ -635,9 +633,12 @@ defmodule PgQueue do
   # one `case`) so the recognized shapes read as a spec — mirroring Oban's executor.
   defp resolve_perform(:ok, _worker), do: {:ok, :ok}
   defp resolve_perform({:ok, value}, _worker), do: {:ok, value}
-  defp resolve_perform(:discard, _worker), do: {:discard, :discarded}
   defp resolve_perform({:cancel, reason}, _worker), do: {:cancel, reason}
-  defp resolve_perform({:discard, reason}, _worker), do: {:discard, reason}
+
+  # Only the queue discards a job. A worker that still returns the former value
+  # asked not to be retried, which is what a cancel does.
+  defp resolve_perform(:discard, worker), do: cancel_deprecated_discard(:discarded, worker)
+  defp resolve_perform({:discard, reason}, worker), do: cancel_deprecated_discard(reason, worker)
 
   defp resolve_perform({:snooze, seconds}, _worker)
        when is_integer(seconds) and seconds >= 0,
@@ -652,6 +653,15 @@ defmodule PgQueue do
     )
 
     {:ok, other}
+  end
+
+  defp cancel_deprecated_discard(reason, worker) do
+    Logger.warning(
+      "PgQueue: #{inspect(worker)} returned a discard, which is deprecated: " <>
+        "cancelling the job. Return {:cancel, reason} instead"
+    )
+
+    {:cancel, reason}
   end
 
   # Log the full crash — kind, reason and stacktrace, the way Oban preserves the
@@ -683,12 +693,10 @@ defmodule PgQueue do
         :completed
 
       {:cancel, reason} ->
+        # Before the archive, for the same reason as on_discard/2 below.
+        run_hook(job, :on_cancel, reason)
         archive(queue, job, "cancelled", %{reason: describe(reason)})
         :cancelled
-
-      {:discard, reason} ->
-        archive(queue, job, "discarded", %{reason: describe(reason)})
-        :discarded
 
       {:snooze, seconds} ->
         Pgmq.snooze(queue, job.id, seconds, same_message(job.enqueued_at))
@@ -709,8 +717,8 @@ defmodule PgQueue do
     # The worker's on_discard/2 runs first: should it fail, the message stays
     # claimed and its redelivery discards it again, instead of an acknowledged
     # message leaving whatever the hook keeps in sync behind.
-    on_discard(job, reason)
-    archive(queue, job, "discarded", %{reason: describe(reason), attempts: attempt})
+    run_hook(job, :on_discard, reason)
+    archive(queue, job, "discarded", %{reason: describe(reason)})
     :discarded
   end
 
@@ -1117,8 +1125,9 @@ defmodule PgQueue do
     _error -> PgQueue.Worker.backoff_seconds(job.attempt)
   end
 
-  defp on_discard(%Job{worker: worker} = job, reason) do
-    if worker_exports?(worker, :on_discard, 2), do: worker.on_discard(job, reason)
+  # The worker's optional on_cancel/2 or on_discard/2.
+  defp run_hook(%Job{worker: worker} = job, hook, reason) do
+    if worker_exports?(worker, hook, 2), do: apply(worker, hook, [job, reason])
   end
 
   defp worker_exports?(worker, function, arity) do
