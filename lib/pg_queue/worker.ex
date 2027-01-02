@@ -18,8 +18,7 @@ defmodule PgQueue.Worker do
     * `{:snooze, seconds}` — rescheduled `seconds` later without consuming an attempt
 
   A job gives up on itself with `{:cancel, reason}`; `discarded` is for the jobs
-  the queue gives up on. Returning `{:discard, reason}` is deprecated, as in
-  Oban: it logs a warning and cancels the job.
+  the queue gives up on. Returning `{:discard, reason}` is fully deprecated.
 
   `use` also defines `new/1,2`, which builds an unsaved `PgQueue.Job` to enqueue
   with `PgQueue.insert/1`. A `:queue` that is not a valid name (see "Queue
