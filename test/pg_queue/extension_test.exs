@@ -157,7 +157,11 @@ defmodule PgQueue.ExtensionTest do
 
         assert PgQueue.apply_result(@queue, job, {:error, :nope}) == :discarded
         assert_receive {:discarded, id, :nope} when id == job.id
-        assert %{status: "discarded"} = Enum.find(Pgmq.archived(@queue), &(&1.msg_id == job.id))
+
+        assert %{status: "discarded", metadata: metadata} =
+                 Enum.find(Pgmq.archived(@queue), &(&1.msg_id == job.id))
+
+        assert metadata == %{"reason" => ":nope"}
       end)
     end
 
@@ -175,13 +179,13 @@ defmodule PgQueue.ExtensionTest do
       end)
     end
 
-    test "is not called for retries, or for a job that discards itself" do
+    test "is not called for retries, or for a job that cancels itself" do
       manual(fn ->
         retried = claimed(DiscardHookWorker, %{}, attempt: 1)
         assert PgQueue.apply_result(@queue, retried, {:error, :nope}) == :retried
 
-        discarded = claimed(DiscardHookWorker, %{}, attempt: 1)
-        assert PgQueue.apply_result(@queue, discarded, {:discard, :mine}) == :discarded
+        cancelled = claimed(DiscardHookWorker, %{}, attempt: 1)
+        assert PgQueue.apply_result(@queue, cancelled, {:cancel, :mine}) == :cancelled
 
         refute_receive {:discarded, _, _}
       end)

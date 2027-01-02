@@ -30,7 +30,6 @@ defmodule PgQueueSmoke.Worker do
     case args["outcome"] do
       "cancel" -> {:cancel, :requested}
       "error" -> {:error, :boom}
-      "discard" -> {:discard, :unsupported}
       _ -> :ok
     end
   end

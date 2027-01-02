@@ -22,6 +22,14 @@ follows [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- **Breaking:** `discarded` is now only for jobs the queue gives up on: those
+  out of attempts, and messages it cannot decode. A job gives up on itself with
+  `{:cancel, reason}`. Returning `:discard` or `{:discard, reason}` is
+  deprecated, as in Oban: it logs a warning and the job is archived `cancelled`,
+  so `on_cancelled:` chain policies and `:cancelled` unique states apply to it.
+  Telemetry and `worker_logs` report it as a cancel too.
+- **Breaking:** the outcome of a job out of attempts no longer has `attempts`;
+  the archived message's `read_ct` is the same number.
 - Snoozing a job takes one round trip to Postgres instead of three.
 
 ### Fixed

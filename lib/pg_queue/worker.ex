@@ -13,10 +13,12 @@ defmodule PgQueue.Worker do
 
     * `:ok` / `{:ok, _}`   — success; the job is archived as `completed`
     * `{:cancel, reason}`  — do not retry; archived as `cancelled`
-    * `{:discard, reason}` — do not retry; archived as `discarded`
     * `{:error, reason}`, or the function raises/exits — retried with backoff until
       `max_attempts` is reached, then archived as `discarded`
     * `{:snooze, seconds}` — rescheduled `seconds` later without consuming an attempt
+
+  A job gives up on itself with `{:cancel, reason}`; `discarded` is for the jobs
+  the queue gives up on. Returning `{:discard, reason}` is fully deprecated.
 
   `use` also defines `new/1,2`, which builds an unsaved `PgQueue.Job` to enqueue
   with `PgQueue.insert/1`. A `:queue` that is not a valid name (see "Queue
@@ -86,7 +88,6 @@ defmodule PgQueue.Worker do
           :ok
           | {:ok, term()}
           | {:cancel, term()}
-          | {:discard, term()}
           | {:error, term()}
           | {:snooze, non_neg_integer()}
 
@@ -105,7 +106,7 @@ defmodule PgQueue.Worker do
   bookkeeping a run could not do itself (an extension settling state it
   keeps for the job). Raising leaves the message claimed, so it is
   redelivered and the discard tried again. Not called for a job that returns
-  `{:discard, reason}` itself.
+  `{:cancel, reason}`, which can do its own bookkeeping before returning.
   """
   @callback on_discard(Job.t(), reason :: term()) :: any()
 

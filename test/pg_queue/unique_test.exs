@@ -6,7 +6,6 @@ defmodule PgQueue.UniqueTest.Outcome do
     case Map.get(args, "outcome", "ok") do
       "ok" -> :ok
       "cancel" -> {:cancel, :stop}
-      "discard" -> {:discard, :drop}
       "error" -> {:error, :boom}
       "snooze" -> {:snooze, 60}
     end
@@ -430,18 +429,18 @@ defmodule PgQueue.UniqueTest do
     test "counts a completed job by default, but not a cancelled or discarded one" do
       {:ok, %{id: completed}} = enqueue(SuccessfulWorker.new(%{outcome: "ok"}))
       {:ok, _job} = enqueue(SuccessfulWorker.new(%{outcome: "cancel"}))
-      {:ok, _job} = enqueue(SuccessfulWorker.new(%{outcome: "discard"}))
+      {:ok, _job} = enqueue(SuccessfulWorker.new(%{outcome: "error"}))
       assert %{completed: 1, cancelled: 1, discarded: 1} = PgQueue.drain_queue(@queue)
 
       assert {:ok, %{id: ^completed, conflict?: true}} =
                enqueue(SuccessfulWorker.new(%{outcome: "ok"}))
 
       assert {:ok, %{conflict?: false}} = enqueue(SuccessfulWorker.new(%{outcome: "cancel"}))
-      assert {:ok, %{conflict?: false}} = enqueue(SuccessfulWorker.new(%{outcome: "discard"}))
+      assert {:ok, %{conflict?: false}} = enqueue(SuccessfulWorker.new(%{outcome: "error"}))
     end
 
     test "counts every finished job under states: :all" do
-      for outcome <- ["ok", "cancel", "discard"] do
+      for outcome <- ["ok", "cancel", "error"] do
         {:ok, %{id: id}} = enqueue(AllWorker.new(%{outcome: outcome}))
         PgQueue.drain_queue(@queue)
 
@@ -462,14 +461,14 @@ defmodule PgQueue.UniqueTest do
     end
 
     test "counts an archived job that has no outcome" do
-      {:ok, %{id: id}} = enqueue(SuccessfulWorker.new(%{outcome: "discard"}))
+      {:ok, %{id: id}} = enqueue(SuccessfulWorker.new(%{outcome: "error"}))
       assert %{discarded: 1} = PgQueue.drain_queue(@queue)
 
       # As when pgmq.archive is called directly.
       TestRepo.query!("UPDATE pgmq.a_uniques SET message = message - '__pgqueue_status'")
 
       assert {:ok, %{id: ^id, conflict?: true}} =
-               enqueue(SuccessfulWorker.new(%{outcome: "discard"}))
+               enqueue(SuccessfulWorker.new(%{outcome: "error"}))
     end
 
     test "names the queued job when a finished one holds the key too" do
@@ -494,13 +493,13 @@ defmodule PgQueue.UniqueTest do
 
     test "of a discarded job under ack: :delete stays in the archive, holding the key" do
       unique = [period: :infinity, states: @queued_states ++ [:discarded]]
-      {:ok, %{id: id}} = enqueue(DeleteWorker.new(%{outcome: "discard"}, unique: unique))
+      {:ok, %{id: id}} = enqueue(DeleteWorker.new(%{outcome: "error"}, unique: unique))
 
       assert %{discarded: 1} = PgQueue.drain_queue(@queue)
       assert [%{msg_id: ^id}] = Pgmq.archived(@queue)
 
       assert {:ok, %{id: ^id, conflict?: true}} =
-               enqueue(DeleteWorker.new(%{outcome: "discard"}, unique: unique))
+               enqueue(DeleteWorker.new(%{outcome: "error"}, unique: unique))
     end
 
     test "compares only the args in :keys" do
@@ -671,9 +670,9 @@ defmodule PgQueue.UniqueTest do
     end
 
     test "requeueing an archived job breaks the queue's unique index while its key is queued" do
-      {:ok, %{id: id}} = enqueue(SuccessfulWorker.new(%{outcome: "discard"}))
+      {:ok, %{id: id}} = enqueue(SuccessfulWorker.new(%{outcome: "error"}))
       assert %{discarded: 1} = PgQueue.drain_queue(@queue)
-      {:ok, %{conflict?: false}} = enqueue(SuccessfulWorker.new(%{outcome: "discard"}))
+      {:ok, %{conflict?: false}} = enqueue(SuccessfulWorker.new(%{outcome: "error"}))
 
       assert_raise Postgrex.Error, ~r/unique_violation|duplicate key/, fn ->
         TestRepo.transact(fn -> {:ok, Pgmq.requeue_archived(@queue, id, %{"worker" => "x"})} end)

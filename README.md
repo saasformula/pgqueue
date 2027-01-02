@@ -28,7 +28,7 @@ install (100% pl/pgSQL, no `CREATE EXTENSION`).
   the rest of a transaction.
 - Retries with exponential backoff (Oban-style `max_attempts`, a per-worker
   `backoff:` shape or `backoff/1`), per-attempt `timeout:`, plus
-  `{:cancel, _}`, `{:discard, _}`, and attempt-neutral `{:snooze, _}`.
+  `{:cancel, _}` and attempt-neutral `{:snooze, _}`.
 - Finished jobs are archived as their record by default. A completed job can
   instead be deleted outright, per worker or per job (`ack: :delete`), when
   the record lives elsewhere, or left to a worker that removes its own message
@@ -181,7 +181,7 @@ semantics, mirroring Oban's `[:oban, :job, ...]`):
 | Event | Measurements | Metadata |
 | --- | --- | --- |
 | `[:pgqueue, :job, :start]` | `system_time`, `monotonic_time` | `job` (`%PgQueue.Job{}`), `worker`, `queue`, `attempt` |
-| `[:pgqueue, :job, :stop]` | `duration`, `monotonic_time` | the above + `result_kind` (`:ok` / `:error` / `:cancel` / `:discard` / `:snooze`), `result` (raw return), `state` (`:success` / `:failure` / `:cancelled` / `:discard` / `:snoozed`) |
+| `[:pgqueue, :job, :stop]` | `duration`, `monotonic_time` | the above + `result_kind` (`:ok` / `:error` / `:cancel` / `:snooze`), `result` (raw return), `state` (`:success` / `:failure` / `:cancelled` / `:snoozed`) |
 | `[:pgqueue, :job, :exception]` | `duration`, `monotonic_time` | the above + `kind`, `reason`, `stacktrace`, `result_kind: :exception` |
 
 A raise, exit or throw emits `:exception` instead of `:stop`. A job killed by its
@@ -212,7 +212,7 @@ defmodule MyApp.WelcomeEmail do
 
   @impl true
   def perform(%PgQueue.Job{args: %{"user_id" => id}}) do
-    # :ok | {:cancel, reason} | {:discard, reason} | {:error, reason} | {:snooze, seconds}
+    # :ok | {:cancel, reason} | {:error, reason} | {:snooze, seconds}
     MyApp.Mailer.welcome(id)
   end
 end
