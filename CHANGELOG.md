@@ -19,8 +19,6 @@ follows [Semantic Versioning](https://semver.org/).
   `concurrently: true`. Queues created at runtime, which a `prefix:` entry
   covers, don't get theirs at boot: drain each one and create it again
   before sending it unique jobs, which raise until then.
-- `on_cancel/2`, an optional worker callback that runs when a job returns
-  `{:cancel, reason}`, right before its message is archived `cancelled`.
 
 ### Changed
 

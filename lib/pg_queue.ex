@@ -693,8 +693,6 @@ defmodule PgQueue do
         :completed
 
       {:cancel, reason} ->
-        # Before the archive, for the same reason as on_discard/2 below.
-        run_hook(job, :on_cancel, reason)
         archive(queue, job, "cancelled", %{reason: describe(reason)})
         :cancelled
 
@@ -717,7 +715,7 @@ defmodule PgQueue do
     # The worker's on_discard/2 runs first: should it fail, the message stays
     # claimed and its redelivery discards it again, instead of an acknowledged
     # message leaving whatever the hook keeps in sync behind.
-    run_hook(job, :on_discard, reason)
+    on_discard(job, reason)
     archive(queue, job, "discarded", %{reason: describe(reason)})
     :discarded
   end
@@ -1125,9 +1123,8 @@ defmodule PgQueue do
     _error -> PgQueue.Worker.backoff_seconds(job.attempt)
   end
 
-  # The worker's optional on_cancel/2 or on_discard/2.
-  defp run_hook(%Job{worker: worker} = job, hook, reason) do
-    if worker_exports?(worker, hook, 2), do: apply(worker, hook, [job, reason])
+  defp on_discard(%Job{worker: worker} = job, reason) do
+    if worker_exports?(worker, :on_discard, 2), do: worker.on_discard(job, reason)
   end
 
   defp worker_exports?(worker, function, arity) do

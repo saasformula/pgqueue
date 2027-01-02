@@ -42,9 +42,8 @@ defmodule PgQueue.Worker do
   timeout), or the message is claimed again while the first run still goes.
   Default `:infinity`.
 
-  A worker can also define `on_cancel/2`, called when a job cancels itself, and
-  `on_discard/2`, called when the queue gives up on one. Each runs right before
-  the message is archived (see the callbacks).
+  A worker can also define `on_discard/2`, called when the queue gives up on a
+  job, right before its message is archived `discarded` (see the callback).
 
   ## Acknowledgement
 
@@ -102,24 +101,17 @@ defmodule PgQueue.Worker do
   @callback timeout(Job.t()) :: timeout()
 
   @doc """
-  Called when the job returns `{:cancel, reason}`, right before its message is
-  archived `cancelled`, whatever its `ack`. Raising leaves the message claimed,
-  so it is redelivered and the job runs again.
-  """
-  @callback on_cancel(Job.t(), reason :: term()) :: any()
-
-  @doc """
   Called when the queue gives up on the job — its last attempt failed,
   crashed, timed out, or its task died before acking — right before the
   message is archived `discarded`, whatever its `ack`. For
   bookkeeping a run could not do itself (an extension settling state it
   keeps for the job). Raising leaves the message claimed, so it is
   redelivered and the discard tried again. Not called for a job that returns
-  `{:cancel, reason}`: see `c:on_cancel/2`.
+  `{:cancel, reason}`, which can do its own bookkeeping before returning.
   """
   @callback on_discard(Job.t(), reason :: term()) :: any()
 
-  @optional_callbacks backoff: 1, timeout: 1, on_cancel: 2, on_discard: 2
+  @optional_callbacks backoff: 1, timeout: 1, on_discard: 2
 
   @default_max_attempts 20
 

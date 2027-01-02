@@ -12,7 +12,7 @@ What each module is responsible for, then the decisions behind PgQueue's design.
 | `PgQueue.Migration` | Installing the vendored pgmq and the `cron_enqueuing` and `paused_queues` tables, creating and dropping queues, building unique-job indexes on existing queues, and creating `worker_logs` |
 | `PgQueue.Initializer` | Creating the configured queues at boot, and with them `paused_queues` when it is missing |
 | `PgQueue.Producer` | Claiming one queue's jobs and running each in its own task, within the queue's concurrency |
-| `PgQueue.Worker` | The worker behaviour and `use` macro: options, `new/2`, `backoff/1`, `timeout/1`, `on_cancel/2` and `on_discard/2` |
+| `PgQueue.Worker` | The worker behaviour and `use` macro: options, `new/2`, `backoff/1`, `timeout/1` and `on_discard/2` |
 | `PgQueue.Job` | The job struct |
 | `PgQueue.Unique` | Unique jobs: checking the options, computing a job's key, and deciding which jobs count as duplicates |
 | `PgQueue.Pruner` | Deleting archived jobs older than `prune_max_age`, and running each extension's pruning |
@@ -80,8 +80,8 @@ Grouped by concern. Each decision gives its reason and ends with the modules beh
 - **Attempts are pgmq's `read_ct`.** Retries back off exponentially with jitter, set by a per-worker `backoff:` shape or `backoff/1`. A snooze rolls `read_ct` back, so it doesn't count as an attempt. (`PgQueue`, `PgQueue.Worker`, `PgQueue.Pgmq`)
 - **A timeout kills the attempt.** With `timeout:`, the attempt runs in a linked task and fails as `{:error, {:timeout, ms}}` at the deadline. Keep it below `job_timeout`, or the message is delivered again while the first run is still going. (`PgQueue`, `PgQueue.Worker`)
 - **The ack choice applies only to completed jobs.** A completed job is archived by default. `ack: :delete` deletes it instead, and `ack: :ignore` leaves it to a worker that removes its own message in the transaction recording its work. The choice can be set per worker or per job and travels in the message, so the claimer doesn't need the worker module to honour it. Cancelled and discarded jobs are always archived with their outcome, so they can still be inspected and chain holds work under every ack. (`PgQueue`, `PgQueue.Worker`, `PgQueue.Job`)
-- **A job cancels itself, the queue discards it.** `cancelled` means the worker returned `{:cancel, _}`; `discarded` means the attempts ran out, or the message could not be decoded. `{:discard, _}` is deprecated, as in Oban, and cancels. (`PgQueue`, `PgQueue.Worker`)
-- **`on_cancel/2` and `on_discard/2` run before the final ack.** If one raises, the message stays claimed and is delivered again. (`PgQueue`, `PgQueue.Worker`)
+- **A job cancels itself, the queue discards it.** `cancelled` means the worker returned `{:cancel, _}`; `discarded` means the attempts ran out, or the message could not be decoded. `{:discard, _}` is deprecated, as in Oban, and cancels. Only the discard has a callback: a job that cancels can do its own bookkeeping before returning. (`PgQueue`, `PgQueue.Worker`)
+- **`on_discard/2` runs before the final ack.** If it raises, the message stays claimed and is delivered again. (`PgQueue`, `PgQueue.Worker`)
 - **Poison messages never crash a claimer.** An unknown worker name (renamed, or one only newer nodes have during a rolling deploy) fails through the normal retry path, so a newer node can still pick the job up. A message that can't be decoded at all is archived `discarded` when it is claimed. Dispatch then wakes itself, so a batch of poison messages doesn't leave capacity idle until the next poll. (`PgQueue`, `PgQueue.Producer`)
 
 ### Unique jobs
@@ -109,7 +109,7 @@ Grouped by concern. Each decision gives its reason and ends with the modules beh
 ### Scheduling
 
 - **Every node schedules, and the database picks the winner.** Each minute, for each due entry, every node claims the minute in `cron_enqueuing` with an upsert and enqueues the entry's job in the same transaction. Concurrent schedulers queue up on the row lock, and the losers enqueue nothing. A failed send rolls the claim back, so another node can still take the minute. With no leader, any node can die without stopping the schedule. (`PgQueue.Cron`)
-- **The scheduled job is the entry's own worker job.** So the worker's timeout, backoff, `on_cancel/2`, `on_discard/2`, telemetry, `worker_logs` and chain group all apply, and retries and snoozes run normally. As in Oban, two minutes' runs can overlap, unless the worker is unique: a minute whose job's key is held is claimed and enqueues nothing new. (`PgQueue.Cron`)
+- **The scheduled job is the entry's own worker job.** So the worker's timeout, backoff, `on_discard/2`, telemetry, `worker_logs` and chain group all apply, and retries and snoozes run normally. As in Oban, two minutes' runs can overlap, unless the worker is unique: a minute whose job's key is held is claimed and enqueues nothing new. (`PgQueue.Cron`)
 - **`cron_enqueuing` is state, not history.** It holds one row per entry, overwritten each minute. (`PgQueue.Cron`, `PgQueue.Migration`)
 - **Missed minutes are skipped, not caught up.** Expressions follow POSIX cron: when both day fields are restricted, a day matching either one runs (unlike Oban). (`PgQueue.Cron`, `PgQueue.Cron.Expression`)
 - **A library can run its own scheduler** (`{PgQueue.Cron, name:, crontab:}`) instead of adding to the host's crontab. (`PgQueue.Cron`)
@@ -123,7 +123,7 @@ Grouped by concern. Each decision gives its reason and ends with the modules beh
 
 ### Extensibility
 
-- **Libraries plug in, and the queue knows nothing about them.** An extension can add supervised children, LISTEN channels and pruning work. Its workers can react to a cancel with `on_cancel/2` and to a final discard with `on_discard/2`. (`PgQueue.Extension`, `PgQueue.Worker`)
+- **Libraries plug in, and the queue knows nothing about them.** An extension can add supervised children, LISTEN channels and pruning work. Its workers can react to a final discard with `on_discard/2`. (`PgQueue.Extension`, `PgQueue.Worker`)
 - **Encoding and table names are public:** `encode/1`, `decode/2`, `queue_table/1` and `archive_table/1`, for extensions that enqueue or query on their own. (`PgQueue`, `PgQueue.Pgmq`)
 
 ### Testing

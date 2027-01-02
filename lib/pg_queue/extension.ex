@@ -18,8 +18,7 @@ defmodule PgQueue.Extension do
     * `c:prune/1` — work `PgQueue.Pruner` runs on its schedule, given the
       configured `prune_max_age` (seconds); a raise is logged, never fatal.
 
-  An extension's workers can also react to a job's cancel with
-  `c:PgQueue.Worker.on_cancel/2` and to its final discard with
+  An extension's workers can also react to a job's final discard with
   `c:PgQueue.Worker.on_discard/2`.
   """
 

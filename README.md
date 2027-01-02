@@ -66,7 +66,7 @@ install (100% pl/pgSQL, no `CREATE EXTENSION`).
   Postgres and the app on 2 CPUs each).
 - **Extensions** — libraries built on the queue plug in through
   `PgQueue.Extension`: supervised children, notifier channels and pruning,
-  plus the worker hooks `on_cancel/2` and `on_discard/2`.
+  plus the worker hook `on_discard/2`.
 - Inline / manual **test modes** with `assert_enqueued` helpers.
 
 ## Adopting PgQueue in a host app
@@ -369,9 +369,9 @@ and enqueues the entry's job in the same transaction: the first node to
 claim the minute enqueues it, the others find it taken and enqueue nothing,
 and a failed enqueue gives the minute back. So the entry runs once per
 minute however many nodes there are. The job is the worker's own (built by
-its `new/2`), so the worker's `timeout/1`, `backoff/1`, `on_cancel/2` and
-`on_discard/2` apply, and its retries run like any job's. A minute when no
-node runs is skipped, not caught up.
+its `new/2`), so the worker's `timeout/1`, `backoff/1` and `on_discard/2`
+apply, and its retries run like any job's. A minute when no node runs is
+skipped, not caught up.
 
 A library can start a scheduler of its own instead of adding to the host's
 crontab, for jobs it turns on at runtime:
@@ -391,9 +391,8 @@ config :pgqueue, PgQueue, extensions: [MyLib.Extension]
 A `PgQueue.Extension` can contribute children (started by
 `PgQueue.child_specs/0` before the producers and notifier), LISTEN channels
 `PgQueue.Notifier` dispatches to it, and pruning work for `PgQueue.Pruner`.
-Its workers can react to a cancel with `on_cancel/2` and to a final discard
-with `on_discard/2`, which run before the message is archived (a raise leaves
-it claimed for redelivery).
+Its workers can react to a final discard with `on_discard/2`, which runs
+before the message is archived (a raise leaves it claimed for redelivery).
 `PgQueue.encode/1` / `decode/2` and `PgQueue.Pgmq.queue_table/1` /
 `archive_table/1` are public for extensions that enqueue or query on their
 own.

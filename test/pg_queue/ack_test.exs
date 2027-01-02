@@ -35,9 +35,6 @@ defmodule PgQueue.AckTest.DeleteWorker do
   def perform(job), do: PgQueue.AckTest.Outcome.of(job)
 
   @impl true
-  def on_cancel(job, _reason), do: PgQueue.AckTest.Outcome.report(:on_cancel, job)
-
-  @impl true
   def on_discard(job, _reason), do: PgQueue.AckTest.Outcome.report(:on_discard, job)
 end
 
@@ -56,9 +53,6 @@ defmodule PgQueue.AckTest.IgnoreWorker do
 
     outcome
   end
-
-  @impl true
-  def on_cancel(job, _reason), do: PgQueue.AckTest.Outcome.report(:on_cancel, job)
 
   @impl true
   def on_discard(job, _reason), do: PgQueue.AckTest.Outcome.report(:on_discard, job)
@@ -118,13 +112,10 @@ defmodule PgQueue.AckTest do
       assert Pgmq.list(@queue) == []
     end
 
-    test "is archived cancelled when it cancels itself, after on_cancel/2 ran" do
+    test "is archived cancelled when it cancels itself" do
       {:ok, %{id: msg_id}} = enqueue(DeleteWorker.new(%{outcome: "cancel"}))
 
       assert %{cancelled: 1} = PgQueue.drain_queue(@queue)
-
-      # The hook saw the message still on the queue: it ran first.
-      assert_received {:on_cancel, ^msg_id, [^msg_id]}
       refute_received {:on_discard, _, _}
       assert [%{msg_id: ^msg_id, status: "cancelled"}] = Pgmq.archived(@queue)
       assert Pgmq.list(@queue) == []
@@ -187,13 +178,10 @@ defmodule PgQueue.AckTest do
       assert Pgmq.list(@queue) == []
     end
 
-    test "is archived cancelled when it cancels itself, after on_cancel/2 ran" do
+    test "is archived cancelled when it cancels itself" do
       {:ok, %{id: msg_id}} = enqueue(IgnoreWorker.new(%{outcome: "cancel"}))
 
       assert %{cancelled: 1} = PgQueue.drain_queue(@queue)
-
-      # The hook saw the message still on the queue: it ran first.
-      assert_received {:on_cancel, ^msg_id, [^msg_id]}
       refute_received {:on_discard, _, _}
       assert [%{msg_id: ^msg_id, status: "cancelled"}] = Pgmq.archived(@queue)
       assert Pgmq.list(@queue) == []
